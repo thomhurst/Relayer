@@ -55,6 +55,26 @@ public sealed class OutageConformanceTests
     }
 
     [Test]
+    public async Task Reconnect_rejects_unexpected_delivery_during_final_drain()
+    {
+        var suite = Suite("reconnect", finalDrainValue: 99);
+        var error = await Assert.That(async () => await suite.RunAsync(TransportConformanceCase.Reconnect))
+            .Throws<InvalidOperationException>().WithMessageContaining("reconnect drain verification");
+        await Assert.That(error!.InnerException!.Message).Contains("Unexpected reconnect delivery body.");
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    [Arguments(3)]
+    public async Task Reconnect_accepts_marker_replay_during_final_drain(int value)
+    {
+        var suite = Suite("reconnect", finalDrainValue: value);
+        var result = await suite.RunAsync(TransportConformanceCase.Reconnect);
+        await Assert.That(result.Skipped).IsFalse();
+    }
+
+    [Test]
     public async Task Reconnect_requires_a_recovery_marker_even_after_warmup_redelivery()
     {
         var error = await Assert.That(async () => await Suite("reconnect-missing-marker").RunAsync(TransportConformanceCase.Reconnect))
@@ -94,7 +114,7 @@ public sealed class OutageConformanceTests
     [Test]
     public async Task Outage_rejects_unexpected_delivery_during_final_drain()
     {
-        var suite = Suite("success", outageDrainValue: 99);
+        var suite = Suite("success", finalDrainValue: 99);
         var error = await Assert.That(async () => await suite.RunAsync(TransportConformanceCase.SendDuringOutage))
             .Throws<InvalidOperationException>().WithMessageContaining("outage drain verification");
         await Assert.That(error!.InnerException!.Message).Contains("Unexpected outage delivery body.");
@@ -109,7 +129,7 @@ public sealed class OutageConformanceTests
     [Arguments(5)]
     public async Task Outage_accepts_sent_values_during_final_drain(int value)
     {
-        var result = await Suite("cancel", outageDrainValue: value).RunAsync(TransportConformanceCase.SendDuringOutage);
+        var result = await Suite("cancel", finalDrainValue: value).RunAsync(TransportConformanceCase.SendDuringOutage);
         await Assert.That(result.Skipped).IsFalse();
     }
 
@@ -346,12 +366,12 @@ public sealed class OutageConformanceTests
     }
 
     private static TransportConformanceSuite<InMemoryDelivery, InMemoryMessageBinding> Suite(string mode,
-        string? replayBefore = null, bool omitMarker = false, int? outageDrainValue = null)
+        string? replayBefore = null, bool omitMarker = false, int? finalDrainValue = null)
     {
         return new((tracing, _) => new ValueTask<ITransportConformanceFixture<InMemoryDelivery>>(
             new OutageFixture(tracing, mode, replayBefore: replayBefore, omitMarker: omitMarker)
             {
-                OutageDrainValue = outageDrainValue,
+                FinalDrainValue = finalDrainValue,
             }), TimeSpan.FromSeconds(2));
     }
 
@@ -372,11 +392,11 @@ public sealed class OutageConformanceTests
         private bool _restartPending;
         private int _restartWarmupReceived;
 
-        private const string OutageDrainKey = "outage-drain";
-        private readonly TaskCompletionSource _outageDrainReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private OutgoingMessage? _outageDrainDelivery;
+        private const string FinalDrainKey = "final-drain";
+        private readonly TaskCompletionSource _finalDrainReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private OutgoingMessage? _finalDrainDelivery;
 
-        public int? OutageDrainValue
+        public int? FinalDrainValue
         {
             get; init;
         }
@@ -419,7 +439,7 @@ public sealed class OutageConformanceTests
         {
             calls?.Add(nameof(RegisterConsumer));
 
-            _inner.RegisterConsumer((incoming, token) =>
+            _inner.RegisterConsumer(async (incoming, token) =>
             {
                 var body = incoming.Message.Body.Span;
 
@@ -429,7 +449,14 @@ public sealed class OutageConformanceTests
                     Volatile.Write(ref _restartWarmupReceived, 1);
                 }
 
-                return receive(incoming, token);
+                var disposition = await receive(incoming, token);
+
+                if (FinalDrainValue is not null && incoming.Message.OrderingKey?.ToString() == FinalDrainKey)
+                {
+                    _finalDrainReceived.TrySetResult();
+                }
+
+                return disposition;
             });
         }
 
@@ -444,14 +471,7 @@ public sealed class OutageConformanceTests
                 return SettleWithReplay(incoming, disposition, token);
             }
 
-            var settlement = _inner.SettleAsync(incoming, disposition, token);
-
-            if (OutageDrainValue is not null && incoming.Message.OrderingKey?.ToString() == OutageDrainKey)
-            {
-                _outageDrainReceived.TrySetResult();
-            }
-
-            return settlement;
+            return _inner.SettleAsync(incoming, disposition, token);
         }
 
         private ValueTask SettleWithReplay(InMemoryDelivery incoming, Disposition disposition, CancellationToken token)
@@ -517,12 +537,12 @@ public sealed class OutageConformanceTests
                 hook.StoppedWhilePending = true;
             }
 
-            if (_outageDrainDelivery is { } delivery)
+            if (_finalDrainDelivery is { } delivery)
             {
                 // Keep the receiver running until the injected delivery has reached the suite.
-                _outageDrainDelivery = null;
+                _finalDrainDelivery = null;
                 await _inner.Transport.SendAsync(delivery, token);
-                await _outageDrainReceived.Task.WaitAsync(token);
+                await _finalDrainReceived.Task.WaitAsync(token);
             }
 
             if (_offline && mode == "interrupted-shutdown")
@@ -674,10 +694,10 @@ public sealed class OutageConformanceTests
                 }
             }
 
-            if (_recovered && OutageDrainValue is { } value)
+            if (_recovered && FinalDrainValue is { } value)
             {
                 var body = Encoding.UTF8.GetBytes($"{{\"Value\":{value}}}");
-                _outageDrainDelivery = new(message.Destination, body, message.Headers.ToArray(), new WireString(OutageDrainKey));
+                _finalDrainDelivery = new(message.Destination, body, message.Headers.ToArray(), new WireString(FinalDrainKey));
             }
 
             if (replayBefore is not null)
