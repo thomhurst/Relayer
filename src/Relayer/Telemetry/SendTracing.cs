@@ -187,9 +187,9 @@ public sealed class SendTracing
 
     private OutgoingMessage PrepareSingle(State state, OutgoingMessage message)
     {
-        state.Activity = _send.Start(Data(message), enrich: true, client: message.IsOutboxDispatch);
+        state.Activity = _send.Start(Data(message), enrich: true, client: message.PreserveCreationContext);
         EnrichMessage(state.Activity, message);
-        return message.IsOutboxDispatch ? message :
+        return message.PreserveCreationContext ? message :
             Prepare(state, 0, message, state.Activity?.Context ?? Activity.Current?.Context ?? default);
     }
 
@@ -217,7 +217,7 @@ public sealed class SendTracing
             var data = Data(message);
             var context = data.CreationContext;
 
-            if (!message.IsOutboxDispatch && _tracing.Options.CreateSpansForBatches && !HasCreationHeader(message))
+            if (!message.PreserveCreationContext && _tracing.Options.CreateSpansForBatches && !HasCreationHeader(message))
             {
                 using var create = _create.Start(data);
                 EnrichMessage(create, message);
@@ -237,12 +237,12 @@ public sealed class SendTracing
             BatchCount = messages.Length,
             Links = state.Links.AsMemory(0, linkCount)
         },
-            enrich: true, client: messages.Span[0].IsOutboxDispatch);
+            enrich: true, client: messages.Span[0].PreserveCreationContext);
         var fallback = state.Activity?.Context ?? Activity.Current?.Context ?? default;
 
         for (var i = 0; i < messages.Length; i++)
         {
-            state.Messages[i] = messages.Span[i].IsOutboxDispatch ? messages.Span[i] :
+            state.Messages[i] = messages.Span[i].PreserveCreationContext ? messages.Span[i] :
                 Prepare(state, i, messages.Span[i], state.Contexts[i] != default ? state.Contexts[i] : fallback);
         }
 
@@ -296,11 +296,15 @@ public sealed class SendTracing
 
         foreach (var header in message.Headers.Span)
         {
-            headers.Add(header.Key, header.Value);
+            // WriteIfAbsent supplies the tracestate for the new parent. Keep every application entry in order.
+            if (header.Key != _names.TraceState)
+            {
+                headers.Append(header);
+            }
         }
 
         MessageCreationContext.WriteIfAbsent<SendHeaders, SendHeaders>(headers, _names, context);
-        return message.Forward(message.Destination, headers.Written, message.DeliverAt).WithTracingStarted();
+        return message.WithTracingStarted(headers.Written);
     }
 
     private State Rent()

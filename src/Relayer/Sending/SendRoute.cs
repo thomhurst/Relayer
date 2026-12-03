@@ -626,6 +626,12 @@ internal sealed class SendHeaders : IMessageHeaderWriter<SendHeaders>, IMessageH
         return index >= 0;
     }
 
+    internal void Append(KeyValuePair<string, WireString> header)
+    {
+        int index = Append();
+        _entries[index] = header;
+    }
+
     internal void Add(string name, WireString value)
     {
         var index = Find(name);

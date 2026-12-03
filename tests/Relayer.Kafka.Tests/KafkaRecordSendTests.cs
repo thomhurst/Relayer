@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using Dekaf;
 using Dekaf.Admin;
 using Dekaf.Consumer;
 using Dekaf.Serialization;
+using Microsoft.Extensions.Options;
 using Relayer.Transports;
 
 namespace Relayer.Kafka.Tests;
@@ -28,12 +30,20 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
             var producer = await new ProducerBuilder<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>()
                 .WithBootstrapServers(broker.Bootstrap).WithKeySerializer(new KafkaKeySerializer())
                 .WithValueSerializer(new KafkaValueSerializer()).BuildAsync(token);
-            await using var transport = new KafkaProducerTransport("records", producer, [topic]);
+            using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+            };
+            ActivitySource.AddActivityListener(listener);
+            await using var transport = new KafkaProducerTransport("records", producer, [topic], tracing);
             var timestamp = DateTimeOffset.UtcNow.AddMinutes(-10);
             timestamp = DateTimeOffset.FromUnixTimeMilliseconds(timestamp.ToUnixTimeMilliseconds());
             var options = new SendOptions().Kafka(static h => h.Add("native", "yes"))
                 .KafkaRecord(record => record with { Partition = 2, Timestamp = timestamp });
-            var message = new OutgoingMessage(topic, "value"u8.ToArray(), orderingKey: new("key"), options: options, isTombstone: tombstone);
+            KeyValuePair<string, WireString>[] headers = [new("x-route", new("east")), new("x-route", new("west"))];
+            var message = new OutgoingMessage(topic, "value"u8.ToArray(), headers, new("key"), options: options, isTombstone: tombstone);
 
             if (batch)
             {
@@ -58,10 +68,13 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
                     await Assert.That(record.Partition).IsEqualTo(2);
                     await Assert.That(record.Timestamp).IsEqualTo(timestamp);
                     await Assert.That(record.Headers!.Single(header => header.Key == "native").GetValueAsString()).IsEqualTo("yes");
+                    var routes = record.Headers!.Where(header => header.Key == "x-route").Select(header => header.GetValueAsString()).ToArray();
+                    await Assert.That(routes.SequenceEqual(["east", "west"])).IsTrue();
                     await Assert.That(record.Value is null).IsEqualTo(tombstone);
 
                     if (!tombstone)
                     {
+                        await Assert.That(record.Headers!.Count(header => header.Key == "traceparent")).IsEqualTo(1);
                         await Assert.That(System.Text.Encoding.UTF8.GetString(record.Value!)).IsEqualTo("value");
                     }
 
