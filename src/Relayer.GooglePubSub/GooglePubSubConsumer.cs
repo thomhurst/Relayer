@@ -9,6 +9,7 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
     private static readonly Task<SubscriberClient.Reply> s_ack = Task.FromResult(SubscriberClient.Reply.Ack);
     private static readonly Task<SubscriberClient.Reply> s_nack = Task.FromResult(SubscriberClient.Reply.Nack);
     private readonly MessageOperationTracing _ack = new(tracing, new() { System = "gcp_pubsub", Destination = topic, Subscription = subscription }, MessagingOperation.Settle, "ack");
+    private readonly MessageOperationTracing _nack = new(tracing, new() { System = "gcp_pubsub", Destination = topic, Subscription = subscription }, MessagingOperation.Settle, "nack");
     private readonly Lock _lifecycle = new();
     private SubscriberClient? _native;
     private Task? _shutdown;
@@ -129,7 +130,7 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
             throw new InvalidOperationException("This Pub/Sub callback already has a settlement decision.");
         }
         // The native callback Reply queues acknowledgement; it does not confirm a broker RPC.
-        using var activity = _ack.Start();
+        using var activity = (reply == SubscriberClient.Reply.Ack ? _ack : _nack).Start();
         delivery.Reply.Value = reply;
         return default;
     }

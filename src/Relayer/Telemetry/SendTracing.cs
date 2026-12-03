@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Relayer.Transports;
 
@@ -41,7 +40,7 @@ public sealed class SendTracing
         _create = new(tracing, endpoint, MessagingOperation.Create);
         _sendNative = send;
         _sendBatchNative = sendBatch;
-        _logger = logger ?? NullLogger.Instance;
+        _logger = logger ?? tracing.SendLogger;
         _names = headerNames ?? new();
         _telemetry = tracing.Instrumentation?.CreateEndpoint(new()
         {

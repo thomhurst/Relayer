@@ -253,20 +253,30 @@ public class SendTracingTests
     }
 
     [Test]
-    public async Task Native_batch_failure_logs_once_and_does_not_emit_single_send_spans()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Native_batch_failure_logs_once_and_does_not_emit_single_send_spans(bool overrideLogger)
     {
-        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var applicationLog = new Logger();
+        using var factory = new LoggerFactory(applicationLog);
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), [], factory);
         var stopped = new List<Activity>();
-        var logger = new Logger();
+        var logger = overrideLogger ? new Logger() : applicationLog;
         using var listener = Listen(tracing, stopped);
-        await using var transport = NativeTransport(tracing, logger);
-        var options = new SendOptions().ConfigureNative<InMemoryMessage>(static _ => throw new InvalidOperationException("native failed"));
+        await using var transport = NativeTransport(tracing, overrideLogger ? logger : null);
+        var error = new InvalidOperationException("native failed");
+        var options = new SendOptions().ConfigureNative<InMemoryMessage>(_ => throw error);
         await Assert.That(async () => await transport.SendBatchAsync(new[] { new OutgoingMessage("orders", new byte[] { 1 }, options: options) }, default))
             .Throws<InvalidOperationException>();
         var send = stopped.Single(activity => activity.OperationName == "send orders");
         await Assert.That(send.Status).IsEqualTo(ActivityStatusCode.Error);
         await Assert.That(send.GetTagItem("error.type")).IsEqualTo("_OTHER");
         await Assert.That(logger.Count).IsEqualTo(1);
+        await Assert.That(applicationLog.Count).IsEqualTo(overrideLogger ? 0 : 1);
+        await Assert.That(logger.Error).IsSameReferenceAs(error);
+        await Assert.That(logger.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(logger.EventId.Id).IsEqualTo(2);
+        await Assert.That(logger.Message).Contains(send.TraceId.ToString());
         await Assert.That(logger.Message).Contains(send.SpanId.ToString());
     }
 
@@ -676,6 +686,8 @@ public class SendTracingTests
 
     private sealed class Logger : ILogger
     {
+        internal LogLevel Level;
+        internal EventId EventId;
         internal Exception? Error;
         internal string Message = "";
         internal int Count;
@@ -692,6 +704,8 @@ public class SendTracingTests
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
+            Level = logLevel;
+            EventId = eventId;
             Error = exception;
             Message = formatter(state, exception);
             Count++;
