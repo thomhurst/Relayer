@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Azure.Messaging.ServiceBus;
@@ -40,6 +42,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     internal bool TrackHealth
     {
         get; set;
+    }
+
+    internal Counter<long>? ReceiverErrors
+    {
+        private get; set;
     }
 
     internal ServiceBusConsumer(IConsumerDefinition declaration, ServiceBusProcessor processor,
@@ -401,6 +408,18 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
 
     private Task ErrorAsync(ProcessErrorEventArgs args)
     {
+        if (ReceiverErrors is { Enabled: true } counter && args.ErrorSource is ServiceBusErrorSource.Receive or ServiceBusErrorSource.AcceptSession)
+        {
+            TagList tags = new()
+            {
+                { "messaging.system", "servicebus" },
+                { "messaging.destination.name", args.EntityPath },
+                { "server.address", args.FullyQualifiedNamespace },
+                { "relayer.servicebus.error_source", args.ErrorSource.ToString() },
+            };
+            counter.Add(1, in tags);
+        }
+
         if (_logger is { } logger)
         {
             ProcessorFailed(logger, args.Exception, args.EntityPath, args.ErrorSource);

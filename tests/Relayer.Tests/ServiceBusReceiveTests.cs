@@ -17,6 +17,50 @@ namespace Relayer.Tests;
 public sealed class ServiceBusReceiveTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Receiver_errors_count_pre_delivery_callbacks_without_recording_deliveries(bool sessions)
+    {
+        var client = new NativeClient();
+        await using var provider = Provider(client, consumer =>
+        {
+            if (sessions)
+            {
+                consumer.Options.SessionProcessorOptions = new()
+                {
+                    AutoCompleteMessages = false,
+                    MaxConcurrentSessions = 1
+                };
+            }
+        }, subscription: sessions ? null : "audit", sessions: sessions);
+        using var capture = new TelemetryTests.Capture(provider.GetRequiredService<RelayerInstrumentation>());
+        await Start(provider);
+
+        Func<ProcessErrorEventArgs, Task> emit = sessions ? client.SessionProcessors.Single().EmitError : client.Processors.Single().EmitError;
+        var entity = sessions ? "orders" : "events/Subscriptions/audit";
+        var source = sessions ? ServiceBusErrorSource.AcceptSession : ServiceBusErrorSource.Receive;
+
+        foreach (var errorSource in new[] { source, ServiceBusErrorSource.ProcessMessageCallback, ServiceBusErrorSource.Complete, source })
+        {
+            await emit(new(new InvalidOperationException(), errorSource, client.FullyQualifiedNamespace, entity, "processor", default));
+        }
+
+        await Stop(provider);
+        var errors = capture.Values.ToArray();
+        await Assert.That(errors.Length).IsEqualTo(2);
+
+        foreach (var error in errors)
+        {
+            await Assert.That(error.Name).IsEqualTo("relayer.servicebus.receiver.errors");
+            await Assert.That(error.Number).IsEqualTo(1d);
+            await Assert.That(error.Tags["messaging.system"]).IsEqualTo("servicebus");
+            await Assert.That(error.Tags["messaging.destination.name"]).IsEqualTo(entity);
+            await Assert.That(error.Tags["server.address"]).IsEqualTo(client.FullyQualifiedNamespace);
+            await Assert.That(error.Tags["relayer.servicebus.error_source"]).IsEqualTo(source.ToString());
+        }
+    }
+
+    [Test]
     public async Task Declared_transaction_can_compose_and_middleware_has_native_settlement_features()
     {
         var client = new NativeClient();
@@ -767,6 +811,11 @@ public sealed class ServiceBusReceiveTests
             return OnProcessMessageAsync(args);
         }
 
+        internal Task EmitError(ProcessErrorEventArgs args)
+        {
+            return OnProcessErrorAsync(args);
+        }
+
         public override Task StartProcessingAsync(CancellationToken cancellationToken = default)
         {
             Starts++;
@@ -887,6 +936,11 @@ public sealed class ServiceBusReceiveTests
         internal Task Emit(ProcessSessionMessageEventArgs args)
         {
             return OnProcessSessionMessageAsync(args);
+        }
+
+        internal Task EmitError(ProcessErrorEventArgs args)
+        {
+            return OnProcessErrorAsync(args);
         }
 
         public override Task StartProcessingAsync(CancellationToken cancellationToken = default)

@@ -34,6 +34,11 @@ public sealed class RelayerInstrumentation : IDisposable
         get;
     }
 
+    internal Counter<long> ServiceBusReceiverErrors
+    {
+        get;
+    }
+
     internal Histogram<double> CriticalTime
     {
         get;
@@ -127,6 +132,8 @@ public sealed class RelayerInstrumentation : IDisposable
         ProcessDuration = _meter.CreateHistogram<double>("messaging.process.duration", "s", advice: advice);
         Sent = _meter.CreateCounter<long>("messaging.client.sent.messages", "{message}");
         Consumed = _meter.CreateCounter<long>("messaging.client.consumed.messages", "{message}");
+        ServiceBusReceiverErrors = _meter.CreateCounter<long>("relayer.servicebus.receiver.errors", "{error}",
+            "Native Service Bus receive and session acquisition failures before message delivery.");
         CriticalTime = _meter.CreateHistogram<double>("relayer.critical_time", "s");
         Retries = _meter.CreateCounter<long>("relayer.retries", "{retry}");
         DeadLettered = _meter.CreateCounter<long>("relayer.dead_lettered", "{message}");
