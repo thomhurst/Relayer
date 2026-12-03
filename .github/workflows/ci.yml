@@ -112,7 +112,7 @@ jobs:
       - name: Set up Docker for container tests
         uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5
         with:
-          version: v29.10.0
+          version: v29.10.1
           set-host: true
           # Use kernel forwarding so network teardown has no docker-proxy process to wait for (#1197).
           daemon-config: '{"userland-proxy": false}'
@@ -318,7 +318,7 @@ jobs:
         with:
           fetch-depth: 0 # last-updated dates come from git history
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: npm
