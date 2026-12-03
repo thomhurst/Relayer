@@ -635,8 +635,10 @@ Relayer-specific instruments, for which the conventions define nothing:
 - `relayer.outbox.dead.depth` and `relayer.outbox.parked.depth` (observable gauges, `{message}`): store-wide dead rows and parked ordered rows, tagged `db.system.name` and `relayer.outbox.store`. SQL maintenance counts them once per cleanup interval while a listener observes either gauge; collection reads the cached counts and never queries the store.
 - `relayer.inbox.duplicates` (counter, `{message}`)
 - `relayer.servicebus.receiver.errors` (counter, `{error}`) counts one Azure Service Bus processor error callback with source `Receive` or `AcceptSession`. The `relayer.servicebus.error_source` tag records that source. The other tags identify the transport (`messaging.system`), namespace (`server.address`) and entity path (`messaging.destination.name`).
-- `relayer.consumer.lag` (gauge, `{message}`, Kafka): taken from Dekaf where Dekaf already exposes it.
+- `relayer.consumer.lag` (gauge, `{message}`) records values supplied explicitly through `EndpointTelemetry.RecordConsumerLag`.
 - `relayer.circuit.state` (gauge)
+
+Kafka dashboards collect partition lag from the native `dekaf.consumer.lag` observable gauge on the `Dekaf` meter (D42).
 
 ### 8.5 Cost
 

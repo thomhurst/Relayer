@@ -39,7 +39,7 @@ Both consumer constructors support telemetry and settlement. With an executable 
 
 The consumer records one `messaging.client.consumed.messages` measurement per delivery and a `messaging.process.duration` measurement after settlement. Unrecovered processing failures, including ones durably dead-lettered or otherwise handled by the failure pipeline, mark the duration with `error.type = "_OTHER"`. Actual exception objects are retained in logs. This bounded fallback avoids runtime type lookups and message-derived metric dimensions. Delivery-token cancellation still counts as a delivery and records duration, but does not add `error.type`. If handling already failed and no retry recovered before cancellation, the duration retains that earlier failure. Cancellation before receive adaptation starts is not a delivery.
 
-Other execution components use the same recorder methods: `RecordSent` counts messages attempted at the broker, including failed attempts, but never an outbox enqueue. `RecordDuration` selects the process histogram only for `OperationName = "process"`; other operations use the client-operation histogram. Durations and dispatch lag use seconds. Outbox dispatch, retry, inbox, circuit and transport implementations call the corresponding recorder only when the actual action occurs. The current core exposes those recording seams; it does not infer retries or dead-letter success from a classifier decision. `RecordConsumerLag` accepts the native client's lag calculation. Circuit values are 0 closed, 1 open and 2 half-open.
+Other execution components use the same recorder methods: `RecordSent` counts messages attempted at the broker, including failed attempts, but never an outbox enqueue. `RecordDuration` selects the process histogram only for `OperationName = "process"`; other operations use the client-operation histogram. Durations and dispatch lag use seconds. Outbox dispatch, retry, inbox, circuit and transport implementations call the corresponding recorder only when the actual action occurs. The current core exposes those recording seams; it does not infer retries or dead-letter success from a classifier decision. Circuit values are 0 closed, 1 open and 2 half-open.
 
 Each recorder retains precomputed `TagList` values, including its failure tags. Tags include only declared system, operation, destination, group, subscription and broker address/port. Do not create recorders per message or use dynamic destination names, message IDs or keys. Both convention histograms publish the [pinned conventions' recommended bucket advice](https://github.com/open-telemetry/semantic-conventions/blob/v1.44.0/docs/messaging/messaging-metrics.md).
 
@@ -54,6 +54,14 @@ NativeHeaderWriter.SetHeader(nativeMessage, names.CorrelationId, correlationId);
 ```
 
 Scope identities are captured in a read-only snapshot only when a generated failure log is emitted. Successful deliveries do not format identities or read optional correlation headers merely because Error logging is enabled. Typed deliveries reuse the precomputed wire type string; native malformed fields remain available without envelope parsing. A provider can retain the scope snapshot for asynchronous export after the context is cleared or reused. Snapshot, scope-push and enumeration allocations occur only on the failure path. Exceptions from logging providers are contained so they cannot replace the delivery error or bypass durable failure handling.
+
+## Kafka consumer lag
+
+For a hosted Kafka consumer, subscribe to the `Dekaf` meter and select `dekaf.consumer.lag`. To collect it alongside Relayer metrics, configure OpenTelemetry with `AddMeter(RelayerTelemetry.MeterName, "Dekaf")`.
+
+At collection time Dekaf reports lag in messages for each partition with a known end offset. It measures the distance from the consumed position to the high watermark, or to the last stable offset under `read_committed`. The measurement carries `messaging.consumer.group.name`, `messaging.destination.name` (topic) and `messaging.destination.partition.id`.
+
+The separate `relayer.consumer.lag` gauge on the `Relayer` meter receives a sample only when an adapter calls `EndpointTelemetry.RecordConsumerLag`. The built-in Kafka transport uses Dekaf's gauge directly.
 
 ## Tracing registration and primitives
 
