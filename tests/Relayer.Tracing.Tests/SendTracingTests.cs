@@ -338,6 +338,42 @@ public class SendTracingTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Serialized_sends_propagate_ambient_context_without_a_send_span(bool drop)
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.None,
+        };
+
+        if (drop)
+        {
+            ActivitySource.AddActivityListener(listener);
+        }
+
+        await using var transport = NativeTransport(tracing);
+        using var request = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        request.TraceStateString = "tenant=original";
+        var contexts = new List<ActivityContext>();
+        var options = new SendOptions().ConfigureNative<InMemoryMessage>(message => contexts.Add(Read(message.Headers)));
+        var message = new OutgoingMessage("orders", default, options: options);
+        const string Parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        KeyValuePair<string, WireString>[] headers = [new("traceparent", new(Parent))];
+
+        await transport.SendAsync(message, default);
+        await transport.SendBatchAsync(new[] { new OutgoingMessage("orders", default, headers, options: options), message }, default);
+
+        await Assert.That(contexts[0].TraceId).IsEqualTo(request.TraceId);
+        await Assert.That(contexts[0].SpanId).IsEqualTo(request.SpanId);
+        await Assert.That(contexts[0].TraceState).IsEqualTo(request.TraceStateString);
+        await Assert.That(contexts[1]).IsEqualTo(Read(headers));
+        await Assert.That(contexts[2]).IsEqualTo(contexts[0]);
+    }
+
+    [Test]
     public async Task Native_no_listener_batch_is_allocation_free_after_warmup()
     {
         using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);

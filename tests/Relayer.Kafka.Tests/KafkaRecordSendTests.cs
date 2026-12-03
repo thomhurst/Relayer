@@ -12,6 +12,45 @@ namespace Relayer.Kafka.Tests;
 public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
 {
     [Test]
+    public async Task Serialized_send_without_a_Relayer_listener_carries_the_request_context()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        await broker.Started;
+        var topic = TestContext.Current!.Isolation.GetIsolatedName("ambient").ToLowerInvariant();
+        await using var admin = new AdminClientBuilder().WithBootstrapServers(broker.Bootstrap).Build();
+        await admin.CreateTopicsAsync([new() { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }], cancellationToken: token);
+
+        try
+        {
+            var producer = await new ProducerBuilder<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>()
+                .WithBootstrapServers(broker.Bootstrap).WithKeySerializer(new KafkaKeySerializer())
+                .WithValueSerializer(new KafkaValueSerializer()).BuildAsync(token);
+            using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+            // Other broker tests install process-wide listeners. Detach this instance from all of them.
+            tracing.Source.Dispose();
+            await using var transport = new KafkaProducerTransport("records", producer, [topic], tracing);
+            using var request = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+            request.TraceStateString = "tenant=original";
+            await transport.SendAsync(new(topic, "value"u8.ToArray()), token);
+
+            await using var consumer = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(broker.Bootstrap)
+                .WithGroupId(topic).WithAutoOffsetReset(AutoOffsetReset.Earliest).Build();
+            consumer.Assign(new TopicPartition(topic, 0));
+            await consumer.InitializeAsync(token);
+            var record = await consumer.ConsumeOneAsync(TimeSpan.FromSeconds(30), token);
+            await Assert.That(record.HasValue).IsTrue();
+            var headers = record!.Value.Headers!;
+            await Assert.That(headers.Single(h => h.Key == "traceparent").GetValueAsString()).IsEqualTo(request.Id);
+            await Assert.That(headers.Single(h => h.Key == "tracestate").GetValueAsString()).IsEqualTo(request.TraceStateString);
+        }
+        finally
+        {
+            await admin.DeleteTopicsAsync([topic], cancellationToken: token);
+        }
+    }
+
+    [Test]
     [Arguments(false, false)]
     [Arguments(false, true)]
     [Arguments(true, false)]
