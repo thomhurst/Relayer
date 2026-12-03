@@ -56,6 +56,38 @@ public class SendTracingTests
     }
 
     [Test]
+    [Arguments("ce_")]
+    [Arguments("cloudEvents:")]
+    public async Task Raw_send_span_reads_identity_from_the_route_headers(string prefix)
+    {
+        var names = new HeaderNames(prefix);
+        using var fixture = new Fixture(raw: true, headerNames: names);
+        await fixture.Sender.SendWithoutOutboxAsync(fixture.Message, options =>
+        {
+            options.Headers[names.Id] = "legacy-42";
+            options.Headers[names.Type] = "legacy.invoice";
+            options.Headers[names.Source] = "/legacy";
+        });
+
+        var send = fixture.Stopped.Single();
+        await Assert.That(send.GetTagItem("messaging.message.id")).IsEqualTo(fixture.Sink.Headers[names.Id]);
+        await Assert.That(send.GetTagItem("cloudevents.event_type")).IsEqualTo(fixture.Sink.Headers[names.Type]);
+        await Assert.That(send.GetTagItem("cloudevents.event_source")).IsEqualTo(fixture.Sink.Headers[names.Source]);
+    }
+
+    [Test]
+    public async Task Raw_send_span_omits_missing_identity_headers()
+    {
+        using var fixture = new Fixture(raw: true);
+        await fixture.Sender.SendWithoutOutboxAsync(fixture.Message);
+
+        var send = fixture.Stopped.Single();
+        await Assert.That(send.GetTagItem("messaging.message.id")).IsNull();
+        await Assert.That(send.GetTagItem("cloudevents.event_type")).IsNull();
+        await Assert.That(send.GetTagItem("cloudevents.event_source")).IsNull();
+    }
+
+    [Test]
     public async Task Raw_external_creation_context_is_preserved_and_linked()
     {
         using var fixture = new Fixture(raw: true);
@@ -455,7 +487,8 @@ public class SendTracingTests
             get;
         } = new();
 
-        internal Fixture(TracingOptions? options = null, bool raw = false, bool listen = true, Action<SendOptions>? middleware = null, IOutboxEnlistment? outbox = null)
+        internal Fixture(TracingOptions? options = null, bool raw = false, bool listen = true,
+            Action<SendOptions>? middleware = null, IOutboxEnlistment? outbox = null, HeaderNames? headerNames = null)
         {
             var services = new ServiceCollection();
             services.AddSingleton<IMessageSerializer>(Serializer);
@@ -477,7 +510,11 @@ public class SendTracingTests
             {
                 builder.Infrastructure().MessageTypes.Add<Probe>("send.probe");
                 builder.AddTransport<EmptyOptions, EmptyOptions>("sink", transport =>
-                    transport.Send<Probe>("orders", route => route.SendOptions = new() { EnvelopeMode = raw ? MessageEnvelopeMode.Raw : MessageEnvelopeMode.CloudEvents }));
+                    transport.Send<Probe>("orders", route => route.SendOptions = new()
+                    {
+                        EnvelopeMode = raw ? MessageEnvelopeMode.Raw : MessageEnvelopeMode.CloudEvents,
+                        HeaderNames = headerNames ?? new(),
+                    }));
             });
             _provider = services.BuildServiceProvider();
             var tracing = _provider.GetRequiredService<MessageTracing>();
