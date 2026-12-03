@@ -64,6 +64,7 @@ public sealed class SqsReceiveFlociTests
             });
         });
         using var host = builder.Build();
+        using var metrics = new TelemetryTests.Capture(host.Services.GetRequiredService<RelayerInstrumentation>());
 
         try
         {
@@ -209,6 +210,16 @@ public sealed class SqsReceiveFlociTests
             await Assert.That(stopping.IsCompleted).IsFalse();
             control.Release.SetResult();
             await stopping;
+            var settlementOperations = metrics.Values
+                .Where(value => value.Name == "messaging.client.operation.duration" && Equals(value.Tags["messaging.destination.name"], source))
+                .Select(value => value.Tags["messaging.operation.name"]).ToArray();
+            await Assert.That(settlementOperations).Contains("change_visibility");
+
+            if (fifo)
+            {
+                await Assert.That(settlementOperations).Contains("delete");
+            }
+
             var sourceUrl = (await client.GetQueueUrlAsync(source, token)).QueueUrl;
             var attributes = await client.GetQueueAttributesAsync(sourceUrl, ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"], token);
             await Assert.That(attributes.Attributes["ApproximateNumberOfMessages"]).IsEqualTo("0");
