@@ -214,11 +214,7 @@ public sealed class SqsReceiveFlociTests
                 .Where(value => value.Name == "messaging.client.operation.duration" && Equals(value.Tags["messaging.destination.name"], source))
                 .Select(value => value.Tags["messaging.operation.name"]).ToArray();
             await Assert.That(settlementOperations).Contains("change_visibility");
-
-            if (fifo)
-            {
-                await Assert.That(settlementOperations).Contains("delete");
-            }
+            await Assert.That(settlementOperations).Contains("delete");
 
             var sourceUrl = (await client.GetQueueUrlAsync(source, token)).QueueUrl;
             var attributes = await client.GetQueueAttributesAsync(sourceUrl, ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"], token);

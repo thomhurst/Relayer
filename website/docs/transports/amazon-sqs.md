@@ -184,7 +184,7 @@ Even HTTP 200 responses can contain failed entries. `AmazonSqsBatchException.Res
 
 Native send attempts count actual entries in `messaging.client.sent.messages`; each SDK call records `messaging.client.operation.duration` through acknowledgement or failure, including partial batch failure. Preparation failures and empty batches record neither metric.
 
-Single-message settlement records one `messaging.client.operation.duration` sample per native request. Filter by `messaging.operation.name` for `delete` (`DeleteMessageAsync`) or `change_visibility` (`ChangeMessageVisibilityAsync`). Failed requests carry `error.type = _OTHER`.
+Settlement records one `messaging.client.operation.duration` sample per native request. Filter by `messaging.operation.name` for `delete` (`DeleteMessageAsync` or `DeleteMessageBatchAsync`) or `change_visibility` (`ChangeMessageVisibilityAsync`). Failed requests carry `error.type = _OTHER`. A batch delete also carries this tag if SQS reports a failed entry or omits a submitted entry's result.
 
 Send spans use `messaging.system = aws_sqs`, `aws.sqs.queue.url`, and the native response's `aws.request_id`. Native AWS exceptions retain their request IDs. Creation context stays in message attributes. SNS spans use `aws.sns`; receive/process spans use `aws_sqs`, `aws.sqs.queue.url` and the receive request ID. Successful completion uses `delete` settlement spans with the native delete request ID.
 

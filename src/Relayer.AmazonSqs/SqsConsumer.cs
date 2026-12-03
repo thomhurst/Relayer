@@ -26,6 +26,11 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         get;
     }
 
+    internal EndpointTelemetry? BatchDeleteMetrics
+    {
+        get; init;
+    }
+
     internal bool TrackHealth
     {
         get; set;
@@ -328,9 +333,13 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
             DeleteMessageBatchResponse? deleted = null;
             Exception? failure = null;
+            TimeSpan? duration = null;
+            var batchFailed = false;
 
             if (_delete.Entries.Count > 0)
             {
+                var requestStart = _owner.BatchDeleteMetrics is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
+
                 try
                 {
                     deleted = await _owner._client.DeleteMessageBatchAsync(_delete, abort).ConfigureAwait(false);
@@ -338,6 +347,11 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 catch (Exception error)
                 {
                     failure = error;
+                }
+
+                if (requestStart != 0)
+                {
+                    duration = Stopwatch.GetElapsedTime(requestStart);
                 }
             }
 
@@ -386,8 +400,14 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                     }
                 }
 
+                batchFailed |= error is not null;
                 slot.DeleteRequestId = deleted?.ResponseMetadata?.RequestId;
                 slot.CompleteDelete(error);
+            }
+
+            if (duration is { } elapsed)
+            {
+                _owner.BatchDeleteMetrics!.RecordDuration(elapsed, batchFailed);
             }
 
             for (var i = 0; i < started; i++)
