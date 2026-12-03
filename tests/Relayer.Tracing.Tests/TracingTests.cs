@@ -391,7 +391,7 @@ public class TracingTests
         string[] inputs = [Valid, "01" + Valid[2..], "fe" + Valid[2..], "ff" + Valid[2..],
             Valid[..53] + "ff", Valid[..53] + "00", Valid.ToUpperInvariant(), Valid + "-extra", Valid[..54], "",
             Valid[..3] + new string('0', 32) + Valid[35..], Valid[..36] + new string('0', 16) + Valid[52..],
-            Valid[..10] + "g" + Valid[11..], Valid[..53] + "0G", Valid.Replace('-', '_'), Valid.Replace('-', 'é')];
+            Valid[..10] + "g" + Valid[11..], Valid[..53] + "0G"];
         var names = new HeaderNames();
 
         foreach (var input in inputs)
@@ -403,6 +403,29 @@ public class TracingTests
             };
             ActivityContext.TryParse(input, "vendor=value", true, out var expected);
             await Assert.That(MessageCreationContext.Read<Dictionary<string, WireString>, Binding>(headers, names)).IsEqualTo(expected);
+        }
+    }
+
+    [Test]
+    [Arguments(false, '_')]
+    [Arguments(true, '_')]
+    [Arguments(false, 'é')]
+    [Arguments(true, 'é')]
+    public async Task Malformed_traceparent_separators_yield_no_creation_context(bool utf8, char replacement)
+    {
+        const string Parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        var names = new HeaderNames();
+
+        foreach (var separator in new[] { 2, 35, 52 })
+        {
+            var malformed = Parent.ToCharArray();
+            malformed[separator] = replacement;
+            var headers = new Dictionary<string, WireString>
+            {
+                [names.TraceParent] = utf8 ? new(Encoding.UTF8.GetBytes(malformed)) : new(new string(malformed)),
+            };
+            var context = MessageCreationContext.Read<Dictionary<string, WireString>, Binding>(headers, names);
+            await Assert.That(context).IsEqualTo(default(ActivityContext));
         }
     }
 

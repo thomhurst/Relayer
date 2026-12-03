@@ -22,16 +22,17 @@ public static class MessageCreationContext
 
         if (traceParent.Text is { } text)
         {
-            return ActivityContext.TryParse(text, ReadState<TMessage, TReader>(message, names), true, out var context) ? context : default;
+            return HasSeparators(text) && ActivityContext.TryParse(text, ReadState<TMessage, TReader>(message, names), true, out var context)
+                ? context : default;
         }
 
         Span<char> buffer = stackalloc char[55];
 
-        if (!traceParent.TryFormat(buffer, out var written) || written != buffer.Length)
+        if (!traceParent.TryFormat(buffer, out var written) || written != buffer.Length || !HasSeparators(buffer))
         {
             return default;
         }
-        // Match ActivityContext.TryParse, including future versions, flags, and separator handling.
+
         if (!IsHex(buffer[..2], false) || buffer[..2].SequenceEqual("ff") ||
             !IsHex(buffer.Slice(3, 32), true) || !IsHex(buffer.Slice(36, 16), true) || !IsHex(buffer[53..], false))
         {
@@ -41,6 +42,11 @@ public static class MessageCreationContext
         var flags = (ActivityTraceFlags)((HexValue(buffer[53]) << 4) | HexValue(buffer[54]));
         return new(ActivityTraceId.CreateFromString(buffer.Slice(3, 32)), ActivitySpanId.CreateFromString(buffer.Slice(36, 16)),
             flags, ReadState<TMessage, TReader>(message, names), true);
+    }
+
+    private static bool HasSeparators(ReadOnlySpan<char> parent)
+    {
+        return parent.Length >= 55 && parent[2] == '-' && parent[35] == '-' && parent[52] == '-';
     }
 
     private static string? ReadState<TMessage, TReader>(TMessage message, HeaderNames names)

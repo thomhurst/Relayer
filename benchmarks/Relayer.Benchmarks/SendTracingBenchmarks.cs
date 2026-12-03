@@ -115,15 +115,19 @@ public class SendTracingBenchmarks
     }
 
     [Benchmark(Baseline = true), BenchmarkCategory("Batch")]
-    public ValueTask NativeBatch()
+    [Arguments(1)]
+    [Arguments(2)]
+    public ValueTask NativeBatch(int count)
     {
-        return _sink.SendBatchNative(_batch, default);
+        return _sink.SendBatchNative(_batch.AsMemory(0, count), default);
     }
 
     [Benchmark, BenchmarkCategory("Batch")]
-    public ValueTask TracedBatch()
+    [Arguments(1)]
+    [Arguments(2)]
+    public ValueTask TracedBatch(int count)
     {
-        return _sink.SendBatchAsync(_batch, default);
+        return _sink.SendBatchAsync(_batch.AsMemory(0, count), default);
     }
 
     [Benchmark, BenchmarkCategory("Single")]
