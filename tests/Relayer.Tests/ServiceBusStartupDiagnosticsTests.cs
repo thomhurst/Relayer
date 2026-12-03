@@ -8,10 +8,10 @@ public sealed class ServiceBusStartupDiagnosticsTests
     [Test]
     [Arguments(true)]
     [Arguments(false)]
-    public async Task Failed_dependency_or_emulator_retains_live_Docker_state_and_logs_before_cleanup(bool failDatabase)
+    public async Task Failed_emulator_or_proxy_retains_live_Docker_state_and_logs_before_cleanup(bool failEmulator)
     {
-        await using var database = Container(failDatabase);
-        await using var emulator = Container(!failDatabase);
+        await using var emulator = Container(failEmulator);
+        await using var proxy = Container(!failEmulator);
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         Exception? failure = null;
         Exception? startupError = null;
@@ -22,8 +22,8 @@ public sealed class ServiceBusStartupDiagnosticsTests
             {
                 try
                 {
-                    await database.StartAsync(token);
                     await emulator.StartAsync(token);
+                    await proxy.StartAsync(token);
                 }
                 catch (Exception error)
                 {
@@ -32,7 +32,7 @@ public sealed class ServiceBusStartupDiagnosticsTests
                     await timeout.CancelAsync();
                     throw;
                 }
-            }, database, emulator, timeout.Token);
+            }, emulator, proxy, timeout.Token);
         }
         catch (Exception error)
         {
@@ -42,13 +42,13 @@ public sealed class ServiceBusStartupDiagnosticsTests
         await Assert.That(failure).IsNotNull();
         await Assert.That(ReferenceEquals(failure, startupError)).IsTrue();
         var evidence = (string)failure!.Data[ServiceBusStartupDiagnostics.EvidenceKey]!;
-        await Assert.That(evidence).Contains("SQL Server:");
+        await Assert.That(evidence).Contains("Toxiproxy:");
         await Assert.That(evidence).Contains("Service Bus emulator:");
         await Assert.That(evidence).Contains("exitCode=137, oomKilled=False");
         await Assert.That(evidence).Contains("controlled stdout");
         await Assert.That(evidence).Contains("controlled stderr");
 
-        if (!failDatabase)
+        if (!failEmulator)
         {
             await Assert.That(evidence).Contains("running=True");
             await Assert.That(evidence).Contains("healthy dependency");
@@ -59,8 +59,8 @@ public sealed class ServiceBusStartupDiagnosticsTests
     public async Task Unavailable_diagnostics_preserve_the_original_startup_exception_and_stack()
     {
         // Neither container has an ID. Both inspect and log capture must fail independently.
-        await using var database = Container(false);
         await using var emulator = Container(false);
+        await using var proxy = Container(false);
         var original = new InvalidOperationException("original startup failure");
         using var cancelled = new CancellationTokenSource();
         await cancelled.CancelAsync();
@@ -68,7 +68,7 @@ public sealed class ServiceBusStartupDiagnosticsTests
 
         try
         {
-            await ServiceBusStartupDiagnostics.StartAsync(FailAsync, database, emulator, cancelled.Token);
+            await ServiceBusStartupDiagnostics.StartAsync(FailAsync, emulator, proxy, cancelled.Token);
         }
         catch (Exception error)
         {

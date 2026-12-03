@@ -83,7 +83,7 @@ Relayer is in early development. Track progress in [GitHub issues](https://githu
 
 The [design document](https://github.com/thomhurst/Relayer/blob/main/docs/design.md) records architectural contracts and target designs; this page records implementation status.
 
-For application setup, see [the outbox and inbox guide](guides/outbox.md). Kafka application batch handlers remain planned and fail at startup. SQL Server CDC remains planned. The [Service Bus emulator migration to Floci](https://github.com/thomhurst/Relayer/issues/876) is tracked separately.
+For application setup, see [the outbox and inbox guide](guides/outbox.md). Kafka application batch handlers remain planned and fail at startup. SQL Server CDC remains planned. The Service Bus test suite runs on Floci Azure. The [Pub/Sub emulator migration](https://github.com/thomhurst/Relayer/issues/876) is tracked separately.
 
 
 Kafka parallel receive wraps Dekaf 1.29.0's partitioned runtime: consumer-wide handler and buffer
