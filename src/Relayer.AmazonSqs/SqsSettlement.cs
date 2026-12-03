@@ -12,6 +12,19 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
     private readonly MessageOperationTracing _delete = new(tracing, endpoint, MessagingOperation.Settle, "delete");
     private readonly MessageOperationTracing _visibility = new(tracing, endpoint, MessagingOperation.Settle, "change_visibility");
 
+    private readonly EndpointTelemetry? _deleteMetrics = CreateMetrics(tracing, endpoint, "delete");
+    private readonly EndpointTelemetry? _visibilityMetrics = CreateMetrics(tracing, endpoint, "change_visibility");
+
+    private static EndpointTelemetry? CreateMetrics(MessageTracing tracing, MessagingEndpoint endpoint, string operation)
+    {
+        return tracing.Instrumentation?.CreateEndpoint(new()
+        {
+            System = endpoint.System,
+            Destination = endpoint.Destination,
+            OperationName = operation
+        });
+    }
+
     internal ValueTask SettleAsync(MessageContext context)
     {
         var native = context.Features.GetRequired<NativeMessage<SqsDelivery>>();
@@ -51,26 +64,39 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
             throw new NotSupportedException("SQS cannot dead-letter a specific message with metadata. Configure Failure.DeadLetterEndpoint to copy durably before deletion.");
         }
 
-        using var activity = (disposition.Kind == DispositionKind.Complete ? _delete : _visibility).Start();
+        var delete = disposition.Kind == DispositionKind.Complete;
+        using var activity = (delete ? _delete : _visibility).Start();
 
         if (activity is { IsAllDataRequested: true })
         {
             SqsMessageBinding.EnrichActivity(activity, delivery);
         }
 
+        var metrics = delete ? _deleteMetrics : _visibilityMetrics;
+        long started = 0;
+        var failed = true;
+
         try
         {
-            if (disposition.Kind == DispositionKind.Complete)
+            if (!delete)
+            {
+                delivery.Visibility.VisibilityTimeout = VisibilitySeconds(delivery, disposition.Delay);
+            }
+
+            started = metrics is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
+
+            if (delete)
             {
                 var response = await delivery.Client.DeleteMessageAsync(delivery.Delete, token).ConfigureAwait(false);
                 activity?.SetTag("aws.request_id", response.ResponseMetadata?.RequestId);
             }
             else
             {
-                delivery.Visibility.VisibilityTimeout = VisibilitySeconds(delivery, disposition.Delay);
                 var response = await delivery.Client.ChangeMessageVisibilityAsync(delivery.Visibility, token).ConfigureAwait(false);
                 activity?.SetTag("aws.request_id", response.ResponseMetadata?.RequestId);
             }
+
+            failed = false;
         }
         catch (AmazonSQSException error)
         {
@@ -82,6 +108,13 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
         {
             MessageOperationTracing.Fail(activity, "_OTHER");
             throw;
+        }
+        finally
+        {
+            if (started != 0)
+            {
+                metrics!.RecordDuration(Stopwatch.GetElapsedTime(started), failed);
+            }
         }
     }
 

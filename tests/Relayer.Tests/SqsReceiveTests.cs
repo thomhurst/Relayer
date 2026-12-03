@@ -111,7 +111,9 @@ public sealed class SqsReceiveTests
         var time = new ManualTime();
         using var delivery = new SqsDelivery(client, "url", time);
         delivery.Prepare(Message("body", 1), time.GetTimestamp(), "request");
-        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), [], instrumentation: instrumentation);
         var settlement = new SqsSettlement(tracing, new()
         {
             System = "aws_sqs",
@@ -125,6 +127,53 @@ public sealed class SqsReceiveTests
         await Assert.That(client.Deletes).IsEqualTo(0);
         await settlement.SettleAsync(delivery, Disposition.Complete, default);
         await Assert.That(client.Deletes).IsEqualTo(1);
+        await settlement.SettleAsync(delivery, Disposition.SettledByHandler, default);
+
+        var operations = metrics.Values.Where(value => value.Name == "messaging.client.operation.duration")
+            .Select(value => value.Tags["messaging.operation.name"]).ToArray();
+        await Assert.That(operations).IsEquivalentTo(new[] { "change_visibility", "delete" });
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Delete_duration_records_once_after_native_completion(bool fail)
+    {
+        var response = new TaskCompletionSource<DeleteMessageResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new ReceiveClient { DeleteResponse = response.Task };
+        using var delivery = new SqsDelivery(client, "url");
+        delivery.Prepare(Message("body", 1), TimeProvider.System.GetTimestamp(), null);
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), [], instrumentation: instrumentation);
+        var settlement = new SqsSettlement(tracing, new()
+        {
+            System = "aws_sqs",
+            Destination = "orders"
+        });
+
+        var pending = settlement.SettleAsync(delivery, Disposition.Complete, default);
+        await Assert.That(client.Deletes).IsEqualTo(1);
+        await Assert.That(metrics.Values.IsEmpty).IsTrue();
+
+        if (fail)
+        {
+            response.SetException(new AmazonSQSException("denied") { ErrorCode = "AccessDenied" });
+            await Assert.That(async () => await pending).Throws<AmazonSQSException>();
+        }
+        else
+        {
+            response.SetResult(new());
+            await pending;
+        }
+
+        var duration = metrics.Values.Single();
+        await Assert.That(duration.Name).IsEqualTo("messaging.client.operation.duration");
+        await Assert.That(duration.Number).IsGreaterThan(0);
+        await Assert.That(duration.Tags["messaging.system"]).IsEqualTo("aws_sqs");
+        await Assert.That(duration.Tags["messaging.destination.name"]).IsEqualTo("orders");
+        await Assert.That(duration.Tags["messaging.operation.name"]).IsEqualTo("delete");
+        await Assert.That(duration.Tags.GetValueOrDefault("error.type")).IsEqualTo(fail ? "_OTHER" : null);
     }
 
     [Test]
@@ -434,6 +483,7 @@ public sealed class SqsReceiveTests
     {
         internal readonly Channel<Message> Deliveries = Channel.CreateUnbounded<Message>();
         internal readonly ConcurrentQueue<int> Visibility = new();
+        internal Task<DeleteMessageResponse>? DeleteResponse;
         internal int Deletes;
         internal int Sends;
         internal Exception? PollFailure;
@@ -473,7 +523,7 @@ public sealed class SqsReceiveTests
         public override Task<DeleteMessageResponse> DeleteMessageAsync(DeleteMessageRequest request, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref Deletes);
-            return Task.FromResult(new DeleteMessageResponse());
+            return DeleteResponse ?? Task.FromResult(new DeleteMessageResponse());
         }
 
         public override Task<ChangeMessageVisibilityResponse> ChangeMessageVisibilityAsync(ChangeMessageVisibilityRequest request, CancellationToken cancellationToken = default)
