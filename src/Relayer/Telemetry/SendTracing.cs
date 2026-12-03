@@ -269,15 +269,20 @@ public sealed class SendTracing
             return;
         }
 
-        activity.SetTag("messaging.message.id", Read(message, _names.Id));
-        activity.SetTag("cloudevents.event_type", Read(message, _names.Type));
-        activity.SetTag("cloudevents.event_source", Read(message, _names.Source));
+        SetIdentityTags(activity, message, _names);
         activity.SetTag("messaging.message.conversation_id", Read(message, _names.CorrelationId));
 
         if (_tracing.Options.IncludeBodySize)
         {
             activity.SetTag("messaging.message.body.size", message.Body.Length);
         }
+    }
+
+    internal static void SetIdentityTags(Activity activity, OutgoingMessage message, HeaderNames names)
+    {
+        activity.SetTag("messaging.message.id", Read(message, names.Id));
+        activity.SetTag("cloudevents.event_type", Read(message, names.Type));
+        activity.SetTag("cloudevents.event_source", Read(message, names.Source));
     }
 
     private static string? Read(OutgoingMessage message, string name)

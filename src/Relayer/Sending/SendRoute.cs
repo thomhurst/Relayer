@@ -520,9 +520,16 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
             if (_activity is { IsAllDataRequested: true } activity)
             {
-                activity.SetTag("messaging.message.id", MessageId);
-                activity.SetTag("cloudevents.event_type", _route._wireType);
-                activity.SetTag("cloudevents.event_source", _route._options.Source);
+                if (_route._options.EnvelopeMode == MessageEnvelopeMode.Raw)
+                {
+                    SendTracing.SetIdentityTags(activity, outgoing, _route._options.HeaderNames);
+                }
+                else
+                {
+                    activity.SetTag("messaging.message.id", MessageId);
+                    activity.SetTag("cloudevents.event_type", _route._wireType);
+                    activity.SetTag("cloudevents.event_source", _route._options.Source);
+                }
 
                 if (_route._tracing!.IncludeBodySize)
                 {

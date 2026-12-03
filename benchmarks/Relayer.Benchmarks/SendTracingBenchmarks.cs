@@ -27,6 +27,7 @@ public class SendTracingBenchmarks
     private readonly SendOrder _message = new(42);
     private readonly OutgoingMessage _serialized = new("orders", new byte[] { 1 },
         new KeyValuePair<string, WireString>[] { new("x-route", new("east")), new("x-route", new("west")) });
+    private readonly RegionalSendOrder _rawMessage = new(42, "west");
     private readonly ArrayBufferWriter<byte> _body = new();
     private readonly OutgoingMessage[] _batch = [new("orders", new byte[] { 1 }), new("orders", new byte[] { 2 })];
 
@@ -45,8 +46,14 @@ public class SendTracingBenchmarks
         services.AddRelayer(builder =>
         {
             builder.AddMessageTypesFromThisAssembly();
-            builder.AddTransport<SendBenchmarkOptions, SendBenchmarkOptions>("sink",
-                transport => transport.Send<SendOrder>("orders"));
+            builder.AddTransport<SendBenchmarkOptions, SendBenchmarkOptions>("sink", transport =>
+            {
+                transport.Send<SendOrder>("orders");
+                transport.Send<RegionalSendOrder>("orders", route => route.SendOptions = new()
+                {
+                    EnvelopeMode = MessageEnvelopeMode.Raw,
+                });
+            });
         });
         _provider = services.BuildServiceProvider();
         var tracing = _provider.GetRequiredService<MessageTracing>();
@@ -112,6 +119,17 @@ public class SendTracingBenchmarks
     public ValueTask SerializedSendWithRepeatedHeaders()
     {
         return _sink.SendAsync(_serialized, default);
+    }
+
+    [Benchmark, BenchmarkCategory("Single")]
+    public ValueTask RawDirectSend()
+    {
+        return _sender.SendWithoutOutboxAsync(_rawMessage, static options =>
+        {
+            options.Headers["ce_id"] = "legacy-42";
+            options.Headers["ce_type"] = "legacy.invoice";
+            options.Headers["ce_source"] = "/legacy";
+        });
     }
 
     [Benchmark(Baseline = true), BenchmarkCategory("Batch")]
