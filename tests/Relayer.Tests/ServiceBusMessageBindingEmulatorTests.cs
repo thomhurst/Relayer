@@ -1,12 +1,9 @@
 using System.Diagnostics.Tracing;
 using Azure.Core.Diagnostics;
 using Azure.Messaging.ServiceBus;
-using DotNet.Testcontainers.Builders;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
-using Testcontainers.MsSql;
-using Testcontainers.ServiceBus;
 
 namespace Relayer.Tests;
 
@@ -20,11 +17,7 @@ public partial class ServiceBusMessageBindingTests
         return RoundTripAsync(nativeOnly, ["complete", "abandon", "defer"]);
     }
 
-    // The emulator can fault the queue entity on the first dead-letter read and detach the
-    // dead-letter receiver, so final completion fails with MessageLockLost. The native SDK
-    // alone reproduces it. Re-enable once the emulator is fixed or replaced (#139, #876).
     [Test]
-    [Skip("Azure Service Bus emulator faults the entity on the first dead-letter read: https://github.com/thomhurst/Relayer/issues/139")]
     [Arguments(false)]
     [Arguments(true)]
     public Task Native_dead_letter_round_trips_against_service_bus_emulator(bool nativeOnly)
@@ -43,7 +36,7 @@ public partial class ServiceBusMessageBindingTests
         // Both cases share the emulator: each settles on its own queue.
         var queue = TestContext.Current!.Isolation.GetIsolatedName("settlement");
         await stack.CreateQueueAsync(queue, false, token);
-        await using var client = new ServiceBusClient(emulator.GetConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
         await using var sender = client.CreateSender(queue);
         await using var receiver = client.CreateReceiver(queue);
         await using var deadLetters = client.CreateReceiver(queue, new ServiceBusReceiverOptions { SubQueue = SubQueue.DeadLetter });

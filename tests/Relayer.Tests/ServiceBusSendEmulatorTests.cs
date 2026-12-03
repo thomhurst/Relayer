@@ -1,13 +1,10 @@
 using System.Diagnostics.Metrics;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
-using DotNet.Testcontainers.Builders;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
-using Testcontainers.MsSql;
-using Testcontainers.ServiceBus;
 
 namespace Relayer.Tests;
 
@@ -21,8 +18,8 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var queue = TestContext.Current!.Isolation.GetIsolatedName("callback-cancellation");
         var options = new ServiceBusTransportOptions { Client = client };
         options.Queues.Add(new(queue));
@@ -71,11 +68,11 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString(), new ServiceBusClientOptions
+        await using var client = new ServiceBusClient(stack.ConnectionString, new ServiceBusClientOptions
         {
             RetryOptions = new ServiceBusRetryOptions { MaxRetries = 0 }
         });
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var queue = TestContext.Current!.Isolation.GetIsolatedName("batch-isolation");
         var options = new ServiceBusTransportOptions { Client = client, AdministrationClient = admin };
         options.Queues.Add(new(queue)
@@ -116,8 +113,8 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var queue = TestContext.Current!.Isolation.GetIsolatedName("route-native").ToLowerInvariant();
         var destination = queue.ToUpperInvariant();
         var services = new ServiceCollection();
@@ -171,8 +168,8 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var topic = TestContext.Current!.Isolation.GetIsolatedName("trusted-topic");
         var provisionOptions = new ServiceBusTransportOptions { Client = client, AdministrationClient = admin };
         provisionOptions.Topics.Add(new(topic)
@@ -237,8 +234,8 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var isolation = TestContext.Current!.Isolation;
         var window = duplicateDetection ? TimeSpan.FromSeconds(20) : TimeSpan.FromMinutes(1);
         var ttl = duplicateDetection ? TimeSpan.FromMinutes(30) : TimeSpan.MaxValue;
@@ -296,7 +293,8 @@ public class ServiceBusSendEmulatorTests
             var drift = await transport.ApplyTopologyAsync(TopologyMode.Provision, token);
             await Assert.That(drift.Differences.Count).IsEqualTo(duplicateDetection ? 5 : 3);
 
-            var actualTtl = duplicateDetection ? "00:30:00" : "01:00:00";
+            // Floci uses its native 14-day default when the SDK omits the TTL.
+            var actualTtl = duplicateDetection ? "00:30:00" : "14.00:00:00";
 
             foreach (string entity in new[] { queue.Name, topic.Name, topic.Name + "/Subscriptions/" + subscription.SubscriptionName })
             {
@@ -328,8 +326,8 @@ public class ServiceBusSendEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var queue = TestContext.Current!.Isolation.GetIsolatedName("duplicate-detection");
         var options = new ServiceBusTransportOptions { Client = client, AdministrationClient = admin };
         options.Queues.Add(new(queue)
@@ -390,12 +388,11 @@ public class ServiceBusSendEmulatorTests
         metrics.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref sent, count));
         metrics.Start();
         var stack = await SharedBrokers.ServiceBus.Value;
-        var emulator = stack.Emulator;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var token = timeout.Token;
         using var capture = new SendDurationCapture(instrumentation);
-        await using var client = new ServiceBusClient(emulator.GetConnectionString());
-        var admin = new ServiceBusAdministrationClient(emulator.GetHttpConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var options = new ServiceBusTransportOptions { Client = client, AdministrationClient = admin };
         // Match the emulator's documented TTL/size quotas and its duplicate-window default.
         options.Queues.Add(new("send-orders")

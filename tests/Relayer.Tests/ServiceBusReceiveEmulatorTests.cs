@@ -8,17 +8,13 @@ using System.Threading.Channels;
 using Azure.Core.Amqp;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
-using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
-using DotNet.Testcontainers.Networks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
 using Relayer.AzureServiceBus;
 using Relayer.HealthChecks;
 using Relayer.Transports;
-using Testcontainers.MsSql;
-using Testcontainers.ServiceBus;
 
 namespace Relayer.Tests;
 
@@ -182,7 +178,7 @@ public sealed class ServiceBusReceiveEmulatorTests
         var stack = await SharedBrokers.ServiceBus.Value.WaitAsync(token);
         var queue = TestContext.Current!.Isolation.GetIsolatedName("poison-body");
         await stack.CreateQueueAsync(queue, false, token);
-        await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
+        await using var client = new ServiceBusClient(stack.ConnectionString);
         await using var sender = client.CreateSender(queue);
         await using var deadLetters = client.CreateReceiver(queue, new ServiceBusReceiverOptions
         {
@@ -298,40 +294,14 @@ public sealed class ServiceBusReceiveEmulatorTests
 
 // Entities for one test on the session's shared emulator. A test that restarts the emulator
 // asks for a dedicated one, reached through a proxy that keeps its public ports stable.
-internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
+internal sealed class ServiceBusReceiveBroker(ServiceBusStack stack, bool dedicated = false) : IAsyncDisposable
 {
-    private readonly INetwork? _network;
-    private readonly MsSqlContainer? _database;
-    private readonly ServiceBusContainer _emulator;
-    private readonly IContainer? _proxy;
-    private readonly string? _configurationPath;
     private readonly List<string> _queues = [];
     private bool _topic;
 
-    internal string ConnectionString => ThroughProxy(_emulator.GetConnectionString(), ServiceBusBuilder.ServiceBusPort);
+    internal string ConnectionString => stack.ConnectionString;
 
-    internal string AdministrationConnectionString => ThroughProxy(_emulator.GetHttpConnectionString(), ServiceBusBuilder.ServiceBusHttpPort);
-
-    private ServiceBusReceiveBroker(ServiceBusContainer emulator)
-    {
-        _emulator = emulator;
-    }
-
-    private ServiceBusReceiveBroker(INetwork network, MsSqlContainer database, ServiceBusContainer emulator, IContainer proxy, string configurationPath)
-    {
-        _network = network;
-        _database = database;
-        _emulator = emulator;
-        _proxy = proxy;
-        _configurationPath = configurationPath;
-    }
-
-    private string ThroughProxy(string connectionString, int port)
-    {
-        return _proxy is null ? connectionString : connectionString.Replace(
-                new UriBuilder("sb", _emulator.Hostname, _emulator.GetMappedPublicPort(port)).ToString(),
-                new UriBuilder("sb", _proxy.Hostname, _proxy.GetMappedPublicPort(port)).ToString(), StringComparison.Ordinal);
-    }
+    internal string AdministrationConnectionString => stack.AdministrationConnectionString;
 
     internal static async Task<ServiceBusReceiveBroker> StartAsync(string[]? queues = null,
         string[]? sessions = null, bool includeTopic = false, bool dedicated = false)
@@ -340,7 +310,7 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
         {
             using var creation = new CancellationTokenSource(TimeSpan.FromMinutes(16));
             var stack = await SharedBrokers.ServiceBus.Value.WaitAsync(creation.Token);
-            var shared = new ServiceBusReceiveBroker(stack.Emulator);
+            var shared = new ServiceBusReceiveBroker(stack);
 
             try
             {
@@ -385,10 +355,6 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
 
         using var provisioning = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         var token = provisioning.Token;
-        var network = new NetworkBuilder().Build();
-        var databaseBuilder = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04")
-            .WithNetwork(network).WithNetworkAliases(ServiceBusBuilder.DatabaseNetworkAlias);
-        var configurationPath = Path.Combine(AppContext.BaseDirectory, "servicebus-receive-" + Guid.NewGuid().ToString("N") + ".json");
         var configuration = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "servicebus-config.json"), token))!;
         var nativeNamespace = configuration["UserConfig"]!["Namespaces"]![0]!;
         var nativeQueues = nativeNamespace["Queues"]!.AsArray();
@@ -416,71 +382,8 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
                 """));
         }
 
-        await File.WriteAllTextAsync(configurationPath, configuration.ToJsonString(), token);
-        var emulatorBuilder = new ServiceBusBuilder("mcr.microsoft.com/azure-messaging/servicebus-emulator:2.0.0")
-            .WithAcceptLicenseAgreement(true).WithConfig(configurationPath).WithNetworkAliases("servicebus");
-        // Keep Docker's public bindings alive while the upstream emulator stops and starts.
-        // Use the same pinned Toxiproxy image as the Pub/Sub reconnect fixture.
-        var proxyBuilder = new ContainerBuilder("ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa")
-            .WithNetwork(network).WithPortBinding(5672, true).WithPortBinding(5300, true)
-            .WithResourceMapping(Encoding.UTF8.GetBytes("""
-                [
-                  { "name": "amqp", "listen": "0.0.0.0:5672", "upstream": "servicebus:5672", "enabled": true },
-                  { "name": "management", "listen": "0.0.0.0:5300", "upstream": "servicebus:5300", "enabled": true }
-                ]
-                """), FilePath.Of("/proxies.json"))
-            .WithCommand("-host=127.0.0.1", "-config", "/proxies.json")
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Populated proxies from file"));
-
-        if (OperatingSystem.IsLinux())
-        {
-            databaseBuilder = databaseBuilder.WithPortBinding("20000-29999", "1433");
-            emulatorBuilder = emulatorBuilder.WithPortBinding("20000-29999", "5672").WithPortBinding("20000-29999", "5300");
-            proxyBuilder = proxyBuilder.WithPortBinding("20000-29999", "5672").WithPortBinding("20000-29999", "5300");
-        }
-
-        var database = databaseBuilder.Build();
-        var emulator = emulatorBuilder.WithMsSqlContainer(network, database, ServiceBusBuilder.DatabaseNetworkAlias).Build();
-        var proxy = proxyBuilder.Build();
-        var broker = new ServiceBusReceiveBroker(network, database, emulator, proxy, configurationPath);
-
-        try
-        {
-            await ServiceBusStartupDiagnostics.StartAsync(async ct =>
-            {
-                await emulator.StartAsync(ct);
-                await proxy.StartAsync(ct);
-            }, database, emulator, token);
-            return broker;
-        }
-        catch (OperationCanceledException error) when (provisioning.IsCancellationRequested)
-        {
-            await CleanupFailedStartupAsync();
-            throw new TimeoutException("Service Bus emulator provisioning exceeded 15 minutes (image pulls and container readiness).", error);
-        }
-        catch
-        {
-            await CleanupFailedStartupAsync();
-            throw;
-        }
-
-        async Task CleanupFailedStartupAsync()
-        {
-            try
-            {
-                await broker.DisposeAsync();
-            }
-            catch (Exception cleanupError)
-            {
-                try
-                {
-                    Console.Error.WriteLine($"Service Bus startup cleanup failed: {cleanupError}");
-                }
-                catch (Exception)
-                { /* Preserve the startup failure even if output is unavailable. */
-                }
-            }
-        }
+        var dedicatedStack = await ServiceBusStack.StartAsync(Encoding.UTF8.GetBytes(configuration.ToJsonString()));
+        return new(dedicatedStack, dedicated: true);
 
         void AddQueue(string name, bool session)
         {
@@ -496,13 +399,13 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
         // Close established AMQP connections and reject new ones before stopping the
         // upstream. A listening proxy can leave the SDK waiting on an AMQP handshake.
         await ToggleAmqpProxyAsync(GetDedicatedProxy(), token);
-        await _emulator.StopAsync(token);
+        await stack.Emulator.StopAsync(token);
     }
 
     internal async Task ReconnectAsync(CancellationToken token)
     {
         var proxy = GetDedicatedProxy();
-        await _emulator.StartAsync(token);
+        await stack.Emulator.StartAsync(token);
         await ToggleAmqpProxyAsync(proxy, token);
     }
 
@@ -518,13 +421,12 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
 
     private IContainer GetDedicatedProxy()
     {
-        return _proxy
-            ?? throw new InvalidOperationException("Stopping the emulator needs StartAsync(dedicated: true); other tests share this one.");
+        return dedicated ? stack.Proxy : throw new InvalidOperationException("Stopping the emulator needs StartAsync(dedicated: true); other tests share this one.");
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_proxy is null)
+        if (!dedicated)
         {
             // Throwing here would replace an exception unwinding through await using; the session removes the emulator.
             try
@@ -549,40 +451,7 @@ internal sealed class ServiceBusReceiveBroker : IAsyncDisposable
             return;
         }
 
-        try
-        {
-            await _proxy.DisposeAsync();
-        }
-        finally
-        {
-            await DisposeBrokerAsync();
-        }
-    }
-
-    private async ValueTask DisposeBrokerAsync()
-    {
-        try
-        {
-            await _emulator.DisposeAsync();
-        }
-        finally
-        {
-            try
-            {
-                await _database!.DisposeAsync();
-            }
-            finally
-            {
-                try
-                {
-                    await _network!.DisposeAsync();
-                }
-                finally
-                {
-                    File.Delete(_configurationPath!);
-                }
-            }
-        }
+        await stack.DisposeAsync();
     }
 }
 

@@ -1,10 +1,10 @@
+using System.Text;
 using Azure.Messaging.ServiceBus.Administration;
 using DotNet.Testcontainers.Builders;
+using DotNet.Testcontainers.Configurations;
 using DotNet.Testcontainers.Containers;
 using DotNet.Testcontainers.Images;
 using DotNet.Testcontainers.Networks;
-using Testcontainers.MsSql;
-using Testcontainers.ServiceBus;
 
 namespace Relayer.Tests;
 
@@ -74,7 +74,7 @@ public static class SharedBrokers
     internal static SessionResource<ServiceBusStack> ServiceBus
     {
         get;
-    } = new(ServiceBusStack.StartAsync);
+    } = new(() => ServiceBusStack.StartAsync());
 
     private static async Task<IContainer> StartRabbitMqAsync(bool delayedPlugin)
     {
@@ -124,37 +124,86 @@ internal sealed class SessionResource<T>(Func<Task<T>> start) where T : IAsyncDi
     }
 }
 
-// The session's Service Bus emulator and its SQL Server. Tests create their own entities on it through
-// the administration client; a test that restarts the emulator starts a dedicated one instead.
-internal sealed class ServiceBusStack(INetwork network, MsSqlContainer database, ServiceBusContainer emulator) : IAsyncDisposable
+// Floci owns the Artemis sidecar. The proxy keeps both client endpoints stable across restarts.
+internal sealed class ServiceBusStack(INetwork brokerNetwork, INetwork clientNetwork, IContainer emulator, IContainer proxy) : IAsyncDisposable
 {
-    internal ServiceBusContainer Emulator => emulator;
+    internal IContainer Emulator => emulator;
 
-    internal static async Task<ServiceBusStack> StartAsync()
+    internal IContainer Proxy => proxy;
+
+    internal string ConnectionString => ConnectionStringFor(5672);
+
+    internal string AdministrationConnectionString => ConnectionStringFor(4577);
+
+    private string ConnectionStringFor(int port)
     {
-        // Image pulls and dependency readiness have their own bounded setup budget.
+        return $"Endpoint=sb://{proxy.Hostname}:{proxy.GetMappedPublicPort(port)};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=devkey;UseDevelopmentEmulator=true;";
+    }
+
+    internal static async Task<ServiceBusStack> StartAsync(byte[]? topology = null)
+    {
         using var provisioning = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-        var network = new NetworkBuilder().Build();
-        var databaseBuilder = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04")
-            .WithNetwork(network).WithNetworkAliases(ServiceBusBuilder.DatabaseNetworkAlias);
-        var emulatorBuilder = new ServiceBusBuilder("mcr.microsoft.com/azure-messaging/servicebus-emulator:2.0.0")
-            .WithAcceptLicenseAgreement(true).WithConfig(Path.Combine(AppContext.BaseDirectory, "servicebus-config.json"));
+        // The full Artemis container name must fit in a 63-character DNS label.
+        var resourceNamespace = Guid.NewGuid().ToString("N");
+        // Floci asks Docker to publish the sidecar's AMQP and admin ports. Keep the broker
+        // on an internal network so only the fixture's loopback client endpoints are published.
+        var brokerNetworkName = $"relayer-{resourceNamespace}";
+        var brokerNetwork = new NetworkBuilder().WithName(brokerNetworkName)
+            .WithCreateParameterModifier(static parameters => parameters.Internal = true)
+            .WithOption("com.docker.network.bridge.gateway_mode_ipv4", "isolated").Build();
+        var clientNetwork = new NetworkBuilder().Build();
+        var emulatorBuilder = new ContainerBuilder("floci/floci-az:0.18.0@sha256:2fd1b14fb921e5039c81cb4faa1ae6d8c2cb4610c32ac1defc5f3cee8a394cfe")
+            .WithCreateParameterModifier(BindLoopback).WithNetwork(clientNetwork).WithNetwork(brokerNetwork).WithNetworkAliases("servicebus").WithPortBinding(4577, true)
+            .WithBindMount(TestcontainersSettings.DockerSocketOverride ?? "/var/run/docker.sock", "/var/run/docker.sock")
+            .WithEnvironment("FLOCI_AZ_DOCKER_RESOURCE_NAMESPACE", resourceNamespace)
+            .WithEnvironment("FLOCI_AZ_SERVICES_DOCKER_NETWORK", brokerNetworkName)
+            .WithEnvironment("FLOCI_AZ_SERVICES_SERVICE_BUS_MOCKED", "false")
+            .WithEnvironment("FLOCI_AZ_SERVICES_SERVICE_BUS_START_ON_BOOT", "true")
+            .WithEnvironment("FLOCI_AZ_SERVICES_SERVICE_BUS_AMQP_PORT", "0")
+            .WithEnvironment("FLOCI_AZ_SERVICES_SERVICE_BUS_AMQP_TLS_PORT", "0")
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(request => request.ForPort(4577).ForPath("/ready")));
+
+        if (topology is not null)
+        {
+            emulatorBuilder = emulatorBuilder.WithResourceMapping(topology, FilePath.Of("/ServiceBus_Emulator/ConfigFiles/Config.json"));
+        }
+
+        var proxyBuilder = new ContainerBuilder("ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa")
+            .WithCreateParameterModifier(BindLoopback).WithNetwork(clientNetwork).WithNetwork(brokerNetwork).WithPortBinding(5672, true).WithPortBinding(4577, true)
+            .WithResourceMapping(Encoding.UTF8.GetBytes($$"""
+                [
+                  { "name": "amqp", "listen": "0.0.0.0:5672", "upstream": "floci-az-{{resourceNamespace}}-servicebus-default:5672", "enabled": true },
+                  { "name": "management", "listen": "0.0.0.0:4577", "upstream": "servicebus:4577", "enabled": true }
+                ]
+                """), FilePath.Of("/proxies.json"))
+            .WithCommand("-host=127.0.0.1", "-config", "/proxies.json")
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Populated proxies from file"));
 
         if (OperatingSystem.IsLinux())
         {
-            // Keep every published dependency port outside Linux's outbound ephemeral range,
-            // matching the Kafka fixture's mitigation for moby/moby#54079.
-            databaseBuilder = databaseBuilder.WithPortBinding("20000-29999", "1433");
-            emulatorBuilder = emulatorBuilder.WithPortBinding("20000-29999", "5672").WithPortBinding("20000-29999", "5300");
+            emulatorBuilder = emulatorBuilder.WithPortBinding("20000-29999", "4577");
+            proxyBuilder = proxyBuilder.WithPortBinding("20000-29999", "5672").WithPortBinding("20000-29999", "4577");
         }
 
-        var database = databaseBuilder.Build();
-        var stack = new ServiceBusStack(network, database,
-            emulatorBuilder.WithMsSqlContainer(network, database, ServiceBusBuilder.DatabaseNetworkAlias).Build());
-        await StartWithCleanupAsync(
-            () => ServiceBusStartupDiagnostics.StartAsync(stack.Emulator.StartAsync, database, stack.Emulator, provisioning.Token),
-            stack.DisposeAsync, provisioning.Token, ReportCleanupFailure);
+        var emulator = emulatorBuilder.Build();
+        var proxy = proxyBuilder.Build();
+        var stack = new ServiceBusStack(brokerNetwork, clientNetwork, emulator, proxy);
+        await StartWithCleanupAsync(() => ServiceBusStartupDiagnostics.StartAsync(async token =>
+        {
+            await brokerNetwork.CreateAsync(token);
+            await clientNetwork.CreateAsync(token);
+            await emulator.StartAsync(token);
+            await proxy.StartAsync(token);
+        }, emulator, proxy, provisioning.Token), stack.DisposeAsync, provisioning.Token, ReportCleanupFailure);
         return stack;
+
+        static void BindLoopback(Docker.DotNet.Models.CreateContainerParameters parameters)
+        {
+            foreach (var binding in parameters.HostConfig!.PortBindings!.Values.SelectMany(bindings => bindings))
+            {
+                binding.HostIP = "127.0.0.1";
+            }
+        }
     }
 
     internal static async Task StartWithCleanupAsync(Func<Task> start, Func<ValueTask> cleanup,
@@ -202,7 +251,7 @@ internal sealed class ServiceBusStack(INetwork network, MsSqlContainer database,
     // The properties of the emulator's configured queues, within its documented TTL and size quotas.
     internal Task CreateQueueAsync(string name, bool requiresSession, CancellationToken token)
     {
-        return new ServiceBusAdministrationClient(emulator.GetHttpConnectionString()).CreateQueueAsync(new CreateQueueOptions(name)
+        return new ServiceBusAdministrationClient(AdministrationConnectionString).CreateQueueAsync(new CreateQueueOptions(name)
         {
             RequiresSession = requiresSession,
             LockDuration = TimeSpan.FromMinutes(1),
@@ -215,20 +264,16 @@ internal sealed class ServiceBusStack(INetwork network, MsSqlContainer database,
 
     public async ValueTask DisposeAsync()
     {
-        try
+        // Dispose in reverse dependency order, including when startup or graceful shutdown fails.
+        await using var brokerBridge = brokerNetwork;
+        await using var clientBridge = clientNetwork;
+        await using var floci = emulator;
+        await using var endpoints = proxy;
+
+        if (floci.State == TestcontainersStates.Running)
         {
-            await emulator.DisposeAsync();
-        }
-        finally
-        {
-            try
-            {
-                await database.DisposeAsync();
-            }
-            finally
-            {
-                await network.DisposeAsync();
-            }
+            // Floci removes the Artemis sidecar during graceful shutdown.
+            await floci.StopAsync();
         }
     }
 }

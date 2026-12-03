@@ -5,13 +5,13 @@ using DotNet.Testcontainers.Containers;
 namespace Relayer.Tests;
 
 // Testcontainers includes exit code/logs for the container whose readiness failed, but not
-// Docker's OOM state or the SQL dependency when the dependent emulator fails.
+// Docker's OOM state or the other container when the emulator or its proxy fails.
 internal static class ServiceBusStartupDiagnostics
 {
     internal const string EvidenceKey = "ServiceBusStartupDiagnostics";
 
     internal static async Task StartAsync(Func<CancellationToken, Task> start,
-        IContainer database, IContainer emulator, CancellationToken token)
+        IContainer emulator, IContainer proxy, CancellationToken token)
     {
         try
         {
@@ -22,7 +22,7 @@ internal static class ServiceBusStartupDiagnostics
             // Never use the expired provisioning token for diagnostics. Each operation has its
             // own budget, so an unavailable inspect endpoint cannot hide available logs.
             var evidence = new StringBuilder("Service Bus startup failed. Exit 137 alone does not prove OOM.\n");
-            await CaptureAsync("SQL Server", database, evidence);
+            await CaptureAsync("Toxiproxy", proxy, evidence);
             await CaptureAsync("Service Bus emulator", emulator, evidence);
             var report = evidence.ToString();
             error.Data[EvidenceKey] = report;

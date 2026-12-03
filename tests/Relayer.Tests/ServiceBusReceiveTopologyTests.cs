@@ -55,12 +55,12 @@ public sealed class ServiceBusReceiveTopologyTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
         var queue = TestContext.Current!.Isolation.GetIsolatedName("validate-dual-role");
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         await stack.CreateQueueAsync(queue, false, token);
 
         try
         {
-            await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
+            await using var client = new ServiceBusClient(stack.ConnectionString);
             var options = new ServiceBusTransportOptions { Client = client };
             options.Queues.Add(new(queue));
             var consumer = new ConsumerDefinition<ServiceBusConsumerOptions>(queue, new(), [], 1, 1, TimeSpan.FromMilliseconds(100));
@@ -187,13 +187,13 @@ public sealed class ServiceBusReceiveTopologyTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
         string queue = TestContext.Current!.Isolation.GetIsolatedName("delivery-limit");
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         var declaration = new CreateQueueOptions(queue) { MaxDeliveryCount = limit };
         await admin.CreateQueueAsync(declaration, token);
 
         try
         {
-            await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
+            await using var client = new ServiceBusClient(stack.ConnectionString);
             var services = new ServiceCollection();
             int attempts = 0;
             services.AddSingleton(new ServiceBusReceiveTests.Control

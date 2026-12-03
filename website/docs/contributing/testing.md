@@ -18,17 +18,19 @@ run ends:
 | Broker | Shared instance | What each test owns |
 |---|---|---|
 | RabbitMQ | one broker, and a second with the delayed-message plugin | a virtual host, through `RabbitMqTopologyTests.Broker.StartAsync` |
-| Service Bus emulator | one emulator with its SQL Server | queues, topics and subscriptions it creates through the administration client |
+| Service Bus | one Floci Azure emulator with an Artemis broker | queues, topics and subscriptions it creates through the administration client |
 | Floci | one container for SQS and SNS | uniquely named queues and topics |
 
-Floci tests use `floci/floci:nightly`. The shared container and dedicated conformance
+SQS and SNS tests use `floci/floci:nightly`. The shared container and dedicated conformance
 containers always pull the image at startup so cached images do not hide nightly
 updates. These tests require registry access and track Floci's unreleased changes.
 
 A test that changes the whole broker, such as stopping it to simulate an outage, asks
-for a dedicated one with `dedicated: true`. Keep those rare: each dedicated Service
-Bus emulator brings its own SQL Server, and ten of them starting together exhaust
-Docker's memory.
+for a dedicated one with `dedicated: true`. Each dedicated Service Bus fixture has its own Docker network and Floci resource namespace.
+Floci Azure 0.18.0 uses the Linux Docker socket to manage its Artemis sidecar. The
+sidecar runs on an isolated internal bridge. Toxiproxy provides stable loopback
+endpoints while the emulator restarts. Run these tests on the Docker host with
+Docker Engine 28 or later.
 
 When you add a broker test, use the shared instance and name everything the test
 creates uniquely, for example with `TestContext.Current!.Isolation`. Do not add

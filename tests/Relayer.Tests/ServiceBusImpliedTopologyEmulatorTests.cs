@@ -21,7 +21,7 @@ public sealed class ServiceBusImpliedTopologyEmulatorTests
         var queue = isolation.GetIsolatedName("implied-orders");
         var sessions = isolation.GetIsolatedName("implied-sessions");
         var topic = isolation.GetIsolatedName("implied-events");
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         await stack.CreateQueueAsync(queue, false, token);
         await stack.CreateQueueAsync(sessions, true, token);
         await admin.CreateTopicAsync(new CreateTopicOptions(topic)
@@ -39,7 +39,7 @@ public sealed class ServiceBusImpliedTopologyEmulatorTests
 
         try
         {
-            await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
+            await using var client = new ServiceBusClient(stack.ConnectionString);
             var received = Channel.CreateUnbounded<string>();
             var services = new ServiceCollection();
             services.AddSingleton(received);
@@ -124,13 +124,13 @@ public sealed class ServiceBusImpliedTopologyEmulatorTests
         {
             DefaultMessageTimeToLive = TimeSpan.FromHours(1)
         };
-        var admin = new ServiceBusAdministrationClient(stack.Emulator.GetHttpConnectionString());
+        var admin = new ServiceBusAdministrationClient(stack.AdministrationConnectionString);
         await admin.CreateTopicAsync(topic, token);
 
         try
         {
             await admin.CreateSubscriptionAsync(subscription, token);
-            await using var client = new ServiceBusClient(stack.Emulator.GetConnectionString());
+            await using var client = new ServiceBusClient(stack.ConnectionString);
             var received = Channel.CreateUnbounded<string>();
             var services = new ServiceCollection();
             services.AddSingleton(received);
