@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text;
+using System.Threading.Channels;
 using Amazon.Runtime;
 using Amazon.SQS;
 using Amazon.SQS.Model;
@@ -72,6 +74,71 @@ public sealed class SqsConsumerControlTests
         await control.StopAsync(token);
         await Assert.That(await health.GetStateAsync(declaration, token)).IsNull();
         await ServiceBusReceiveTests.Stop(provider);
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Process_spans_follow_each_producer_after_a_traced_consumer_start(bool autoStart)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        using var client = new SqsReceiveTests.ReceiveClient();
+        await using var provider = Provider(client, autoStart);
+        var tracing = provider.GetRequiredService<MessageTracing>();
+        var processed = Channel.CreateUnbounded<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "process orders")
+                {
+                    processed.Writer.TryWrite(activity);
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        try
+        {
+            using (var startup = new Activity("start consumer").SetIdFormat(ActivityIdFormat.W3C).Start())
+            {
+                await ServiceBusReceiveTests.Start(provider, token);
+
+                if (!autoStart)
+                {
+                    await provider.GetRequiredKeyedService<IConsumerControl>("sqs").StartAsync(token);
+                }
+
+                await Assert.That(Activity.Current).IsSameReferenceAs(startup);
+            }
+
+            for (int i = 0; i < 2; i++)
+            {
+                var traceId = ActivityTraceId.CreateRandom();
+                var parentId = ActivitySpanId.CreateRandom();
+                var message = SqsReceiveTests.Message("""{"Value":2}""", 1);
+                message.MessageAttributes["traceparent"] = new()
+                {
+                    DataType = "String",
+                    StringValue = $"00-{traceId}-{parentId}-01"
+                };
+                await client.Deliveries.Writer.WriteAsync(message, token);
+                var process = await processed.Reader.ReadAsync(token);
+
+                await Assert.That(process.TraceId).IsEqualTo(traceId);
+                await Assert.That(process.ParentSpanId).IsEqualTo(parentId);
+                var link = process.Links.Single().Context;
+                await Assert.That(link.TraceId).IsEqualTo(traceId);
+                await Assert.That(link.SpanId).IsEqualTo(parentId);
+            }
+        }
+        finally
+        {
+            await ServiceBusReceiveTests.Stop(provider);
+        }
     }
 
     [Test]

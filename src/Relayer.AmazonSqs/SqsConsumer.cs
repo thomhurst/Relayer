@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Amazon.SQS;
 using Amazon.SQS.Model;
@@ -175,6 +176,8 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
     private async Task RunAsync(int slot, ReceiveMessageRequest request, CancellationToken poll, CancellationToken abort)
     {
+        // The activity that started the worker is unrelated to the messages it will receive.
+        Activity.Current = null;
         using var delivery = new SqsDelivery(_client, _url, _time);
         using var batch = request.MaxNumberOfMessages > 1 ? new SqsReceiveBatch(this, request.MaxNumberOfMessages.Value) : null;
         var retrySeconds = 1;
