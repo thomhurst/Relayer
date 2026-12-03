@@ -166,6 +166,18 @@ public class SendTracingBenchmarks
         return _sink.SendBatchAsync(_outboxBatch, default);
     }
 
+    [Benchmark(Baseline = true), BenchmarkCategory("SingleOutboxDispatch")]
+    public ValueTask NativeSingleOutboxDispatch()
+    {
+        return _sink.SendNative(_outboxBatch[0], default);
+    }
+
+    [Benchmark, BenchmarkCategory("SingleOutboxDispatch")]
+    public ValueTask TracedSingleOutboxDispatch()
+    {
+        return _sink.SendAsync(_outboxBatch[0], default);
+    }
+
     [GlobalCleanup]
     public void Cleanup()
     {

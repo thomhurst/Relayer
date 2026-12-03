@@ -21,7 +21,6 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
     private readonly bool _ownsClient;
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
     private readonly AmazonSnsTransportOptions _options;
-    private readonly MessageTracing? _tracing;
     private readonly SnsOperationPool _operations = new();
     private readonly Lock _topicCacheLock = new();
     private SqsSendTransport? _queues;
@@ -95,7 +94,6 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         _client = client;
         _ownsClient = ownsClient;
         _options = options;
-        _tracing = tracing;
         // Capability validation runs before topic ARNs are resolved, so match the declared topic names.
         var topicsWithUnorderedSubscribers = new HashSet<string>(StringComparer.Ordinal);
 
@@ -171,7 +169,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         ValidateMessage(message, endpoint);
         var state = _operations.Rent();
         state.Used = 1;
-        var activity = CurrentActivity();
+        var activity = message.SendActivity;
         Enrich(activity, arn, null);
 
         try
@@ -262,6 +260,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         var topic = GetResolvedTopic(endpoint);
         var arn = topic.Arn;
         var maximumMessageBytes = topic.MaximumMessageBytes;
+        var activity = messages.Span[0].SendActivity;
         var state = _operations.Rent();
         var count = 0;
         var bytes = 0;
@@ -277,7 +276,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
                 if (count == 10)
                 {
-                    await FlushAsync(state, endpoint, batchStart, cancellationToken).ConfigureAwait(false);
+                    await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
 
                     for (var j = 0; j < count; j++)
                     {
@@ -297,7 +296,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
                 if (count > 0 && bytes + size > maximumMessageBytes)
                 {
-                    await FlushAsync(state, endpoint, batchStart, cancellationToken).ConfigureAwait(false);
+                    await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
 
                     for (var j = 0; j < count; j++)
                     {
@@ -321,7 +320,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
             if (count > 0)
             {
-                await FlushAsync(state, endpoint, batchStart, cancellationToken).ConfigureAwait(false);
+                await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -332,9 +331,8 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask FlushAsync(SnsOperationState state, Endpoint endpoint, int offset, CancellationToken cancellationToken)
+    private async ValueTask FlushAsync(SnsOperationState state, Endpoint endpoint, int offset, Activity? activity, CancellationToken cancellationToken)
     {
-        var activity = CurrentActivity();
         Enrich(activity, state.Batch.TopicArn, null);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -363,11 +361,6 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         {
             duration.Complete(failed);
         }
-    }
-
-    private Activity? CurrentActivity()
-    {
-        return Activity.Current is { } activity && ReferenceEquals(activity.Source, _tracing?.Source) ? activity : null;
     }
 
     private static void Enrich(Activity? activity, string arn, string? requestId)

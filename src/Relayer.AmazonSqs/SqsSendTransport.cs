@@ -15,7 +15,6 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
     private readonly IAmazonSQS _client;
     private readonly bool _ownsClient;
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
-    private readonly MessageTracing? _tracing;
     private readonly TimeProvider _time;
     private readonly ILogger? _logger;
     private readonly SqsOperationPool _operations = new();
@@ -147,7 +146,6 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         Name = name;
         _client = client;
         _ownsClient = ownsClient;
-        _tracing = tracing;
         _time = time ?? TimeProvider.System;
         _logger = logging?.CreateLogger<SqsSendTransport>();
         var endpoints = new Dictionary<string, Endpoint>(StringComparer.Ordinal);
@@ -310,7 +308,7 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         var endpoint = Validate(message, cancellationToken);
         var state = _operations.Rent();
         state.Used = 1;
-        var activity = CurrentActivity();
+        var activity = message.SendActivity;
         Enrich(activity, endpoint.Url!, null);
 
         try
@@ -474,7 +472,7 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
     private async ValueTask FlushAsync(SqsOperationState state, Endpoint endpoint, ReadOnlyMemory<OutgoingMessage> messages,
         int offset, bool hasPortableTimers, CancellationToken cancellationToken)
     {
-        var activity = CurrentActivity();
+        var activity = messages.Span[offset].SendActivity;
         Enrich(activity, state.Batch.QueueUrl, null);
 
         if (hasPortableTimers && !endpoint.Fifo)
@@ -520,11 +518,6 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         {
             duration.Complete(failed);
         }
-    }
-
-    private Activity? CurrentActivity()
-    {
-        return Activity.Current is { } activity && ReferenceEquals(activity.Source, _tracing?.Source) ? activity : null;
     }
 
     private static void Enrich(Activity? activity, string url, string? requestId)
