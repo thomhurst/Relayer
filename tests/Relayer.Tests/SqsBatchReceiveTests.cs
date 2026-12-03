@@ -80,6 +80,59 @@ public sealed class SqsBatchReceiveTests
     }
 
     [Test]
+    [Arguments("success")]
+    [Arguments("partial")]
+    [Arguments("omitted")]
+    [Arguments("exception")]
+    public async Task Batch_delete_records_one_duration_after_native_completion(string outcome)
+    {
+        var response = new TaskCompletionSource<DeleteMessageBatchResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new BatchClient { DeleteResponse = response.Task };
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), [], instrumentation: instrumentation);
+        var settlement = new SqsSettlement(tracing, new()
+        {
+            System = "aws_sqs",
+            Destination = "orders"
+        });
+        await using var consumer = new SqsConsumer(Declaration(2), client, "url",
+            (delivery, token) => settlement.SettleAsync(delivery, Disposition.Complete, token))
+        {
+            BatchDeleteMetrics = settlement.DeleteMetrics
+        };
+        using var batch = new SqsConsumer.SqsReceiveBatch(consumer, 2);
+        var pending = batch.ProcessAsync(new()
+        {
+            Messages = [Message("one"), Message("two")]
+        }, TimeProvider.System.GetTimestamp(), default);
+        await Assert.That(client.Deleted.Count).IsEqualTo(2);
+        await Assert.That(metrics.Values.IsEmpty).IsTrue();
+
+        if (outcome == "exception")
+        {
+            response.SetException(new AmazonSQSException("request failed"));
+        }
+        else
+        {
+            response.SetResult(new()
+            {
+                Successful = outcome == "success" ? [new() { Id = "0" }, new() { Id = "1" }] : [new() { Id = "0" }],
+                Failed = outcome == "partial" ? [new() { Id = "1", Code = "ReceiptHandleIsInvalid" }] : []
+            });
+        }
+
+        await pending;
+        var sample = metrics.Values.Single();
+        await Assert.That(sample.Name).IsEqualTo("messaging.client.operation.duration");
+        await Assert.That(sample.Number).IsGreaterThan(0);
+        await Assert.That(sample.Tags["messaging.system"]).IsEqualTo("aws_sqs");
+        await Assert.That(sample.Tags["messaging.destination.name"]).IsEqualTo("orders");
+        await Assert.That(sample.Tags["messaging.operation.name"]).IsEqualTo("delete");
+        await Assert.That(sample.Tags.GetValueOrDefault("error.type")).IsEqualTo(outcome == "success" ? null : "_OTHER");
+    }
+
+    [Test]
     public async Task Graceful_stop_drains_returned_batch_and_never_deletes_failed_work()
     {
         using var client = new BatchClient { AllSucceed = true };
@@ -245,6 +298,7 @@ public sealed class SqsBatchReceiveTests
         internal readonly ConcurrentQueue<string> Deleted = new();
         internal readonly TaskCompletionSource NextPoll = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Polls;
+        internal Task<DeleteMessageBatchResponse>? DeleteResponse;
         internal bool FailRequest;
         internal bool AllSucceed;
 
@@ -275,7 +329,7 @@ public sealed class SqsBatchReceiveTests
                 return Task.FromException<DeleteMessageBatchResponse>(new AmazonSQSException("request failed"));
             }
 
-            return Task.FromResult(new DeleteMessageBatchResponse
+            return DeleteResponse ?? Task.FromResult(new DeleteMessageBatchResponse
             {
                 Successful = request.Entries.Where((_, index) => AllSucceed || index == 0).Select(entry => new DeleteMessageBatchResultEntry { Id = entry.Id }).ToList(),
                 // Third entry is deliberately omitted: absence must never count as success.

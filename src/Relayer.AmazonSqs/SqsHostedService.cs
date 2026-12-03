@@ -75,6 +75,7 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                 receivers.Add(new(consumer, _transport.Client, _transport.GetUrl(consumer.Source), receive.ProcessSettledAsync,
                     provider.GetService<TimeProvider>(), provider.GetService<ILoggerFactory>()?.CreateLogger<SqsConsumer>())
                 {
+                    BatchDeleteMetrics = settlement.DeleteMetrics,
                     TrackHealth = _transport.HealthTracking
                 });
             }

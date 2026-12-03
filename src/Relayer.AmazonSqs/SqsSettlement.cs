@@ -12,8 +12,12 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
     private readonly MessageOperationTracing _delete = new(tracing, endpoint, MessagingOperation.Settle, "delete");
     private readonly MessageOperationTracing _visibility = new(tracing, endpoint, MessagingOperation.Settle, "change_visibility");
 
-    private readonly EndpointTelemetry? _deleteMetrics = CreateMetrics(tracing, endpoint, "delete");
     private readonly EndpointTelemetry? _visibilityMetrics = CreateMetrics(tracing, endpoint, "change_visibility");
+
+    internal EndpointTelemetry? DeleteMetrics
+    {
+        get;
+    } = CreateMetrics(tracing, endpoint, "delete");
 
     private static EndpointTelemetry? CreateMetrics(MessageTracing tracing, MessagingEndpoint endpoint, string operation)
     {
@@ -72,7 +76,7 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
             SqsMessageBinding.EnrichActivity(activity, delivery);
         }
 
-        var metrics = delete ? _deleteMetrics : _visibilityMetrics;
+        var metrics = delete ? DeleteMetrics : _visibilityMetrics;
         long started = 0;
         var failed = true;
 
