@@ -176,6 +176,11 @@ public class TelemetryBenchmarks
             get;
         } = "benchmark.payload;v=1"u8.ToArray();
 
+        internal byte[] Time
+        {
+            get;
+        } = "2025-01-01T00:00:00.1234567Z"u8.ToArray();
+
         internal byte[] Correlation
         {
             get;
@@ -201,6 +206,7 @@ public class TelemetryBenchmarks
                 "ce_id" => new(message.Id),
                 "ce_type" => new(message.Type),
                 "ce_correlationid" => new(message.Correlation),
+                "ce_time" => new(message.Time),
                 _ => default,
             };
             return !value.IsEmpty;
