@@ -112,7 +112,7 @@ public sealed partial class ConsumePipeline
                                 _admitted = _probe = _outcomeRecorded = false;
                                 _retry = 0;
                                 _initialize = true;
-                                _startedAt = _owner._telemetry is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
+                                _startedAt = _owner.Telemetry is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
 
                                 if (_owner.Circuit is { } policyCircuit)
                                 {
@@ -129,13 +129,13 @@ public sealed partial class ConsumePipeline
                                 }
 
                                 _traceActivity = _owner._tracing?.Start(_context);
-                                _owner._telemetry?.RecordConsumed();
+                                _owner.Telemetry?.RecordConsumed();
                                 goto case Stage.PolicyAttempt;
                             }
 
-                            _startedAt = _owner._telemetry is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
+                            _startedAt = _owner.Telemetry is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
                             _traceActivity = _owner._tracing?.Start(_context);
-                            _owner._telemetry?.RecordConsumed();
+                            _owner.Telemetry?.RecordConsumed();
                             _context.CancellationToken.ThrowIfCancellationRequested();
                             _scope = new AsyncServiceScope(_owner._scopes.CreateScope());
                             _stage = Stage.Scope;
@@ -179,6 +179,11 @@ public sealed partial class ConsumePipeline
                             if (!_owner._scopesOnDemand)
                             {
                                 _context.AttachSender();
+                            }
+
+                            if (_retry != 0)
+                            {
+                                _owner.Telemetry?.RecordRetry();
                             }
 
                             _context.Dispatch = _owner.ResolveDispatch(_context);
@@ -389,6 +394,11 @@ public sealed partial class ConsumePipeline
                                 return;
                             }
 
+                            if (_owner._settlement is not null && _context.FailureDisposition is { Kind: DispositionKind.DeadLetter })
+                            {
+                                _owner.Telemetry?.RecordDeadLettered();
+                            }
+
                             if (_owner._failures is not null && _owner.Circuit is { } circuit && !_outcomeRecorded)
                             {
                                 _outcomeRecorded = true;
@@ -525,10 +535,10 @@ public sealed partial class ConsumePipeline
                     {
                         if (_startedAt != 0)
                         {
-                            _owner._telemetry!.RecordDuration(Stopwatch.GetElapsedTime(_startedAt), _failure is not null);
+                            _owner.Telemetry!.RecordDuration(Stopwatch.GetElapsedTime(_startedAt), _failure is not null);
                         }
 
-                        _owner._telemetry?.RecordCriticalTime(_context);
+                        _owner.Telemetry?.RecordCriticalTime(_context);
                     }
                     finally
                     {

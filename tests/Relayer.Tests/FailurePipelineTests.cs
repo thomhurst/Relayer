@@ -382,6 +382,33 @@ public class FailurePipelineTests
     }
 
     [Test]
+    public async Task Failure_policy_counts_retried_deliveries_and_acknowledged_dead_letter_copies()
+    {
+        var transport = new Transport { Capabilities = new() };
+        using var provider = Provider(transport);
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = context => control.Calls == 2 ? default : Throw(context);
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = [TimeSpan.Zero],
+            DeadLetterEndpoint = "errors"
+        }, Copy, recordMetrics: true);
+
+        await pipeline.ProcessAsync(new());
+        await pipeline.ProcessAsync(new());
+
+        await Assert.That(control.Calls).IsEqualTo(4);
+        await Assert.That(transport.Sends.Single().Destination).IsEqualTo("errors");
+        await Assert.That(metrics.Values.Where(v => v.Name == "messaging.client.consumed.messages").Sum(v => v.Number)).IsEqualTo(2);
+        await Assert.That(metrics.Values.Where(v => v.Name == "relayer.retries").Sum(v => v.Number)).IsEqualTo(2);
+        var deadLettered = metrics.Values.Single(v => v.Name == "relayer.dead_lettered");
+        await Assert.That(deadLettered.Number).IsEqualTo(1);
+        await Assert.That(deadLettered.Tags["messaging.destination.name"]).IsEqualTo("source");
+    }
+
+    [Test]
     public async Task Dead_letter_copy_keeps_the_endpoint_validated_at_composition()
     {
         var transport = new Transport { Capabilities = new() };
@@ -544,16 +571,19 @@ public class FailurePipelineTests
         using var provider = Provider(transport);
         provider.GetRequiredService<Control>().Invoke = Throw;
         using var cancellation = new CancellationTokenSource();
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
         var pipeline = Pipeline(provider, new()
         {
             RetryDelays = new[] { TimeSpan.FromSeconds(10) },
             Jitter = .2
-        }, time: time);
+        }, time: time, recordMetrics: true);
         var pending = pipeline.ProcessAsync(new(), cancellation.Token);
         await Assert.That(pending.IsCompleted).IsFalse();
         await Assert.That(time.Delay >= TimeSpan.FromSeconds(8) && time.Delay <= TimeSpan.FromSeconds(10)).IsTrue();
         cancellation.Cancel();
         await Assert.That(async () => await pending).Throws<OperationCanceledException>();
+        await Assert.That(metrics.Values.Any(value => value.Name == "relayer.retries")).IsFalse();
         await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(1);
         await Assert.That(transport.Sends.Count).IsEqualTo(0);
     }
@@ -1258,12 +1288,15 @@ public class FailurePipelineTests
         };
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         transport.Pending = gate.Task;
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
         var pipeline = Pipeline(provider, new()
         {
             DeadLetterEndpoint = "errors"
-        }, Copy);
+        }, Copy, recordMetrics: true);
         var pending = pipeline.ProcessAsync(new());
         await Assert.That(pending.IsCompleted).IsFalse();
+        await Assert.That(metrics.Values.Any(value => value.Name == "relayer.dead_lettered")).IsFalse();
         gate.SetResult();
         await Assert.That((await pending).Kind).IsEqualTo(DispositionKind.Complete);
         var copy = transport.Sends.Single();
@@ -1277,6 +1310,8 @@ public class FailurePipelineTests
 
         transport.Pending = Task.FromException(new ApplicationException("copy failed"));
         await Assert.That(async () => await pipeline.ProcessAsync(new())).Throws<ApplicationException>();
+        await Assert.That(metrics.Values.Where(v => v.Name == "relayer.dead_lettered").Sum(v => v.Number)).IsEqualTo(retry ? 0 : 1);
+        await Assert.That(metrics.Values.Any(value => value.Name == "relayer.retries")).IsFalse();
     }
 
     [Test]
@@ -1841,13 +1876,23 @@ public class FailurePipelineTests
 
     private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, FailureOptions? options = null,
         FailureMessageCopyDelegate? copy = null, IFailureScheduler? scheduler = null,
-        IFailureClassifier? classifier = null, TimeProvider? time = null)
+        IFailureClassifier? classifier = null, TimeProvider? time = null, bool recordMetrics = false)
     {
         var failure = new FailurePipeline(provider, "test", "source", "consumer", options, copy, scheduler, time);
         var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<Relayer.Serialization.IMessageSerializer>(), failure, classifier)
-            .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>()).Build(1);
-        return new(pipeline, new HeaderNames(), 1);
+            .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>());
+
+        if (recordMetrics)
+        {
+            pipeline.Telemetry(provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = "test",
+                Destination = "source"
+            }));
+        }
+
+        return new(pipeline.Build(1), new HeaderNames(), 1);
     }
 
     private static ReceivePipeline<Incoming, Binding> SingletonPipeline(ServiceProvider provider, IServiceScopeFactory scopes,

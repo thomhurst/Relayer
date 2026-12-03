@@ -170,6 +170,7 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             {
                 // Transactional copies follow the same redirect as handler sends so offsets and outputs commit together.
                 CopyTransport = exactlyOnce ? null : copyTransport,
+                CopyEnlistsInTransaction = exactlyOnce,
                 RedeliveryUnavailableHint = "Kafka does not support manual redelivery. Use RetryDelays for in-process retries and configure the dead-letter policy for failed messages.",
             };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),

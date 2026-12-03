@@ -1884,6 +1884,7 @@ public class InMemoryTransportTests
         });
         using IHost host = builder.Build();
         var transport = (InMemoryTransport)host.Services.GetRequiredService<ITransport>();
+        using var metrics = new TelemetryTests.Capture(host.Services.GetRequiredService<RelayerInstrumentation>());
 
         await Assert.That(() => host.StartAsync()).Throws<InvalidOperationException>()
             .WithMessageContaining("orders composition failed");
@@ -1899,6 +1900,14 @@ public class InMemoryTransportTests
         await host.StopAsync();
         await Assert.That(compositionAttempts).IsEqualTo(2);
         await Assert.That(transport.GetCommittedPosition("events", "worker", 0)).IsEqualTo(0);
+
+        foreach (var name in new[] { "messaging.client.consumed.messages", "messaging.process.duration", "relayer.critical_time" })
+        {
+            var measurement = metrics.Values.Single(value => value.Name == name);
+            await Assert.That(measurement.Tags["messaging.system"]).IsEqualTo(InMemoryTransport.MessagingSystem);
+            await Assert.That(measurement.Tags["messaging.destination.name"]).IsEqualTo("events");
+            await Assert.That(measurement.Tags["messaging.consumer.group.name"]).IsEqualTo("worker");
+        }
     }
 
     [Test]

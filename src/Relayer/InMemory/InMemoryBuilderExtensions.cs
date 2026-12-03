@@ -111,12 +111,19 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name),
                 failure, consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), new()
+            var endpoint = new MessagingEndpoint
             {
                 System = InMemoryTransport.MessagingSystem,
                 Destination = consumer.Source,
                 ConsumerGroup = consumer.Options.Group,
-            }).Settle(SettleAsync);
+            };
+            var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = endpoint.System,
+                Destination = endpoint.Destination,
+                ConsumerGroup = endpoint.ConsumerGroup,
+            });
+            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), endpoint).Telemetry(telemetry).Settle(SettleAsync);
             pipeline.ConfigureConsumer(provider, consumer);
 
             foreach (var handler in handlers.Descriptors)

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json.Serialization;
 using Dekaf;
@@ -31,6 +32,11 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
 
         using (var host = BuildHost(topics, control, TimeSpan.FromMinutes(5), observe: observe))
         {
+            long deadLettered = 0;
+            using var listener = new MeterListener();
+            listener.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref deadLettered, count));
+            listener.EnableMeasurementEvents(host.Services.GetRequiredService<RelayerInstrumentation>().DeadLettered);
+            listener.Start();
             await host.StartAsync(token);
 
             // Wait until the broker has the copy and all successful handlers have reached their send.
@@ -42,8 +48,11 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
 
             await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsNull();
             await Assert.That(await ReadOutputAsync(topics.DeadLetter, 1, token)).IsEmpty();
+            await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(0);
             await host.StopAsync(token);
             await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsEqualTo(10L);
+            // Dekaf owns the transaction and does not report every outcome to Relayer (#1764).
+            await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(0);
 
             if (observe)
             {

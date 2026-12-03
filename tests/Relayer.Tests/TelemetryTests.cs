@@ -47,10 +47,11 @@ public class TelemetryTests
     }
 
     [Test]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(false, true)]
-    public async Task Executable_failure_pipeline_records_delivery_and_settles_after_durability(bool recover, bool manuallySettled)
+    [Arguments(false, false, false)]
+    [Arguments(true, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(false, false, true)]
+    public async Task Executable_failure_pipeline_records_delivery_and_settles_after_durability(bool recover, bool manuallySettled, bool failSettlement)
     {
         var logger = new Logger();
         using var instrumentation = new RelayerInstrumentation(new LoggerFactory(logger));
@@ -106,12 +107,27 @@ public class TelemetryTests
         try
         {
             await Assert.That(entered.Task.IsCompleted).IsTrue();
+            await Assert.That(capture.Values.Any(v => v.Name == "relayer.dead_lettered")).IsFalse();
             await Assert.That(capture.Values.Count(v => v.Name == "messaging.client.consumed.messages")).IsEqualTo(1);
             await Assert.That(capture.Values.Any(v => v.Name == "messaging.process.duration")).IsFalse();
         }
         finally
         {
-            finished.TrySetResult();
+            if (failSettlement)
+            {
+                finished.TrySetException(new InvalidOperationException("settlement failed"));
+            }
+            else
+            {
+                finished.TrySetResult();
+            }
+        }
+
+        if (failSettlement)
+        {
+            await Assert.That(async () => await pending).Throws<InvalidOperationException>().WithMessageContaining("settlement failed");
+            await Assert.That(capture.Values.Any(v => v.Name == "relayer.dead_lettered")).IsFalse();
+            return;
         }
 
         var expected = recover ? DispositionKind.Complete : DispositionKind.DeadLetter;
@@ -124,6 +140,8 @@ public class TelemetryTests
         await Assert.That((await pending).Kind).IsEqualTo(expected);
         await Assert.That(attempts).IsEqualTo(2);
         await Assert.That(logger.Entries.Count).IsEqualTo(recover ? 1 : 2);
+        await Assert.That(capture.Values.Single(v => v.Name == "relayer.retries").Number).IsEqualTo(1);
+        await Assert.That(capture.Values.Where(v => v.Name == "relayer.dead_lettered").Sum(v => v.Number)).IsEqualTo(recover ? 0 : 1);
         var duration = capture.Values.Single(v => v.Name == "messaging.process.duration");
         await Assert.That(duration.Tags.ContainsKey("error.type")).IsEqualTo(!recover);
 
@@ -242,6 +260,8 @@ public class TelemetryTests
         var receive = new ReceivePipeline<Incoming, Binding>(consumer, new HeaderNames("cloudEvents:"), 1);
         await Assert.That((await receive.ProcessAsync(new Incoming())).Kind)
             .IsEqualTo(complete ? DispositionKind.Complete : DispositionKind.DeadLetter);
+        // This pipeline returns a native settlement decision for its caller to execute.
+        await Assert.That(capture.Values.Any(v => v.Name == "relayer.dead_lettered")).IsFalse();
         var duration = capture.Values.Single(v => v.Name == "messaging.process.duration");
         await Assert.That(duration.Tags.ContainsKey("error.type")).IsEqualTo(!complete);
     }
