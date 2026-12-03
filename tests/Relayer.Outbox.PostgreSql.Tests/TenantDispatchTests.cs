@@ -350,8 +350,9 @@ public class TenantDispatchTests
     public async Task Ordered_lanes_progress_after_lane_or_tenant_deadline(bool tenantDeadline)
     {
         await using var fixture = new Stores();
-        // Wall-clock deadlines: the lane deadline is half the lease. Leave room for a busy shared server.
-        await fixture.Start(1, lanes: 3, leaseDuration: TimeSpan.FromSeconds(12));
+        var lease = TimeSpan.FromMinutes(4);
+        var turn = TimeSpan.FromMinutes(3);
+        await fixture.Start(1, lanes: 3, leaseDuration: lease);
         var store = fixture.Entries[0];
 
         for (var lane = 0; lane < 3; lane++)
@@ -359,33 +360,46 @@ public class TenantDispatchTests
             await Insert(store, lane + 1, lane);
         }
 
-        var blockedLaneEntered = false;
-        var transport = new Transport(async (message, token) =>
+        CancellationTokenSource? blockedDeadline = null;
+        var blockedSendCancelled = false;
+        var transport = new Transport((message, token) =>
         {
             if (MessageId(message) == Id(1))
             {
-                blockedLaneEntered = true;
-                await Task.Delay(Timeout.Infinite, token);
+                // Expire the selected deadline inside this send so healthy lanes can send and commit.
+                blockedDeadline?.Cancel();
+                blockedSendCancelled = token.IsCancellationRequested;
+                token.ThrowIfCancellationRequested();
             }
+
+            return ValueTask.CompletedTask;
         });
         using var worker = new PostgreSqlTenantDispatcher(fixture.Catalog,
             new()
             {
-                TurnTimeout = TimeSpan.FromSeconds(tenantDeadline ? 3 : 15),
+                TurnTimeout = turn,
                 RecoveryDelay = TimeSpan.Zero
             },
-            [transport], NullLoggerFactory.Instance);
-        // A turn includes schema validation, recovery and real SQL work. A busy
-        // server can exhaust it before reaching every ready lane. Assert eventual
-        // cursor progress after the blocked lane expires, not an exact pass count.
-        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-
-        do
+            [transport], NullLoggerFactory.Instance)
         {
+            CancelAfter = (deadline, delay) =>
+            {
+                if (delay == (tenantDeadline ? turn : lease / 2))
+                {
+                    blockedDeadline = deadline;
+                }
+            }
+        };
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await worker.PassAsync(guard.Token);
+        await Assert.That(blockedSendCancelled).IsTrue();
+
+        if (tenantDeadline)
+        {
+            await Assert.That(transport.Sent.Count).IsEqualTo(0);
             await worker.PassAsync(guard.Token);
-        } while (!blockedLaneEntered || transport.Sent.Count < 2);
-        // Lanes are independent and a cut-short turn resumes at the next lane, so
-        // lanes 2 and 3 can be sent in either order. Each must be sent exactly once.
+        }
+
         await Assert.That(transport.Sent.Select(x => x.Id).Order().ToArray()).IsEquivalentTo(new[] { Id(2), Id(3) }.Order().ToArray());
         await Assert.That(await Count(store, "outbox")).IsEqualTo(1L);
         await fixture.WaitForNoConnections();
