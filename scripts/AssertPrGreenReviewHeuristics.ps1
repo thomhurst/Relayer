@@ -50,48 +50,12 @@ function Test-ReviewSubmittedBeforeInstant {
     return $submittedAt -lt $instant
 }
 
-function Test-StatusCheckCompletedAfterInstant {
-    [CmdletBinding()]
-    param(
-        [AllowNull()]$Checks,
-        [Parameter(Mandatory)][string]$Name,
-        [AllowNull()]$InstantUtc
-    )
-
-    $instant = ConvertTo-UtcDateTimeOffset $InstantUtc
-    if ($null -eq $instant) {
-        return $false
-    }
-
-    $allowedConclusions = @('SUCCESS', 'SKIPPED', 'NEUTRAL')
-    foreach ($check in @($Checks | Where-Object { $null -ne $_ })) {
-        if ([string]$check.name -ne $Name) {
-            continue
-        }
-
-        if (($null -ne $check.status) -and ([string]$check.status -ne 'COMPLETED')) {
-            continue
-        }
-
-        if (($null -ne $check.conclusion) -and ($allowedConclusions -notcontains [string]$check.conclusion)) {
-            continue
-        }
-
-        $completedAt = ConvertTo-UtcDateTimeOffset $check.completedAt
-        if ($null -ne $completedAt -and $completedAt -gt $instant) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Test-StaleBotReviewCanBeIgnored {
     [CmdletBinding()]
     param(
         [AllowNull()]$Review,
         [AllowNull()]$HeadCommitCommittedAt,
-        [AllowNull()]$Checks
+        [AllowNull()]$VerifiedReviewCompletedAt
     )
 
     $author = [string]$Review.author.login
@@ -103,7 +67,8 @@ function Test-StaleBotReviewCanBeIgnored {
         return $false
     }
 
-    return Test-StatusCheckCompletedAfterInstant -Checks $Checks -Name 'claude-review' -InstantUtc $HeadCommitCommittedAt
+    $completedAt = ConvertTo-UtcDateTimeOffset $VerifiedReviewCompletedAt
+    return $null -ne $completedAt -and $completedAt -gt (ConvertTo-UtcDateTimeOffset $HeadCommitCommittedAt)
 }
 
 function Test-ReviewCategoryAllowsGlobalNoIssueVerdict {

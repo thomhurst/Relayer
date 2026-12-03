@@ -31,19 +31,17 @@ class DependencyReviewPolicyTests(unittest.TestCase):
 
     def test_claude_reviews_dependency_branches_and_bot_actors(self):
         workflow = (ROOT / '.github/workflows/claude-code-review.yml').read_text()
-        condition = re.search(
-            r'^    if: \|\n(.*?)\n    runs-on:', workflow, re.MULTILINE | re.DOTALL,
-        ).group(1)
-        # Only Claude's own events are excluded. No author or branch exemption
-        # may skip Renovate (including its human-account runner) or Dependabot.
-        self.assertEqual(
-            ' '.join(condition.split()),
-            "github.event_name == 'workflow_dispatch' || github.actor != 'claude[bot]'",
-        )
+        signal = (ROOT / '.github/workflows/claude-review-request.yml').read_text()
+        self.assertIn('types: [opened, synchronize, reopened]', signal)
+        self.assertIn('permissions: {}', signal)
+        self.assertNotIn('uses:', signal)
+        self.assertNotIn('secrets.', signal)
+        self.assertIn('workflows: [Claude Review Request]', workflow)
+        self.assertNotIn('  pull_request_target:', workflow)
+        self.assertIn("github.event.workflow_run.actor.login != 'claude[bot]'", workflow)
         allowed = re.search(r'^          allowed_bots: "([^"]+)"$', workflow, re.MULTILINE)
         bots = {actor.strip() for actor in allowed.group(1).split(',')}
         self.assertTrue({'dependabot[bot]', 'renovate[bot]'} <= bots)
-        self.assertIn('types: [opened, synchronize, reopened]', workflow)
 
     def test_renovate_config_changes_run_policy_tests(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
