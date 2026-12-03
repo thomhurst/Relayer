@@ -186,6 +186,8 @@ Native send attempts count actual entries in `messaging.client.sent.messages`; e
 
 Send spans use `messaging.system = aws_sqs`, `aws.sqs.queue.url`, and the native response's `aws.request_id`. Native AWS exceptions retain their request IDs. Creation context stays in message attributes. SNS spans use `aws.sns`; receive/process spans use `aws_sqs`, `aws.sqs.queue.url` and the receive request ID. Successful completion uses `delete` settlement spans with the native delete request ID.
 
+Starting or resuming an SQS consumer inside a traced request leaves that request's span with the caller. By default, each process span uses the message's valid `traceparent` as its parent and links to the same producer span.
+
 ## Performance validation
 
 `SqsSendBenchmarks` compares acknowledged single sends and 10-message batches with the raw AWS SDK using `MemoryDiagnoser`. Both paths reuse native requests and include text/header conversion. The benchmark creates and deletes a fresh standard queue per case. Use a test AWS account/region with create/delete rights, or set `RELAYER_SQS_SERVICE_URL` to LocalStack (test credentials, `us-east-1`):
