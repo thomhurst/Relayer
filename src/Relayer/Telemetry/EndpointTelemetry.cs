@@ -125,7 +125,7 @@ public sealed class EndpointTelemetry
         _instruments.Duplicates.Add(count, in _tags);
     }
 
-    /// <summary>Records native consumer lag. Kafka adapters reuse Dekaf's lag calculation.</summary>
+    /// <summary>Records an adapter-supplied lag value on the relayer.consumer.lag gauge.</summary>
     public void RecordConsumerLag(long lag)
     {
         _instruments.ConsumerLag.Record(lag, in _tags);
