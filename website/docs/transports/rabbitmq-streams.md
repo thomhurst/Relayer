@@ -5,7 +5,6 @@ description: "Native RabbitMQ Stream systems and stream topology, with message e
 
 This package is not published until it supports both send and receive ([#316](https://github.com/thomhurst/Relayer/issues/316)). Source integration and tests remain available in the repository.
 
-
 `Relayer.RabbitMQ.Streams` manages named native `StreamSystem` instances and stream topology using `RabbitMQ.Stream.Client` 1.13.0. **Relayer sending and receiving are not implemented.** Declaring `Send` or `Consume` fails before connecting. Direct `ITransport.SendAsync` and `SendBatchAsync` calls also fail explicitly.
 
 ## Register a connection and topology
@@ -88,11 +87,11 @@ Stream and super-stream declarations manage topology only. Relayer receivers rem
 
 Message execution is tracked in [#316](https://github.com/thomhurst/Relayer/issues/316). RabbitMQ.Stream.Client 1.13.0 supplies [`ConsumerConfig.SubscriptionListener`](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/blob/v1.13.0/RabbitMQ.Stream.Client/Reliable/Consumer.cs#L108-L116), which can override the starting offset on each subscription, including reconnects and super-stream partitions. By default, the reliable consumer resumes after the last consumed offset. The planned receive path must resume from durable settlement so a failed handler or dead-letter write can be retried after reconnect. If the listener throws, the native client keeps its default offset, so recovery must handle offset lookup failures before returning from the listener.
 
-Graceful shutdown remains an upstream prerequisite. In 1.13.0, the reliable consumer can return from close while a message handler is still running. If the handler then tries to store its offset through the consumer, the closed connection can reject the checkpoint. [RabbitMQ Stream .NET Client #498](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498) tracks a native drain that lets in-flight handlers finish and store their offsets before disconnecting.
+RabbitMQ.Stream.Client 1.13.0 can return from `Consumer.Close()` while a message handler is running. The consumer connection can then reject the handler's checkpoint. The client maintainer closed the [upstream report](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498) after demonstrating a [checkpoint through the locator](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498#issuecomment-7041377838).
 
-The client's [locator connection can store offsets after consumer close](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498#issuecomment-7041377838) through `StreamSystem.StoreOffset(reference, stream, offset)`. On RabbitMQ 4.1.4 with client 1.13.0, this worked for a standard stream and for each partition of a super stream when called with its partition stream name. In both cases, `Consumer.Close()` returned before the running callbacks finished. The caller still had to wait for those callbacks and keep the `StreamSystem` open for their checkpoints.
+With the `StreamSystem` still open, call `StoreOffset(reference, stream, offset)` on that system after consumer close. For a super stream, pass the partition stream name supplied to the message handler. This works on RabbitMQ 4.1.4 with client 1.13.0. The caller still owns callback completion and must keep the locator open through the final checkpoint. Relayer tracks the remaining graceful shutdown requirement in [#316](https://github.com/thomhurst/Relayer/issues/316).
 
-If startup reports the drain prerequisite, remove send routes and consumers from the RabbitMQ Streams registration to use its connection and topology support.
+To use the available connection and topology support, omit send routes and consumers from the RabbitMQ Streams registration.
 
 Streams use log offsets, not per-message acknowledgement, requeue or native dead-letter settlement. This foundation advertises no scheduling, redelivery, dead-letter, ordering-by-key, replay or transaction support. Future execution must validate supported guarantees at startup and use the existing core pipelines and durable failure handling.
 
