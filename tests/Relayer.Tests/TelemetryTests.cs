@@ -369,6 +369,53 @@ public class TelemetryTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Critical_time_requires_a_complete_CloudEvents_timestamp(bool utf8)
+    {
+        await using var provider = Provider();
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        using var capture = new Capture(instrumentation);
+        var pipeline = Builder(provider).Telemetry(instrumentation.CreateEndpoint(Options())).Build(1);
+        var receive = new ReceivePipeline<Incoming, Binding>(pipeline, new HeaderNames("ce_"), 1);
+        string?[] invalid = [null, "09:00", "January 2, 2000", "2000-01-02", "2000-01-02T09:00:00",
+            "2000-01-02T09:00Z", "2000-01-02 09:00:00Z", "2000-01-02T09:00:00.Z",
+            "2000-01-02T09:00:00+0130", "2000-01-02T09:00:00+00:60", "2000-02-30T09:00:00Z",
+            "2000-01-02T09:00:00Z ", "2000-01-02T09:00:00.12345678901234567x8901234567890123456789Z"];
+
+        foreach (var time in invalid)
+        {
+            var disposition = await receive.ProcessAsync(new Incoming { Prefix = "ce_", Time = time, Utf8 = utf8 });
+            await Assert.That(disposition.Kind).IsEqualTo(DispositionKind.Complete);
+        }
+
+        await Assert.That(capture.Values.Any(v => v.Name == "relayer.critical_time")).IsFalse();
+
+        string[] valid = ["2000-01-01T00:00:00Z", "2000-01-01t00:00:00.125000000z",
+            "2000-01-01T05:30:00.12500000000000000000000000000000000000000000000000000+05:30",
+            "1999-12-31T20:00:00.1250000-04:00"];
+        var instant = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var minimum = (DateTimeOffset.UtcNow - instant).TotalSeconds;
+
+        foreach (var time in valid)
+        {
+            var disposition = await receive.ProcessAsync(new Incoming { Prefix = "ce_", Time = time, Utf8 = utf8 });
+            await Assert.That(disposition.Kind).IsEqualTo(DispositionKind.Complete);
+        }
+
+        var maximum = (DateTimeOffset.UtcNow - instant).TotalSeconds;
+        var samples = capture.Values.Where(v => v.Name == "relayer.critical_time").ToArray();
+        await Assert.That(samples.Length).IsEqualTo(valid.Length);
+
+        await Assert.That(samples[0].Number).IsBetween(minimum, maximum);
+
+        foreach (var sample in samples.Skip(1))
+        {
+            await Assert.That(sample.Number).IsBetween(minimum - 0.125, maximum - 0.125);
+        }
+    }
+
+    [Test]
     public async Task Handler_failure_logs_scoped_identity_and_trace_even_when_failure_handling_recovers()
     {
         var logger = new Logger();
@@ -959,9 +1006,9 @@ public class TelemetryTests
             get; set;
         }
 
-        public string Time
+        public string? Time
         {
-            get;
+            get; init;
         } = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
     }
 

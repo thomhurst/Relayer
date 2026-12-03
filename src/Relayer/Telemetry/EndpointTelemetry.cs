@@ -144,23 +144,87 @@ public sealed class EndpointTelemetry
             return;
         }
 
-        Span<char> buffer = stackalloc char[64];
+        Span<char> buffer = stackalloc char[33]; // yyyy-MM-ddTHH:mm:ss.fffffff+HH:mm
         scoped ReadOnlySpan<char> text = time.Text;
 
         if (time.Text is null)
         {
-            if (time.Utf8.Length > buffer.Length)
+            var bytes = time.Utf8.Span;
+            int length = 0;
+
+            if (bytes.Length > buffer.Length)
             {
-                return;
+                // Only the fraction can extend the wire representation. Keep seven digits and the zone.
+                int zoneStart = bytes.Length - (bytes[^1] is (byte)'Z' or (byte)'z' ? 1 : 6);
+
+                if (bytes[19] != '.' || bytes[27..zoneStart].ContainsAnyExceptInRange((byte)'0', (byte)'9'))
+                {
+                    return;
+                }
+
+                length = Encoding.UTF8.GetChars(bytes[..27], buffer);
+                bytes = bytes[zoneStart..];
             }
 
-            var length = Encoding.UTF8.GetChars(time.Utf8.Span, buffer);
+            length += Encoding.UTF8.GetChars(bytes, buffer[length..]);
             text = buffer[..length];
         }
 
-        if (DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var created))
+        if (TryGetCreationTicks(text, out var utcTicks))
         {
-            RecordCriticalTime(DateTimeOffset.UtcNow - created);
+            RecordCriticalTime(TimeSpan.FromTicks(DateTime.UtcNow.Ticks - utcTicks));
         }
+    }
+
+    private static bool TryGetCreationTicks(ReadOnlySpan<char> text, out long utcTicks)
+    {
+        utcTicks = 0;
+
+        if (text.Length < 20)
+        {
+            return false;
+        }
+
+        var offset = TimeSpan.Zero;
+        int zoneStart = text.Length - 1;
+
+        if (text[zoneStart] is not ('Z' or 'z'))
+        {
+            zoneStart = text.Length - 6;
+
+            if (zoneStart < 19 || text[zoneStart] is not ('+' or '-')
+                || !TimeSpan.TryParseExact(text[(zoneStart + 1)..], @"hh\:mm", CultureInfo.InvariantCulture, out offset))
+            {
+                return false;
+            }
+
+            if (text[zoneStart] == '-')
+            {
+                offset = -offset;
+            }
+        }
+
+        // RFC 3339 permits any number of fractional digits. DateTime stores seven.
+        var localTime = text[..zoneStart];
+
+        if (localTime.Length > 19)
+        {
+            if (localTime[19] != '.' || localTime.Length == 20 || localTime[20..].ContainsAnyExceptInRange('0', '9'))
+            {
+                return false;
+            }
+
+            localTime = localTime[..Math.Min(localTime.Length, 27)];
+        }
+
+        var format = text[10] == 't' ? "yyyy-MM-dd't'HH:mm:ss.FFFFFFF" : "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF";
+
+        if (!DateTime.TryParseExact(localTime, format, CultureInfo.InvariantCulture, DateTimeStyles.None, out var created))
+        {
+            return false;
+        }
+
+        utcTicks = created.Ticks - offset.Ticks;
+        return true;
     }
 }
