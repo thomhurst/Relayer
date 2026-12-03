@@ -449,6 +449,7 @@ public class ChangeCaptureTests
             }
         }
 
+        await WaitForSlotReleaseAsync(source, timeout.Token);
         await Sql(source, "DROP TRIGGER fail_dispatch ON relayer_outbox");
         var replay = new RecordingTransport();
         using var second = Worker(source, fixture.ConnectionString, replay);
@@ -720,10 +721,14 @@ public class ChangeCaptureTests
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await worker.StopAsync(cleanup.Token);
         await worker.ExecuteTask!.WaitAsync(cleanup.Token);
+        await WaitForSlotReleaseAsync(source, cleanup.Token);
+    }
 
-        await using var connection = await source.OpenConnectionAsync(cleanup.Token);
+    private static async Task WaitForSlotReleaseAsync(NpgsqlDataSource source, CancellationToken token)
+    {
+        await using var connection = await source.OpenConnectionAsync(token);
         await using var command = new NpgsqlCommand($"SELECT NOT active FROM pg_replication_slots WHERE slot_name = '{Slot}'", connection);
-        await Until(async () => await command.ExecuteScalarAsync(cleanup.Token) is true, cleanup.Token);
+        await Until(async () => await command.ExecuteScalarAsync(token) is true, token);
     }
 
     private static async Task Acknowledged(NpgsqlDataSource source, NpgsqlLogSequenceNumber position, CancellationToken token)
