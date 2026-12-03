@@ -11,6 +11,8 @@ The client assessment checked the official [DotPulsar 5.3.4](https://github.com/
 
 - **Native AOT and trimming:** a .NET 10 byte-array consumer probe still reaches reflection-based compression discovery without enabling producer compression or dynamic schemas. Native AOT publishing emits analysis warnings and fails when those warnings are treated as errors. [DotPulsar #288](https://github.com/apache/pulsar-dotpulsar/issues/288) tracks compatibility; it includes the 5.3.4 reproduction. This is a publish-time finding, not a claim that every untrimmed application fails.
 
+The alternative Pulsar.Client 3.21.0 also fails strict .NET 10 Native AOT publishing with its default byte producer and consumer. The publish reaches dynamic code in the HTTP lookup client and trimming diagnostics in serializer dependencies. [Pulsar.Client reproduction and diagnostics](https://github.com/fsprojects/pulsar-client-dotnet/issues/396)
+
 ## Native property allocation policy
 
 The native [`MessageMetadata` indexer](https://github.com/apache/pulsar-dotpulsar/blob/5.3.4/src/DotPulsar/MessageMetadata.cs) accepts only strings. Under [D52](https://github.com/thomhurst/Relayer/blob/main/docs/decisions.md#d52-allocations-a-native-api-requires-count-as-native-client-cost), conversions required by that signature may count as native-client cost when an equivalent raw-client comparison allocates at least as much. The adapter must name those conversions here and pin them with benchmarks or allocation tests; all other Relayer per-message allocations remain subject to the zero-allocation requirement. No such comparison or adapter is implemented yet.

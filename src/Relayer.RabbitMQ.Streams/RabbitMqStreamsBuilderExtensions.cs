@@ -24,7 +24,7 @@ public static class RabbitMqStreamsBuilderExtensions
 
             if (definition.Routes.Count != 0 || definition.Consumers.Count != 0)
             {
-                throw new NotSupportedException("RabbitMQ Streams registration supports native connections and stream topology only. Remove send routes and consumers from this registration. Message execution (#316) awaits graceful shutdown in the native reliable consumer (rabbitmq/rabbitmq-stream-dotnet-client#498).");
+                throw new NotSupportedException("RabbitMQ Streams registration supports native connections and stream topology only. Remove send routes and consumers from this registration. Message execution awaits a native consumer close that drains in-flight handlers (Relayer #316).");
             }
 
             var options = provider.GetRequiredService<IOptionsMonitor<RabbitMqStreamsOptions>>().Get(name);
