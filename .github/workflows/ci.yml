@@ -157,6 +157,8 @@ jobs:
             fi
           }
           trap stop_watcher EXIT
+          # Floci creates its Artemis sidecar on the same daemon that owns the fixture network.
+          export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${DOCKER_HOST#unix://}"
           # Bash pipefail preserves the test exit code; tee retains the original parallel run.
           dotnet test --no-build -c Release -f ${{ matrix.framework }} 2>&1 | tee .artifacts/ci-test-failure/tests.log
 

@@ -30,7 +30,9 @@ for a dedicated one with `dedicated: true`. Each dedicated Service Bus fixture h
 Floci Azure 0.18.0 uses the Linux Docker socket to manage its Artemis sidecar. The
 sidecar runs on an isolated internal bridge. Toxiproxy provides stable loopback
 endpoints while the emulator restarts. Run these tests on the Docker host with
-Docker Engine 28 or later.
+Docker Engine 28 or later. If the daemon uses a non-default Unix socket, set
+`TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` to its absolute path on the Docker host.
+Floci uses that socket to attach Artemis to the network Testcontainers creates.
 
 When you add a broker test, use the shared instance and name everything the test
 creates uniquely, for example with `TestContext.Current!.Isolation`. Do not add
@@ -57,7 +59,7 @@ affected.
 
 Service Bus fixture startup failures print a diagnostic report before cleanup and
 attach it to the original exception's `Data["ServiceBusStartupDiagnostics"]`.
-The report inspects both SQL Server and the emulator, including Docker's exit code,
+The report inspects both Toxiproxy and the Floci Azure emulator, including Docker's exit code,
 `OOMKilled` flag, status, error and timestamps, then reads their stdout/stderr.
 Each inspect/log request has an independent five-second budget even when the
 provisioning deadline has expired. Missing containers or failed diagnostic requests
@@ -65,9 +67,8 @@ are reported without replacing the startup exception.
 
 Exit 137 commonly indicates SIGKILL, but a process can also return that code itself;
 it does not by itself establish an OOM kill.
-`oomKilled=True` records Docker's OOM observation. When it is false, inspect SQL
-logs for errors such as 701 (insufficient memory) and correlate Docker host memory
-and other workloads; a false flag does not exclude SQL's own memory exhaustion.
+`oomKilled=True` records Docker's OOM observation. For Artemis startup failures,
+check the Floci logs for the Docker error from creating or starting the sidecar.
 Diagnostics record available evidence rather than retrying startup or changing
 resource limits. The controlled diagnostic tests can be run with:
 
