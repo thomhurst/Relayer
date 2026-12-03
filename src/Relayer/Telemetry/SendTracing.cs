@@ -201,7 +201,7 @@ public sealed class SendTracing
     {
         state.Activity = _send.Start(Data(message), enrich: true, client: message.PreserveCreationContext);
         EnrichMessage(state.Activity, message);
-        return message.PreserveCreationContext ? message :
+        return message.PreserveCreationContext ? message.WithSendActivity(state.Activity) :
             Prepare(state, 0, message, state.Activity?.Context ?? Activity.Current?.Context ?? default);
     }
 
@@ -254,8 +254,9 @@ public sealed class SendTracing
 
         for (var i = 0; i < messages.Length; i++)
         {
-            state.Messages[i] = messages.Span[i].PreserveCreationContext ? messages.Span[i] :
-                Prepare(state, i, messages.Span[i], state.Contexts[i] != default ? state.Contexts[i] : fallback);
+            var message = messages.Span[i];
+            state.Messages[i] = message.PreserveCreationContext ? message.WithSendActivity(state.Activity) :
+                Prepare(state, i, message, state.Contexts[i] != default ? state.Contexts[i] : fallback);
         }
 
         return state.Messages.AsMemory(0, messages.Length);
@@ -337,7 +338,7 @@ public sealed class SendTracing
     {
         if (HasCreationHeader(message) || context == default)
         {
-            return message.WithTracingStarted();
+            return message.WithTracingStarted(state.Activity);
         }
 
         return WithCreationContext(state.Headers[index], message, context);
@@ -355,7 +356,7 @@ public sealed class SendTracing
         }
 
         MessageCreationContext.WriteIfAbsent<SendHeaders, SendHeaders>(headers, _names, context);
-        return message.WithTracingStarted(headers.Written);
+        return message.WithTracingStarted(headers.Written, state.Activity);
     }
 
     private State Rent()

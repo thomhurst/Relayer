@@ -67,8 +67,18 @@ public class SqsSendTests
 
         try
         {
+            var tracing = host.Services.GetRequiredService<MessageTracing>();
+            var spans = new List<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = spans.Add,
+            };
+            ActivitySource.AddActivityListener(listener);
             await using var scope = host.Services.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<ISender>().SendWithoutOutboxAsync(new Order());
+            await Assert.That(spans.Single().GetTagItem("aws.request_id")).IsEqualTo("request-1");
             var sent = client.Sent.Single();
             await Assert.That(sent.Body).IsEqualTo("{}");
             await Assert.That(sent.Attributes["ce_type"]).Contains("sqs.test.order");

@@ -548,7 +548,7 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
             if (_buffer is null && _outbox is null && _route._tracing is not null)
             {
-                outgoing = outgoing.WithTracingStarted();
+                outgoing = outgoing.WithTracingStarted(_activity);
             }
 
             CancellationToken.ThrowIfCancellationRequested();

@@ -59,10 +59,10 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
         get; init;
     } = TimeProvider.System;
 
-    internal Action<CancellationTokenSource, TimeSpan> CancelAfter
+    internal Action<CancellationTokenSource, TimeSpan>? CancelAfter
     {
         get; init;
-    } = static (source, delay) => source.CancelAfter(delay);
+    }
 
     internal PostgreSqlDirectDispatcher GetDispatcher(string tenantId)
     {
@@ -214,7 +214,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
 
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 var turnStarted = Stopwatch.GetTimestamp();
-                CancelAfter(deadline, _turnTimerDelay);
+                OrderedLaneWorker.ScheduleTimeout(deadline, _turnTimerDelay, CancelAfter);
 
                 try
                 {
@@ -239,7 +239,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                                     await store.Maintenance.SweepAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token).ConfigureAwait(false);
                                     break;
                                 case 2:
-                                    await store.Ordered.DispatchPassAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token).ConfigureAwait(false);
+                                    await store.Ordered.DispatchPassAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token, CancelAfter).ConfigureAwait(false);
                                     break;
                                 case 3 when DateTimeOffset.UtcNow >= store.NextCleanup:
                                     await store.Maintenance.CleanupAsync(deadline.Token).ConfigureAwait(false);
@@ -301,7 +301,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
     {
         store.Direct.Retire();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        CancelAfter(deadline, _turnTimerDelay);
+        OrderedLaneWorker.ScheduleTimeout(deadline, _turnTimerDelay, CancelAfter);
 
         try
         {

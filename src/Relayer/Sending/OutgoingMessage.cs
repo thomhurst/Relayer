@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Relayer.Transports;
 
 /// <summary>A serialized send shared by direct sends, outbox dispatch, scheduled copies, and dead-letter copies.</summary>
@@ -19,6 +21,12 @@ public readonly struct OutgoingMessage
 
     // Copies and dispatched rows have already been created, even when they have no traceparent.
     internal bool PreserveCreationContext
+    {
+        get; private init;
+    }
+
+    // The owning send can be sampled out while another Relayer activity is current.
+    internal Activity? SendActivity
     {
         get; private init;
     }
@@ -122,16 +130,25 @@ public readonly struct OutgoingMessage
         };
     }
 
-    internal OutgoingMessage WithTracingStarted()
+    internal OutgoingMessage WithSendActivity(Activity? activity)
     {
-        return WithTracingStarted(Headers);
+        return this with
+        {
+            SendActivity = activity
+        };
     }
 
-    internal OutgoingMessage WithTracingStarted(ReadOnlyMemory<KeyValuePair<string, WireString>> headers)
+    internal OutgoingMessage WithTracingStarted(Activity? activity = null)
+    {
+        return WithTracingStarted(Headers, activity);
+    }
+
+    internal OutgoingMessage WithTracingStarted(ReadOnlyMemory<KeyValuePair<string, WireString>> headers, Activity? activity)
     {
         return new(Destination, Body, headers, OrderingKey, DeliverAt, _options, IsTombstone)
         {
-            TracingStarted = true
+            TracingStarted = true,
+            SendActivity = activity
         };
     }
 
