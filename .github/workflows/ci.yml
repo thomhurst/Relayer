@@ -134,6 +134,10 @@ jobs:
       - name: Test
         id: tests
         shell: bash
+        env:
+          # Experimental TUnit feature: tune the parallel test limit to the runner's load and
+          # throughput instead of a fixed 2x processor count. The run summary logs each change.
+          TUNIT_ADAPTIVE_PARALLELISM: '1'
         # Keep image acquisition outside Kafka's lifecycle deadline and
         # PostgreSQL/MySQL bounded docker run commands.
         run: |
