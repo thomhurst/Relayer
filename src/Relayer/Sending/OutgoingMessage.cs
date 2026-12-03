@@ -17,6 +17,12 @@ public readonly struct OutgoingMessage
         get; private init;
     }
 
+    // Copies and dispatched rows have already been created, even when they have no traceparent.
+    internal bool PreserveCreationContext
+    {
+        get; private init;
+    }
+
     internal bool IsOutboxDispatch
     {
         get; private init;
@@ -107,15 +113,23 @@ public readonly struct OutgoingMessage
         return _options is null ? record : _options.ApplyNativeCore(nativeMessage, record);
     }
 
-    internal OutgoingMessage Forward(string destination, ReadOnlyMemory<KeyValuePair<string, WireString>> headers,
+    internal OutgoingMessage ForFailureCopy(string destination, ReadOnlyMemory<KeyValuePair<string, WireString>> headers,
         DateTimeOffset? deliverAt)
     {
-        return new(destination, Body, headers, OrderingKey, deliverAt, _options, IsTombstone);
+        return new(destination, Body, headers, OrderingKey, deliverAt, _options, IsTombstone)
+        {
+            PreserveCreationContext = true
+        };
     }
 
     internal OutgoingMessage WithTracingStarted()
     {
-        return new(Destination, Body, Headers, OrderingKey, DeliverAt, _options, IsTombstone)
+        return WithTracingStarted(Headers);
+    }
+
+    internal OutgoingMessage WithTracingStarted(ReadOnlyMemory<KeyValuePair<string, WireString>> headers)
+    {
+        return new(Destination, Body, headers, OrderingKey, DeliverAt, _options, IsTombstone)
         {
             TracingStarted = true
         };
@@ -127,6 +141,7 @@ public readonly struct OutgoingMessage
         return new(Destination, Body, Headers, OrderingKey, DeliverAt, _options, IsTombstone)
         {
             IsOutboxDispatch = true,
+            PreserveCreationContext = true,
             OutboxDelayElapsed = delayElapsed
         };
     }

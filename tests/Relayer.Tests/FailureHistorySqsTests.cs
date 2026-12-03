@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Amazon.Runtime;
@@ -62,15 +63,42 @@ public sealed class FailureHistorySqsTests
             });
         });
         using var host = builder.Build();
+        var tracing = host.Services.GetRequiredService<MessageTracing>();
+        Activity? deadLetterSend = null;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == $"send {dead}")
+                {
+                    deadLetterSend = activity;
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
         await host.StartAsync(token);
 
         try
         {
-            var transport = host.Services.GetServices<ITransport>().Single(t => t.Name == "history");
-            await transport.SendAsync(new(source, "{}"u8.ToArray(), new KeyValuePair<string, WireString>[]
+            var sourceUrl = (await client.GetQueueUrlAsync(source, token)).QueueUrl;
+            var request = new SendMessageRequest(sourceUrl, "{}")
             {
-                new("ce_id", new("poison")), new("ce_type", new("failure.history.sqs;v=1")),
-            }), token);
+                MessageAttributes = new()
+                {
+                    ["ce_id"] = Attribute("poison"),
+                    ["ce_type"] = Attribute("failure.history.sqs;v=1")
+                }
+            };
+
+            // Seven original attributes leave exactly three slots for the failure metadata.
+            for (int i = 0; i < 5; i++)
+            {
+                request.MessageAttributes.Add($"application-{i}", Attribute("value"));
+            }
+
+            await client.SendMessageAsync(request, token);
             var deadUrl = (await client.GetQueueUrlAsync(dead, token)).QueueUrl;
             var result = await client.ReceiveMessageAsync(new ReceiveMessageRequest
             {
@@ -95,7 +123,9 @@ public sealed class FailureHistorySqsTests
 
             await Assert.That(size <= 4096).IsTrue();
             await host.StopAsync(token);
-            var sourceUrl = (await client.GetQueueUrlAsync(source, token)).QueueUrl;
+            await Assert.That(copy.MessageAttributes.Count).IsEqualTo(10);
+            await Assert.That(copy.MessageAttributes.ContainsKey("traceparent")).IsFalse();
+            await Assert.That(deadLetterSend?.Kind).IsEqualTo(ActivityKind.Client);
             var remaining = await client.GetQueueAttributesAsync(sourceUrl, ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"], token);
             await Assert.That(remaining.Attributes["ApproximateNumberOfMessages"]).IsEqualTo("0");
             await Assert.That(remaining.Attributes["ApproximateNumberOfMessagesNotVisible"]).IsEqualTo("0");
@@ -104,6 +134,15 @@ public sealed class FailureHistorySqsTests
         {
             await host.StopAsync(CancellationToken.None);
         }
+    }
+
+    private static MessageAttributeValue Attribute(string value)
+    {
+        return new()
+        {
+            DataType = "String",
+            StringValue = value
+        };
     }
 
     [Message("failure.history.sqs")]

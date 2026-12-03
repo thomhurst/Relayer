@@ -25,6 +25,8 @@ public class SendTracingBenchmarks
     private readonly Enlistment _outbox = new();
     private OutgoingMessage[] _outboxBatch = [];
     private readonly SendOrder _message = new(42);
+    private readonly OutgoingMessage _serialized = new("orders", new byte[] { 1 },
+        new KeyValuePair<string, WireString>[] { new("x-route", new("east")), new("x-route", new("west")) });
     private readonly ArrayBufferWriter<byte> _body = new();
     private readonly OutgoingMessage[] _batch = [new("orders", new byte[] { 1 }), new("orders", new byte[] { 2 })];
 
@@ -104,6 +106,12 @@ public class SendTracingBenchmarks
     public ValueTask DirectSend()
     {
         return _sender.SendWithoutOutboxAsync(_message);
+    }
+
+    [Benchmark, BenchmarkCategory("Single")]
+    public ValueTask SerializedSendWithRepeatedHeaders()
+    {
+        return _sink.SendAsync(_serialized, default);
     }
 
     [Benchmark(Baseline = true), BenchmarkCategory("Batch")]

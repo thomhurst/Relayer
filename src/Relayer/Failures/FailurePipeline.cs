@@ -435,7 +435,7 @@ public sealed class FailurePipeline
         headers.AddRange(metadata);
         FailureMetadata.FitCopyHistory(headers, original,
             destination == _source ? _capabilities.MaxMessageBytes : _deadLetterMaxBytes, context.FailureHistory);
-        var copy = original.Forward(destination, headers.ToArray(), deliverAt);
+        var copy = original.ForFailureCopy(destination, headers.ToArray(), deliverAt);
 
         if (schedule)
         {
