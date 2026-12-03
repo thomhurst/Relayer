@@ -149,6 +149,19 @@ public sealed class SendTracing
                     message = PrepareSingle(state, message);
                 }
             }
+            else if (Activity.Current is { IdFormat: ActivityIdFormat.W3C } ambient)
+            {
+                if (batch)
+                {
+                    messages = PrepareAmbientBatch(ref state, messages, ambient.Context, cancellationToken);
+                }
+                else if (NeedsAmbientContext(message))
+                {
+                    state = Rent();
+                    state.Ensure(1);
+                    message = WithCreationContext(state.Headers[0], message, ambient.Context);
+                }
+            }
 
             var pending = (batch ? _sendBatchNative(messages, cancellationToken) : _sendNative(message, cancellationToken))
                 .ConfigureAwait(false).GetAwaiter();
@@ -248,6 +261,37 @@ public sealed class SendTracing
         return state.Messages.AsMemory(0, messages.Length);
     }
 
+    private ReadOnlyMemory<OutgoingMessage> PrepareAmbientBatch(ref State? state, ReadOnlyMemory<OutgoingMessage> messages,
+        ActivityContext context, CancellationToken cancellationToken)
+    {
+        for (var i = 0; i < messages.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = messages.Span[i];
+
+            if (!NeedsAmbientContext(message))
+            {
+                continue;
+            }
+
+            if (state is null)
+            {
+                state = Rent();
+                state.Ensure(messages.Length);
+                messages.Span.CopyTo(state.Messages);
+            }
+
+            state.Messages[i] = WithCreationContext(state.Headers[i], message, context);
+        }
+
+        return state is null ? messages : state.Messages.AsMemory(0, messages.Length);
+    }
+
+    private bool NeedsAmbientContext(OutgoingMessage message)
+    {
+        return !message.PreserveCreationContext && !HasCreationHeader(message);
+    }
+
     private bool HasCreationHeader(OutgoingMessage message)
     {
         return OutgoingHeaders.TryGetHeader(message, _names.TraceParent, out _);
@@ -296,8 +340,11 @@ public sealed class SendTracing
             return message.WithTracingStarted();
         }
 
-        var headers = state.Headers[index];
+        return WithCreationContext(state.Headers[index], message, context);
+    }
 
+    private OutgoingMessage WithCreationContext(SendHeaders headers, OutgoingMessage message, ActivityContext context)
+    {
         foreach (var header in message.Headers.Span)
         {
             // WriteIfAbsent supplies the tracestate for the new parent. Keep every application entry in order.

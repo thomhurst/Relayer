@@ -21,6 +21,7 @@ public class SendTracingBenchmarks
     private Sink _sink = null!;
     private IMessageSerializer _serializer = null!;
     private ActivityListener? _listener;
+    private Activity? _request;
     private MeterListener? _metrics;
     private readonly Enlistment _outbox = new();
     private OutgoingMessage[] _outboxBatch = [];
@@ -31,7 +32,7 @@ public class SendTracingBenchmarks
     private readonly ArrayBufferWriter<byte> _body = new();
     private readonly OutgoingMessage[] _batch = [new("orders", new byte[] { 1 }), new("orders", new byte[] { 2 })];
 
-    [Params("NoListener", "Metrics", "Drop", "Record")]
+    [Params("NoListener", "AmbientNoListener", "Metrics", "Drop", "Record")]
     public string Mode
     {
         get; set;
@@ -57,6 +58,11 @@ public class SendTracingBenchmarks
         });
         _provider = services.BuildServiceProvider();
         var tracing = _provider.GetRequiredService<MessageTracing>();
+
+        if (Mode == "AmbientNoListener")
+        {
+            _request = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        }
 
         if (Mode is "Drop" or "Record")
         {
@@ -171,6 +177,7 @@ public class SendTracingBenchmarks
     {
         _scope.Dispose();
         _listener?.Dispose();
+        _request?.Dispose();
         _metrics?.Dispose();
         _provider.Dispose();
     }
