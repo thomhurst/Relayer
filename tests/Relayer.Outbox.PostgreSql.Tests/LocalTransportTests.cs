@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using Relayer.Transports;
 
@@ -12,6 +14,50 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 [ClassDataSource<PostgreSqlLocalSessionFixture>(Shared = SharedType.PerTestSession)]
 public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
 {
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task One_message_batch_persists_its_producer_context(bool createSpans)
+    {
+        await using var database = server.CreateDatabase();
+        await database.StartAsync();
+        await using var source = NpgsqlDataSource.Create(database.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions { CreateSpansForBatches = createSpans }), []);
+        await using ITransport transport = new PostgreSqlLocalTransport("local", source, new(), ["work"], tracing);
+        var spans = new List<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, tracing.Source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var request = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var id = Guid.CreateVersion7();
+        KeyValuePair<string, WireString>[] headers = [new("ce_id", new(id.ToString())), new("ce_type", new("local.work;v=1"))];
+        OutgoingMessage[] messages = [new("work", new byte[] { 1 }, headers)];
+
+        await transport.SendBatchAsync(messages, default);
+
+        var rows = new OutboxRecord[1];
+        var store = new PostgreSqlOutboxStore(source);
+        await Assert.That(await store.ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default)).IsEqualTo(1);
+        await Assert.That(rows[0].Id).IsEqualTo(id);
+        var traceParent = rows[0].Message.Headers.ToArray().Single(header => header.Key == "traceparent").Value.ToString();
+        var producer = spans.Single(span => span.Kind == ActivityKind.Producer);
+        await Assert.That(traceParent).IsEqualTo(producer.Id);
+        await Assert.That(producer.ParentSpanId).IsEqualTo(request.SpanId);
+        var send = spans.Single(span => span.DisplayName == "send work");
+        await Assert.That(send.GetTagItem("messaging.batch.message_count")).IsEqualTo(1);
+        await Assert.That(spans.Count).IsEqualTo(createSpans ? 2 : 1);
+
+        if (createSpans)
+        {
+            await Assert.That(send.Links.Single().Context.SpanId).IsEqualTo(producer.SpanId);
+        }
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]

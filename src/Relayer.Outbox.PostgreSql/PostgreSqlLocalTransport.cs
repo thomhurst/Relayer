@@ -52,7 +52,7 @@ internal sealed class PostgreSqlLocalTransport : ITransport, ITransportSendTraci
         if (tracing is not null)
         {
             _tracing = _endpoints.ToFrozenDictionary(endpoint => endpoint,
-                endpoint => new SendTracing(tracing, new() { System = "postgresql", Destination = endpoint }, SendCoreAsync, SendBatchAsync), StringComparer.Ordinal);
+                endpoint => new SendTracing(tracing, new() { System = "postgresql", Destination = endpoint }, SendCoreAsync, SendBatchCoreAsync), StringComparer.Ordinal);
             _settlementTracing = _endpoints.ToFrozenDictionary(endpoint => endpoint,
                 endpoint => new MessageOperationTracing(tracing, new() { System = "postgresql", Destination = endpoint }, MessagingOperation.Settle, "complete"), StringComparer.Ordinal);
         }
@@ -434,9 +434,16 @@ internal sealed class PostgreSqlLocalTransport : ITransport, ITransportSendTraci
         return false;
     }
 
+    public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    {
+        return messages.Length == 1 && GetSendTracing(messages.Span[0].Destination) is { } tracing
+            ? tracing.SendBatchAsync(messages, cancellationToken)
+            : SendBatchCoreAsync(messages, cancellationToken);
+    }
+
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
         if (messages.Length > 1)
         {

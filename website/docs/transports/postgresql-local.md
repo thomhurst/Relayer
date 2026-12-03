@@ -71,6 +71,8 @@ await sender.SendWithoutOutboxAsync(new Cleanup(customerId), cancellationToken);
 
 Without an outbox registration, `SendAsync` also works for standalone local work. The local transport commits the row in its own PostgreSQL transaction before the send returns. The handler runs separately. Use the outbox transaction above when the row and application writes must commit together. See [Upgrade outbox sends](../migration/outbox-sends.md) for the send API rules.
 
+`ITransport.SendBatchAsync` accepts a single message. With [batch tracing](../guides/telemetry.md) enabled, the row stores the producer span's `traceparent`. By default that span is `create {destination}`. If you disable `CreateSpansForBatches`, the batch's `send {destination}` span supplies the context. An existing `traceparent` is preserved.
+
 CloudEvents envelopes with the original UUIDv7 ID and stable type are required. Raw envelopes, native callbacks and tombstones are unsupported.
 
 ## Complete work atomically
