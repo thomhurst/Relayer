@@ -112,6 +112,7 @@ public sealed class SqsReceiveFlociTests
                 MessageSystemAttributeNames = ["All"]
             }, token);
             var copy = poisoned.Messages.Single();
+            var deadLetterCount = 1;
             await Assert.That(copy.Attributes["MessageGroupId"]).IsEqualTo("group");
             await Assert.That(copy.Body).IsEqualTo("{\"Value\":1}");
             await Assert.That(copy.MessageAttributes[names.Id].StringValue).IsEqualTo("event-1");
@@ -153,6 +154,7 @@ public sealed class SqsReceiveFlociTests
                         MessageSystemAttributeNames = ["All"],
                     }, token);
                     var malformedCopy = malformed.Messages.Single();
+                    deadLetterCount++;
                     await Assert.That(malformedCopy.Body).IsEqualTo("malformed");
                     await Assert.That(malformedCopy.Attributes["MessageDeduplicationId"]).IsEqualTo(nativeId);
                     await Assert.That(malformedCopy.MessageAttributes.ContainsKey(FailureHeaders.History)).IsTrue();
@@ -190,6 +192,7 @@ public sealed class SqsReceiveFlociTests
                         MessageSystemAttributeNames = ["All"],
                     }, token);
                     var typedCopy = typed.Messages.Single();
+                    deadLetterCount++;
                     await Assert.That(typedCopy.Attributes["MessageDeduplicationId"]).IsEqualTo(nativeId);
                     await Assert.That(typedCopy.MessageAttributes[names.Id].DataType).IsEqualTo(dataType);
                     await Assert.That(typedCopy.MessageAttributes[names.Id].StringValue).IsEqualTo(identity);
@@ -210,6 +213,9 @@ public sealed class SqsReceiveFlociTests
             await Assert.That(stopping.IsCompleted).IsFalse();
             control.Release.SetResult();
             await stopping;
+            await Assert.That(metrics.Values.Where(v => v.Name == "relayer.dead_lettered").Sum(v => v.Number)).IsEqualTo(deadLetterCount);
+            await Assert.That(metrics.Values.Any(v => v.Name == "relayer.retries")).IsFalse();
+
             var settlementOperations = metrics.Values
                 .Where(value => value.Name == "messaging.client.operation.duration" && Equals(value.Tags["messaging.destination.name"], source))
                 .Select(value => value.Tags["messaging.operation.name"]).ToArray();

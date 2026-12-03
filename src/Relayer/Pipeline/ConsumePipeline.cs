@@ -75,7 +75,6 @@ public sealed partial class ConsumePipeline
     private readonly ConsumeDelegate _pipeline;
     private readonly SlotPool<DefaultMessageContext> _contexts;
     private readonly WireIdentity[] _wireIdentities;
-    private readonly EndpointTelemetry? _telemetry;
     private readonly ConsumeDelegate? _settlement;
     private readonly Action<Disposition>? _validateSettlementRequest;
     private readonly ConsumeTracing? _tracing;
@@ -136,7 +135,7 @@ public sealed partial class ConsumePipeline
         _dispatch = dispatch;
         _failure = failure;
         _classifier = classifier;
-        _telemetry = telemetry;
+        Telemetry = telemetry;
         _settlement = settlement is not null && Observer is { } observer ? observer.WrapSettlement(settlement) : settlement;
         _validateSettlementRequest = validateSettlementRequest;
         _process = static context => ProcessCoreAsync((DefaultMessageContext)context);
@@ -275,6 +274,11 @@ public sealed partial class ConsumePipeline
     {
         _failures?.ValidateSettlement(disposition);
         _validateSettlementRequest?.Invoke(disposition);
+    }
+
+    internal EndpointTelemetry? Telemetry
+    {
+        get;
     }
 
     internal ConsumeDelegate? Settlement => _settlement;

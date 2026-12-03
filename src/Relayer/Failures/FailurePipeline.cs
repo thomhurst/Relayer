@@ -40,6 +40,12 @@ public sealed class FailurePipeline
         get; init;
     }
 
+    // A transactional producer acknowledges the write before its consumer transaction commits.
+    internal bool CopyEnlistsInTransaction
+    {
+        get; init;
+    }
+
     internal string? RedeliveryUnavailableHint
     {
         get; init;
@@ -458,6 +464,12 @@ public sealed class FailurePipeline
         }
 
         timeout.Token.ThrowIfCancellationRequested();
+
+        // Redelivery copies always carry a delivery timestamp, even for zero delay.
+        if (deliverAt is null && !CopyEnlistsInTransaction)
+        {
+            context.Telemetry?.RecordDeadLettered();
+        }
     }
 
     private long? MetadataBudget(DefaultMessageContext context, int nativeFieldBytes = 0)

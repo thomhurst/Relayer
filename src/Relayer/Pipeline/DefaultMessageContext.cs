@@ -129,6 +129,8 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
         get; set;
     } = null!;
 
+    internal EndpointTelemetry? Telemetry => _owner.Telemetry;
+
     internal HeaderNames EnvelopeNames => _receive?.EnvelopeNames ?? _owner.EnvelopeNames;
 
     internal (string TransportName, string Source)? ReceiveEndpoint => _owner.ReceiveEndpoint;
