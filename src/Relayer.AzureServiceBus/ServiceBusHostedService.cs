@@ -43,6 +43,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
             var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
             var tracing = provider.GetRequiredService<MessageTracing>();
             var handlers = provider.GetRequiredService<HandlerRegistry>();
+            var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
             // Publish only a complete set, so a retried start cannot compose a consumer twice.
             var receivers = new List<ServiceBusConsumer>(definition.Consumers.Count);
 
@@ -64,7 +65,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                 var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                     provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                     consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-                var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+                var telemetry = instrumentation.CreateEndpoint(new()
                 {
                     System = "servicebus",
                     Destination = consumer.Source,
@@ -112,6 +113,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                 }
 
                 receiver.TrackHealth = _transport.HealthTracking;
+                receiver.ReceiverErrors = instrumentation.ServiceBusReceiverErrors;
                 receivers.Add(receiver);
             }
 

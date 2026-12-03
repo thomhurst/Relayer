@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -141,8 +142,13 @@ public sealed class ServiceBusReceiveEmulatorTests
         // Restart only this fixture's emulator, preserving its advertised client address.
         var connectionString = broker.ConnectionString;
         var administrationConnectionString = broker.AdministrationConnectionString;
+        var receiverError = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var metrics = new MeterListener();
+        metrics.SetMeasurementEventCallback<long>((_, _, _, _) => receiverError.TrySetResult());
+        metrics.EnableMeasurementEvents(provider.GetRequiredService<RelayerInstrumentation>().ServiceBusReceiverErrors);
         await broker.DisconnectAsync(token);
         await Assert.That((await probe.CheckAsync(token)).Status).IsEqualTo(HealthStatus.Unhealthy);
+        await receiverError.Task.WaitAsync(token);
         await broker.ReconnectAsync(token);
         await Assert.That(broker.ConnectionString).IsEqualTo(connectionString);
         await Assert.That(broker.AdministrationConnectionString).IsEqualTo(administrationConnectionString);

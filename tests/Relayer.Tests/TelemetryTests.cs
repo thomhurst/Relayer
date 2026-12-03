@@ -257,6 +257,7 @@ public class TelemetryTests
             ["messaging.process.duration"] = (typeof(Histogram<double>), "s"),
             ["messaging.client.sent.messages"] = (typeof(Counter<long>), "{message}"),
             ["messaging.client.consumed.messages"] = (typeof(Counter<long>), "{message}"),
+            ["relayer.servicebus.receiver.errors"] = (typeof(Counter<long>), "{error}"),
             ["relayer.critical_time"] = (typeof(Histogram<double>), "s"),
             ["relayer.retries"] = (typeof(Counter<long>), "{retry}"),
             ["relayer.dead_lettered"] = (typeof(Counter<long>), "{message}"),
@@ -1010,9 +1011,9 @@ public class TelemetryTests
         }
     }
 
-    private sealed record Measurement(string Name, double Number, Dictionary<string, object?> Tags);
+    internal sealed record Measurement(string Name, double Number, Dictionary<string, object?> Tags);
 
-    private sealed class Capture : IDisposable
+    internal sealed class Capture : IDisposable
     {
         private readonly MeterListener _listener = new();
 
