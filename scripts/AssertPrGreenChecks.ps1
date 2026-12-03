@@ -100,17 +100,31 @@ function Get-CheckDenial {
 
 # The Claude review workflow posts one issue comment per run that starts with
 # `<!-- REVIEW_RUN: <run>/<attempt>; HEAD: <sha> -->`.
-function Test-ClaudeReviewForHead {
-    [CmdletBinding()]
-    param([AllowNull()][object[]]$Comments, [Parameter(Mandatory)][string]$Head)
+function Get-ClaudeReviewAttempt {
+    param([string[]]$Markers, [string]$Head)
 
-    $marker = "; HEAD: $Head -->"
-    foreach ($comment in @($Comments | Where-Object { $null -ne $_ })) {
-        $first = (([string]$comment.body) -split "`n", 2)[0].Trim()
-        if ([string]$comment.user.login -eq 'github-actions[bot]' -and
-            $first.StartsWith('<!-- REVIEW_RUN: ') -and $first.EndsWith($marker)) {
-            return $true
+    $attempt = $null
+    $pattern = '^<!-- REVIEW_RUN: ([1-9][0-9]*)/([1-9][0-9]*); HEAD: ' + [regex]::Escape($Head) + ' -->$'
+    # The API returns comments oldest first. Use the latest matching invocation.
+    foreach ($marker in $Markers) {
+        if ($marker -cmatch $pattern) {
+            $attempt = "$($Matches[1])/attempts/$($Matches[2])"
         }
     }
-    return $false
+    return $attempt
+}
+
+function Test-TrustedClaudeReviewRun {
+    param($Run, [int]$Pr, [string]$DefaultBranch)
+
+    if ($Run.path -cne '.github/workflows/claude-code-review.yml' -or
+        $Run.status -ne 'completed' -or $Run.conclusion -ne 'success') { return $false }
+    # Older heads may still carry a review from the original base-context trigger.
+    if ($Run.event -eq 'pull_request_target') { return $true }
+    if (-not $DefaultBranch -or $Run.head_branch -cne $DefaultBranch) { return $false }
+    if ($Run.display_title -ceq "Review PR $Pr") {
+        return $Run.event -in @('workflow_run', 'workflow_dispatch')
+    }
+    # Recovery dispatches before the explicit run-name used the workflow name.
+    return $Run.event -eq 'workflow_dispatch' -and $Run.display_title -ceq 'Claude Code Review'
 }

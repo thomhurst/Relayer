@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Review-posting helper for the Claude Code Review workflow.
 #
-# That workflow runs on pull_request_target so it can review pull requests from
+# That workflow runs from the trusted default branch so it can review pull requests from
 # forks, which means the diff it analyses is untrusted while the job holds real
 # `pull-requests: write`. This script is the only write path exposed to the
 # model: the pull request number comes from the environment rather than an

@@ -1087,12 +1087,7 @@ $staleReviewCases = @(
             author = [pscustomobject]@{ login = 'claude' }
         }
         HeadCommitCommittedAt = '2026-07-06T01:39:24Z'
-        Checks = @([pscustomobject]@{
-            name = 'claude-review'
-            status = 'COMPLETED'
-            conclusion = 'SUCCESS'
-            completedAt = '2026-07-06T01:40:48Z'
-        })
+        VerifiedReviewCompletedAt = '2026-07-06T01:40:48Z'
         Ignored = $true
     },
     @{
@@ -1102,12 +1097,7 @@ $staleReviewCases = @(
             author = [pscustomobject]@{ login = 'claude' }
         }
         HeadCommitCommittedAt = '2026-07-06T01:39:24Z'
-        Checks = @([pscustomobject]@{
-            name = 'claude-review'
-            status = 'COMPLETED'
-            conclusion = 'SUCCESS'
-            completedAt = '2026-07-06T01:20:00Z'
-        })
+        VerifiedReviewCompletedAt = '2026-07-06T01:20:00Z'
         Ignored = $false
     },
     @{
@@ -1117,12 +1107,7 @@ $staleReviewCases = @(
             author = [pscustomobject]@{ login = 'alice' }
         }
         HeadCommitCommittedAt = '2026-07-06T01:39:24Z'
-        Checks = @([pscustomobject]@{
-            name = 'claude-review'
-            status = 'COMPLETED'
-            conclusion = 'SUCCESS'
-            completedAt = '2026-07-06T01:40:48Z'
-        })
+        VerifiedReviewCompletedAt = '2026-07-06T01:40:48Z'
         Ignored = $false
     },
     @{
@@ -1132,18 +1117,13 @@ $staleReviewCases = @(
             author = [pscustomobject]@{ login = 'claude[bot]' }
         }
         HeadCommitCommittedAt = '2026-07-06T01:39:24Z'
-        Checks = @([pscustomobject]@{
-            name = 'claude-review'
-            status = 'COMPLETED'
-            conclusion = 'SUCCESS'
-            completedAt = '2026-07-06T01:40:48Z'
-        })
+        VerifiedReviewCompletedAt = '2026-07-06T01:40:48Z'
         Ignored = $false
     }
 )
 
 foreach ($case in $staleReviewCases) {
-    $ignored = Test-StaleBotReviewCanBeIgnored -Review $case.Review -HeadCommitCommittedAt $case.HeadCommitCommittedAt -Checks $case.Checks
+    $ignored = Test-StaleBotReviewCanBeIgnored -Review $case.Review -HeadCommitCommittedAt $case.HeadCommitCommittedAt -VerifiedReviewCompletedAt $case.VerifiedReviewCompletedAt
     if ($ignored -ne $case.Ignored) {
         throw "Case '$($case.Name)' expected Ignored=$($case.Ignored), got Ignored=$ignored"
     }

@@ -96,15 +96,24 @@ if ($bad.Count -gt 0) {
     Deny ("checks not green: " + ($bad -join '; '))
 }
 
-if ($ForAutoMerge) {
-    $firstLines = @(gh api "repos/$owner/$name/issues/$Pr/comments" --paginate `
-            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | split("\n")[0]' 2>$null)
-    if ($LASTEXITCODE -ne 0) { Deny "could not fetch PR comments (exit $LASTEXITCODE)" }
-    $comments = @($firstLines | ForEach-Object { [pscustomobject]@{ user = [pscustomobject]@{ login = 'github-actions[bot]' }; body = $_ } })
-    if (-not (Test-ClaudeReviewForHead -Comments $comments -Head $head)) {
-        Deny "no Claude review of head $head yet; wait for it or follow Claude review recovery in .agents/skills/issue-pr-loop/references/repository.md before arming auto-merge"
-    }
+# workflow_run and workflow_dispatch checks can belong to the default branch.
+# A posted comment precedes receipt verification, so check its exact attempt.
+$markers = @(gh api "repos/$owner/$name/issues/$Pr/comments" --paginate `
+        --jq '.[] | select(.user.login == "github-actions[bot]") | .body | split("\n")[0]' 2>$null)
+if ($LASTEXITCODE -ne 0) { Deny "could not fetch PR comments (exit $LASTEXITCODE)" }
+$attempt = Get-ClaudeReviewAttempt -Markers $markers -Head $head
+if (-not $attempt) { Deny "no Claude review of head $head yet" }
+$runEndpoint = "repos/$owner/$name/actions/runs/$attempt"
+$run = gh api $runEndpoint | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { Deny "could not read Claude review $attempt" }
+$defaultBranch = gh api "repos/$owner/$name" --jq '.default_branch'
+if ($LASTEXITCODE -ne 0 -or -not (Test-TrustedClaudeReviewRun $run $Pr $defaultBranch)) {
+    Deny "Claude review $attempt has not succeeded for this PR on a trusted ref"
 }
+$receipt = gh api "$runEndpoint/jobs" --paginate --jq '
+    .jobs[] | select(.name == "claude-review") | .steps[] |
+    select(.name == "Verify the posted review receipt") | .conclusion'
+if ($LASTEXITCODE -ne 0 -or $receipt -cne 'success') { Deny "Claude review $attempt lacks a successful receipt check" }
 
 $headCommit = @($view.commits | Where-Object { $null -ne $_ }) | Select-Object -Last 1
 $headCommittedAt = if ($headCommit) { ConvertTo-UtcDateTimeOffset $headCommit.committedDate } else { $null }
@@ -124,7 +133,7 @@ if ($requestedChanges.Count -gt 0) {
 $actionableReviews = @()
 foreach ($review in $latestReviews) {
     if ($review.state -ne 'COMMENTED') { continue }
-    if (Test-StaleBotReviewCanBeIgnored -Review $review -HeadCommitCommittedAt $headCommittedAt -Checks $checks) {
+    if (Test-StaleBotReviewCanBeIgnored -Review $review -HeadCommitCommittedAt $headCommittedAt -VerifiedReviewCompletedAt $run.updated_at) {
         continue
     }
 

@@ -61,17 +61,33 @@ Assert-Equal @(Get-CheckDenial @($green + $advisoryFailure + $pendingCi)) @('Bui
 Assert-Equal @(Get-CheckDenial @($advisoryFailure, $requiredFailure) -ForAutoMerge) @('Performance regression gate: state=FAILURE') 'Advisory failure does not hide failed CI'
 Assert-Equal @(Get-CheckDenial @([pscustomobject]@{ context = 'Performance'; state = 'FAILURE' })) @('Performance: state=FAILURE') 'A legacy status cannot impersonate the advisory workflow'
 
-# Claude review of the current head.
-$review = [pscustomobject]@{ user = [pscustomobject]@{ login = 'github-actions[bot]' }; body = "<!-- REVIEW_RUN: 1/1; HEAD: abc -->`nLooks good." }
-Assert-Equal (Test-ClaudeReviewForHead -Comments @($review) -Head 'abc') $true 'A review comment for the head counts'
-Assert-Equal (Test-ClaudeReviewForHead -Comments @($review) -Head 'def') $false 'A review of an older head does not count'
-$forged = [pscustomobject]@{ user = [pscustomobject]@{ login = 'someone' }; body = $review.body }
-Assert-Equal (Test-ClaudeReviewForHead -Comments @($forged) -Head 'abc') $false 'Only the workflow account posts reviews'
+# The review run belongs to the default branch. Look up the exact attempt that
+# posted the latest current-head marker, including retries of a prior run.
+$marker = '<!-- REVIEW_RUN: 123/1; HEAD: abc -->'
+$retry = '<!-- REVIEW_RUN: 123/2; HEAD: abc -->'
+$stale = '<!-- REVIEW_RUN: 456/1; HEAD: def -->'
+Assert-Equal (Get-ClaudeReviewAttempt @($marker, $retry, $stale) 'abc') '123/attempts/2' 'Use the latest matching attempt'
+Assert-Equal (Get-ClaudeReviewAttempt @($stale) 'abc') $null 'A different head cannot authorize a merge'
+Assert-Equal (Get-ClaudeReviewAttempt @('<!-- REVIEW_RUN: invalid; HEAD: abc -->') 'abc') $null 'Reject invalid run identities'
 
-# A manual dispatch's verdict is not a replacement for the PR-associated failed check (#220).
+$run = @{ path = '.github/workflows/claude-code-review.yml'; status = 'completed'; conclusion = 'success';
+    event = 'workflow_run'; display_title = 'Review PR 42'; head_branch = 'main' }
+Assert-Equal (Test-TrustedClaudeReviewRun $run 42 'main') $true 'Successful default-branch review for the PR'
+foreach ($change in @(
+    @{ path = '.github/workflows/ci.yml' }, @{ event = 'pull_request' }, @{ head_branch = 'topic' },
+    @{ display_title = 'Review PR 43' }, @{ status = 'in_progress' }, @{ conclusion = 'failure' }
+)) {
+    $candidate = $run.Clone()
+    foreach ($key in $change.Keys) { $candidate[$key] = $change[$key] }
+    Assert-Equal (Test-TrustedClaudeReviewRun $candidate 42 'main') $false "Reject $($change | ConvertTo-Json -Compress)"
+}
+$run.event = 'workflow_dispatch'
+Assert-Equal (Test-TrustedClaudeReviewRun $run 42 'main') $true 'A current trusted dispatch counts'
+$run.display_title = 'Claude Code Review'
+Assert-Equal (Test-TrustedClaudeReviewRun $run 42 'main') $true 'A trusted recovery dispatch before migration counts'
+
+# A verified verdict is not a replacement for a failed PR-associated check (#220).
 $receiptFailure = New-Check 'claude-review' 'Claude Code Review' 'COMPLETED' 'FAILURE' '2026-11-02T12:00:00Z'
-$dispatchReview = [pscustomobject]@{ user = [pscustomobject]@{ login = 'github-actions[bot]' }; body = "<!-- REVIEW_RUN: 2/1; HEAD: abc -->`nLooks good.`n<!-- REVIEW_VERDICT: CLEAR -->" }
-Assert-Equal (Test-ClaudeReviewForHead -Comments @($dispatchReview) -Head 'abc') $true 'A dispatched current-head verdict can satisfy the head marker requirement'
 foreach ($mode in @($false, $true)) {
     Assert-Equal @(Get-CheckDenial @(Select-CurrentCheck @($green + $receiptFailure)) -ForAutoMerge:$mode) @('claude-review: state=FAILURE') "A valid verdict does not clear the failed PR check (auto=$mode)"
     $originalRetry = New-Check 'claude-review' 'Claude Code Review' 'COMPLETED' 'SUCCESS' '2026-11-02T13:00:00Z'
