@@ -188,6 +188,8 @@ public class RequestResponseTests
         var sent = await fixture.Next();
         await Assert.That(sent.Headers[fixture.Names.ReplyTo].ToString()).IsEqualTo("replies");
         var correlation = sent.Headers[fixture.Names.CorrelationId];
+        await fixture.Reply(new(correlation.ToString() + " "), 99);
+        await Assert.That(request.IsCompleted).IsFalse();
         await fixture.Reply(correlation, 42);
         await Assert.That((await request).Value).IsEqualTo(42);
         await fixture.Reply(correlation, 99);

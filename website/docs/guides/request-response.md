@@ -66,7 +66,9 @@ transport.Request<GetPrice, Price>("prices", "price-replies",
     request => request.Options = new RequestOptions { MaxPendingRequests = 128 });
 ```
 
-The default capacity is 256; supported capacities are 1 through 65,536. Exhaustion raises `InvalidOperationException` immediately. Each request owns its correlation identity, completion and deadline resources; these request orchestration allocations are separate from the pooled send/consume pipeline. Replies use a bounded slot lookup without a dictionary lock or decoding their correlation ID into a string. Reservations are removed after success, timeout, caller cancellation or send failure. Duplicate, late, malformed and unmatched correlation IDs are ignored and settle through the ordinary consumer pipeline. Invalid message envelopes or payloads still follow the ordinary failure policy. Pending requests do not survive a process restart.
+The default capacity is 256; supported capacities are 1 through 65,536. Exhaustion raises `InvalidOperationException` immediately. Each request owns its correlation identity, completion and deadline resources; these request orchestration allocations are separate from the pooled send/consume pipeline. Replies use a bounded slot lookup without a dictionary lock or decoding their correlation ID into a string. Reservations are removed after success, timeout, caller cancellation or send failure.
+
+A reply must echo the request's correlation ID exactly, including case and whitespace. Duplicate, late, malformed and unmatched replies settle normally and leave pending requests untouched. Invalid message envelopes or payloads still follow the ordinary failure policy. Pending requests do not survive a process restart.
 
 `RequestOptions.TimeProvider` allows deterministic deadline tests.
 
