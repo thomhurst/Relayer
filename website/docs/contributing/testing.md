@@ -3,12 +3,19 @@ title: Running repository tests
 description: Release validation and how the core suite shares broker containers.
 ---
 
-Run the core suite from the repository root with .NET SDK selected by `global.json`
-and Docker running:
+From the repository root, use the .NET SDK selected by `global.json` to run the test
+classes that cover your change. For example, to run the message envelope tests:
 
 ```bash
-dotnet test -c Release --project tests/Relayer.Tests
+dotnet test -c Release --project tests/Relayer.Tests --treenode-filter '/*/*/MessageEnvelopeTests/*'
 ```
+
+Set `--project` to the project that owns the tests and replace `MessageEnvelopeTests`
+with the affected class name. Omit the filter to run the whole project only when
+the change affects it broadly, such as a change to a shared fixture or base class.
+
+The message envelope tests run in memory. Start Docker when the selected tests use
+a container, such as a broker, emulator or database.
 
 Tests run in parallel with no concurrency limiter. Broker containers are shared for
 the whole test run instead of started per test. `SharedBrokers` starts each one on
