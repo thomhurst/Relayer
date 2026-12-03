@@ -65,8 +65,6 @@
 
   <ItemGroup Label="Outbox">
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="8.0.0" />
-    <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.15" Condition="'$(TargetFramework)' != 'net11.0'" />
-    <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="11.0.0" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.15" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.0" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageVersion Include="Npgsql" Version="10.0.4" Condition="'$(TargetFramework)' != 'net11.0'" />

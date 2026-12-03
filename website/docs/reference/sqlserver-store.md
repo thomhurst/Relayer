@@ -13,11 +13,10 @@ retention and ordered dispatch with fenced lane leases. **EF Core integration re
 PostgreSQL's worker registrations do not accept this provider.
 Registering a durable store alone does not make `ISender` transactional.
 
-**Native AOT and trimming are currently unsupported for SQL Server runtime operations.** The current
-dependency pin is Microsoft.Data.SqlClient 7.1.2. Historical strict .NET 10 Native AOT publish checks
-against SqlClient 7.1.1 failed with IL2026, IL2057, IL2067 and IL2070 in authentication, configuration
-and diagnostics code. Those results were measured on 7.1.1, not 7.1.2; they do not establish a
-warning-clean publish result for the current pin. The support boundary remains unchanged.
+**Native AOT and trimming are currently unsupported for SQL Server runtime operations.** The store uses
+Microsoft.Data.SqlClient 8.0.0. Earlier strict .NET 10 Native AOT publish checks with SqlClient 7.1.1
+failed with IL2026, IL2057, IL2067 and IL2070 in authentication, configuration
+and diagnostics code.
 Outbox/store construction and registration carry `RequiresUnreferencedCode` and `RequiresDynamicCode` diagnostics; see
 [the upstream Native AOT issue](https://github.com/dotnet/SqlClient/issues/1947).
 Schema SQL/options remain AOT safe. This restriction is specific to this optional native provider.
@@ -54,6 +53,9 @@ Resolve `IOutboxStore` with `GetRequiredKeyedService<IOutboxStore>("orders")` in
 Store names are explicit and case-sensitive. Each scope gets a separate instance; await each operation
 before starting another on that instance. The native connection string passes through unchanged, including
 pooling, authentication and encryption settings. Connections return to SqlClient's pool after each operation.
+SqlClient 8.0 enables `MultiSubnetFailover` by default for eligible TCP connections. Pool acquisition
+and login share one `Connect Timeout` budget, so a busy pool can leave less time to log in.
+See the [SqlClient 8.0 release notes](https://github.com/dotnet/SqlClient/releases/tag/v8.0.0).
 Schema and prefix options are immutable. Identifiers are escaped, with a 128 UTF-16 code unit limit for
 each schema, table and index name. Keep deployment and registration options identical.
 
