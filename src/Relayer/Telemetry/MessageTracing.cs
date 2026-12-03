@@ -24,6 +24,11 @@ public sealed class MessageTracing : IDisposable
         get;
     }
 
+    internal ILogger SendLogger
+    {
+        get;
+    }
+
     internal RelayerInstrumentation? Instrumentation
     {
         get;
@@ -38,6 +43,7 @@ public sealed class MessageTracing : IDisposable
         Instrumentation = instrumentation;
         _enrichers = enrichers.ToArray();
         Logger = loggerFactory?.CreateLogger<ConsumePipeline>() ?? NullLogger<ConsumePipeline>.Instance;
+        SendLogger = loggerFactory?.CreateLogger<SendTracing>() ?? NullLogger<SendTracing>.Instance;
         Source = new(new ActivitySourceOptions(RelayerTelemetry.ActivitySourceName)
         {
             TelemetrySchemaUrl = RelayerTelemetry.SchemaUrl,

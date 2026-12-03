@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Google.Cloud.PubSub.V1;
@@ -65,16 +67,26 @@ public class GooglePubSubTests
         await using var lease = await PubSubFixture.CreateAsync(tracing, token);
         var fixture = (PubSubFixture)lease;
         var redelivered = new TaskCompletionSource<PubsubMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var count = 0;
-        fixture.RegisterConsumer((incoming, _) =>
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
         {
-            if (Interlocked.Increment(ref count) == 1)
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var count = 0;
+        fixture.RegisterConsumer(async (incoming, cancellation) =>
+        {
+            bool first = Interlocked.Increment(ref count) == 1;
+            await fixture.SettleAsync(incoming, first ? Disposition.Redeliver(TimeSpan.Zero) : Disposition.Complete, cancellation);
+
+            if (!first)
             {
-                return new(Disposition.Redeliver(TimeSpan.Zero));
+                redelivered.TrySetResult(incoming.Message.Clone());
             }
 
-            redelivered.TrySetResult(incoming.Message.Clone());
-            return new(Disposition.Complete);
+            return Disposition.SettledByHandler;
         });
         await fixture.Transport.StartAsync(token);
         var parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
@@ -84,6 +96,11 @@ public class GooglePubSubTests
         await Assert.That(actual.Data.ToStringUtf8()).IsEqualTo("payload");
         await Assert.That(actual.Attributes["traceparent"]).IsEqualTo(parent);
         await Assert.That(count).IsGreaterThanOrEqualTo(2);
+        var decisions = spans.Where(activity => activity.GetTagItem("messaging.operation.type") is "settle").ToArray();
+        await Assert.That(decisions[0].DisplayName).IsEqualTo($"nack {fixture.Destination}");
+        await Assert.That(decisions[0].GetTagItem("messaging.operation.name")).IsEqualTo("nack");
+        await Assert.That(decisions[1].DisplayName).IsEqualTo($"ack {fixture.Destination}");
+        await Assert.That(decisions[1].GetTagItem("messaging.operation.name")).IsEqualTo("ack");
     }
 
     [Test]
