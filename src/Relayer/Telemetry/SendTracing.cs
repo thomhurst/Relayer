@@ -159,7 +159,7 @@ public sealed class SendTracing
                 {
                     state = Rent();
                     state.Ensure(1);
-                    message = WithCreationContext(state.Headers[0], message, ambient.Context);
+                    message = WithCreationContext(state.Headers[0], message, ambient.Context, sendActivity: null);
                 }
             }
 
@@ -282,7 +282,7 @@ public sealed class SendTracing
                 messages.Span.CopyTo(state.Messages);
             }
 
-            state.Messages[i] = WithCreationContext(state.Headers[i], message, context);
+            state.Messages[i] = WithCreationContext(state.Headers[i], message, context, sendActivity: null);
         }
 
         return state is null ? messages : state.Messages.AsMemory(0, messages.Length);
@@ -341,10 +341,11 @@ public sealed class SendTracing
             return message.WithTracingStarted(state.Activity);
         }
 
-        return WithCreationContext(state.Headers[index], message, context);
+        return WithCreationContext(state.Headers[index], message, context, state.Activity);
     }
 
-    private OutgoingMessage WithCreationContext(SendHeaders headers, OutgoingMessage message, ActivityContext context)
+    private OutgoingMessage WithCreationContext(SendHeaders headers, OutgoingMessage message, ActivityContext context,
+        Activity? sendActivity)
     {
         foreach (var header in message.Headers.Span)
         {
@@ -356,7 +357,7 @@ public sealed class SendTracing
         }
 
         MessageCreationContext.WriteIfAbsent<SendHeaders, SendHeaders>(headers, _names, context);
-        return message.WithTracingStarted(headers.Written, state.Activity);
+        return message.WithTracingStarted(headers.Written, sendActivity);
     }
 
     private State Rent()
