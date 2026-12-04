@@ -158,6 +158,14 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
         {
             var consumer = (ConsumerDefinition<KafkaConsumerOptions>)declaration;
             var exactlyOnce = KafkaProcessing.IsExactlyOnce(consumer.Options);
+            var endpoint = new MessagingEndpoint { System = "kafka", Destination = consumer.Source, ConsumerGroup = consumer.Options.Group };
+            var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = endpoint.System,
+                Destination = endpoint.Destination,
+                ConsumerGroup = endpoint.ConsumerGroup,
+            });
+            var sends = exactlyOnce ? new KafkaTransactionalSends(transport, telemetry) : null;
             var policy = consumer.Failure;
             var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Options.Group!, new()
             {
@@ -170,19 +178,12 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             {
                 // Transactional copies follow the same redirect as handler sends so offsets and outputs commit together.
                 CopyTransport = exactlyOnce ? null : copyTransport,
-                CopyEnlistsInTransaction = exactlyOnce,
+                EnlistDeadLetterCount = sends is null ? null : sends.EnlistDeadLetterCount,
                 RedeliveryUnavailableHint = "Kafka does not support manual redelivery. Use RetryDelays for in-process retries and configure the dead-letter policy for failed messages.",
             };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-            var endpoint = new MessagingEndpoint { System = "kafka", Destination = consumer.Source, ConsumerGroup = consumer.Options.Group };
-            var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
-            {
-                System = "kafka",
-                Destination = consumer.Source,
-                ConsumerGroup = consumer.Options.Group
-            });
             pipeline.Tracing(tracing, endpoint).Telemetry(telemetry);
             pipeline.ConfigureConsumer(provider, consumer);
             // The inbox row commits before the Kafka transaction, so after an abort the replay would skip the
@@ -220,9 +221,8 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
                 health?.CreateWorker());
             receivers.Add(receiver);
 
-            if (exactlyOnce)
+            if (sends is not null)
             {
-                var sends = new KafkaTransactionalSends(transport);
                 // The sender and the failure pipeline both use the registered adapter, including its test wrapper.
                 registeredTransport ??= provider.GetServices<ITransport>().Single(item => item.Name == name);
                 composed.SendRedirect = (registeredTransport, WrapSendTarget(registeredTransport, sends));

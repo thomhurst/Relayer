@@ -143,8 +143,8 @@ internal sealed class KafkaConsumer : IAsyncDisposable
                 await transactional.Producer.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 await transactional.Producer.InitTransactionsAsync(cancellationToken).ConfigureAwait(false);
                 _runOptions = KafkaProcessing.Compose(_options, _concurrency, _control, _monitor, _options.CommitObserver!,
-                    PartitionedTransactionalProducer.Create(transactional.Producer));
-                _transactionalSends!.Run = transactional;
+                    PartitionedTransactionalProducer.Create(transactional.Producer), _transactionalSends!.OnTransactionCompleted);
+                _transactionalSends.Run = transactional;
             }
         }
         catch
@@ -392,7 +392,7 @@ internal static class KafkaProcessing
     // PartitionedProcessingOptions is init-only, so pass every native setting through on a new instance.
     internal static PartitionedProcessingOptions Compose(PartitionedProcessingOptions options, int concurrency,
         PartitionedProcessingControl control, PartitionedProcessingMonitor? monitor, IOffsetCommitObserver observer,
-        PartitionedTransactionalProducer? transactionalProducer = null)
+        PartitionedTransactionalProducer? transactionalProducer = null, Action<PartitionedTransactionOutcome>? onTransactionCompleted = null)
     {
         return new()
         {
@@ -414,6 +414,7 @@ internal static class KafkaProcessing
             Control = control,
             CommitObserver = observer,
             TransactionalProducer = transactionalProducer,
+            OnTransactionCompleted = onTransactionCompleted + options.OnTransactionCompleted,
         };
     }
 }

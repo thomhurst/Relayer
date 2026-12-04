@@ -309,7 +309,7 @@ The partition must be assigned to this local receiver when the command executes.
 
 For consumer lag by group, topic and partition, collect `dekaf.consumer.lag` from the `Dekaf` meter. See [Kafka consumer lag](../guides/telemetry.md#kafka-consumer-lag).
 
-Relayer emits `send {topic}` spans with `messaging.system = kafka`. Enable `Relayer` as an activity source; enabling Dekaf's source additionally produces native child spans. The record-header serializer installs the original CloudEvents and creation-context headers after native tracing starts, preserving `traceparent` and `tracestate` rather than propagating the native send span. Broker tests cover both sources together.
+Relayer emits `send {topic}` spans with `messaging.system = kafka`. Enable `Relayer` as an activity source; enabling Dekaf's source additionally produces native child spans. The record-header serializer installs the original CloudEvents and creation-context headers after native tracing starts, preserving `traceparent` and `tracestate` rather than propagating the native send span. Tombstones retain the supplied creation context as well. Outbox dispatch and failure copies preserve an absent creation context even when Dekaf records a send span.
 
 Consumer process spans include the declared group, cached partition ID and offset. A non-null key is tagged only on recorded spans; the tombstone tag is present only for null values. One `commit {topic}` client span describes each runtime-managed commit (periodic, revoke, stop and seek), outside process spans, with `messaging.batch.message_count` set to the completed records it newly covers. Dekaf's `IOffsetCommitObserver` supplies the start, outcome and count, so failed commits are marked with `error.type`. Enabling Dekaf's source retains native child spans. Internal polling emits no Relayer receive span.
 
@@ -455,7 +455,7 @@ Peek, redrive and purge read with Dekaf's `IsolationLevel.ReadCommitted` by defa
 
 All operations accept cancellation and a limit from 1 through 100. Peek and purge wait for native fetches until their record limit or partition EOF; a slow fetch is not treated as an empty partition. Pass a cancellation token to bound these waits. Peek does not commit or delete records. Each page reads one partition; a continuation can lead to an empty page before advancing to the next partition. Continue while `NextCursor` is non-null, and keep cursors scoped to their source. Broker retention, compaction and concurrent purge can change what a continuation returns. Snapshots own their storage: `KafkaDeadLetterFeature.Record` exposes the native key, offset, timestamp and ordered headers after the call returns. Its null `Value` denotes a tombstone, distinct from empty bytes; null keys and null header values are retained too.
 
-Redrive sends to the configured original source topic using Dekaf and waits for a broker acknowledgment before committing the next offset in a dedicated native consumer group. The group is `relayer.deadletters.<name length>.<transport name>.<dead-letter topic>`; keep transport names stable across restarts to resume progress. Concurrent redrive calls use Kafka's native group partition ownership. Do not run unrelated consumers in that group. Resetting or deleting the group replays retained dead letters. Native group-offset expiration can also cause replay. Redrive preserves serialized bodies, binary keys, tombstones, duplicate/null headers and the original message identity; Kafka chooses the destination partition using the native producer configuration. Both non-null values (including empty bodies) and tombstones retain these headers. It does not preserve the original offset or append timestamp.
+Redrive sends to the configured original source topic using Dekaf and waits for a broker acknowledgment before committing the next offset in a dedicated native consumer group. The group is `relayer.deadletters.<name length>.<transport name>.<dead-letter topic>`; keep transport names stable across restarts to resume progress. Concurrent redrive calls use Kafka's native group partition ownership. Do not run unrelated consumers in that group. Resetting or deleting the group replays retained dead letters. Native group-offset expiration can also cause replay. Redrive preserves serialized bodies, binary keys, tombstones, duplicate/null headers and the original message identity; Kafka chooses the destination partition using the native producer configuration. Both non-null values (including empty bodies) and tombstones retain their stored trace headers, including an absent parent, when Dekaf tracing is enabled. It does not preserve the original offset or append timestamp.
 
 Redrive waits for native group assignment and reads until the scan limit or until every assigned partition reaches EOF or is paused by the filter. A slow group join or fetch is not treated as an empty topic. Pass a cancellation token to bound the operation, including when another group member owns all partitions.
 
@@ -514,8 +514,11 @@ until the send completes: do not retain them, and keep application-provided repl
 alive and unchanged until completion. Return a non-null record. Transforms cannot be persisted
 in an outbox; use a direct send outside the active outbox transaction.
 
-Only this opt-in path creates immutable native records (including copies made by `with`).
-Ordinary sends retain the allocation-free component overloads. `KafkaSendBenchmarks.NativeRecord`
+Dekaf also requires an immutable native record for its `PreserveTraceHeaders` option.
+Relayer uses it for tombstones with a creation context and for replays or failure copies
+whose missing context must stay absent. These records use the same individual-send batch
+path as record transforms. Ordinary values with an existing creation context retain the
+component overloads and restore the original headers during serialization. Dead-letter redrive also uses the immutable record to preserve stored headers. The allocation is measured against raw Dekaf by `KafkaTraceHeaderBenchmarks`. [Upstream component API request](https://github.com/thomhurst/Dekaf/issues/4383). `KafkaSendBenchmarks.NativeRecord`
 compares the opt-in path alongside ordinary sends and tombstones; its raw baseline reuses
 preconfigured native records, so record construction cost appears on the Relayer side.
 

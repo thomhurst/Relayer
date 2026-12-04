@@ -41,7 +41,7 @@ public sealed class FailurePipeline
     }
 
     // A transactional producer acknowledges the write before its consumer transaction commits.
-    internal bool CopyEnlistsInTransaction
+    internal Action? EnlistDeadLetterCount
     {
         get; init;
     }
@@ -466,9 +466,16 @@ public sealed class FailurePipeline
         timeout.Token.ThrowIfCancellationRequested();
 
         // Redelivery copies always carry a delivery timestamp, even for zero delay.
-        if (deliverAt is null && !CopyEnlistsInTransaction)
+        if (deliverAt is null)
         {
-            context.Telemetry?.RecordDeadLettered();
+            if (EnlistDeadLetterCount is { } enlist)
+            {
+                enlist();
+            }
+            else
+            {
+                context.Telemetry?.RecordDeadLettered();
+            }
         }
     }
 

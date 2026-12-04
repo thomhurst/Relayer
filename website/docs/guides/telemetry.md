@@ -41,7 +41,7 @@ The consumer records one `messaging.client.consumed.messages` measurement per de
 
 Hosted in-memory consumers emit the same single-message process metrics, including `relayer.critical_time` for a valid CloudEvents timestamp. Their metrics carry the declared endpoint and consumer group when configured.
 
-`relayer.dead_lettered` counts a successful native dead-letter settlement or an acknowledged copy to a dead-letter endpoint. A copy counts even if the later settlement of the original delivery fails. When a pipeline returns a native disposition for its caller to execute, that caller owns the measurement. Kafka exactly-once consumers defer durability to their transaction commit and currently omit the copy count.
+`relayer.dead_lettered` counts a successful native dead-letter settlement or an acknowledged copy to a dead-letter endpoint. A copy counts even if the later settlement of the original delivery fails. When a pipeline returns a native disposition for its caller to execute, that caller owns the measurement. Kafka exactly-once consumers count acknowledged dead-letter copies when Dekaf confirms the consumer transaction committed. An aborted or unknown transaction outcome discards its pending count.
 
 Other execution components use the same recorder methods: `RecordSent` counts messages attempted at the broker, including failed attempts, but never an outbox enqueue. `RecordDuration` selects the process histogram only for `OperationName = "process"`; other operations use the client-operation histogram. Durations and dispatch lag use seconds. Outbox dispatch, retry, inbox, circuit and transport implementations call the corresponding recorder only when the actual action occurs. Circuit values are 0 closed, 1 open and 2 half-open.
 

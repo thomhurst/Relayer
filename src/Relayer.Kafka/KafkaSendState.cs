@@ -88,26 +88,63 @@ internal sealed class KafkaSendState
 
         if (outgoing.HasNativeTransforms)
         {
-            Record = outgoing.ApplyNative(_headers, new ProducerMessage<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>
-            {
-                Topic = outgoing.Destination,
-                Key = Key,
-                Value = outgoing.IsTombstone ? null : (outgoing.Body, _headers),
-                Headers = _headers,
-            });
+            bool preserveTraceHeaders = outgoing.PreserveCreationContext ||
+                (outgoing.IsTombstone && _headers.GetFirst("traceparent") is not null);
+            var record = outgoing.ApplyNative(_headers, CreateRecord(outgoing, preserveTraceHeaders));
 
-            if (Record.Topic != outgoing.Destination)
+            if (record.Topic != outgoing.Destination)
             {
                 throw new InvalidOperationException("KafkaRecord cannot change the declared destination topic. Configure a send route instead.");
+            }
+
+            Record = record;
+
+            if (!record.PreserveTraceHeaders && NeedsTracePreservation(outgoing.PreserveCreationContext, record.Value is null, record.Headers))
+            {
+                Record = record with
+                {
+                    PreserveTraceHeaders = true
+                };
             }
         }
         else
         {
             outgoing.ApplyNative(_headers);
+
+            if (NeedsTracePreservation(outgoing.PreserveCreationContext, outgoing.IsTombstone, _headers))
+            {
+                Record = CreateRecord(outgoing, preserveTraceHeaders: true);
+            }
         }
+
         // Legacy private markers are never trusted, including ones supplied by native callbacks.
         _headers.Remove(TombstoneHeader);
         Tombstone = outgoing.IsTombstone;
+    }
+
+    private static bool NeedsTracePreservation(bool preserveCreationContext, bool tombstone, Headers? headers)
+    {
+        // Null values bypass the serializer. For regular replays the serializer can restore an
+        // existing parent, but only Dekaf can keep a missing parent absent during native tracing.
+        if (tombstone)
+        {
+            return preserveCreationContext || headers?.GetFirst("traceparent") is not null;
+        }
+
+        return preserveCreationContext && headers?.GetFirst("traceparent") is null;
+    }
+
+    private ProducerMessage<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?> CreateRecord(
+        OutgoingMessage outgoing, bool preserveTraceHeaders)
+    {
+        return new()
+        {
+            Topic = outgoing.Destination,
+            Key = Key,
+            Value = outgoing.IsTombstone ? null : (outgoing.Body, _headers),
+            Headers = _headers,
+            PreserveTraceHeaders = preserveTraceHeaders,
+        };
     }
 
     private ReadOnlyMemory<byte> Encode(WireString value, ref int position)

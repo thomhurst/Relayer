@@ -1,3 +1,4 @@
+using Dekaf.Consumer;
 using Relayer.Transports;
 
 namespace Relayer.Kafka;
@@ -5,9 +6,26 @@ namespace Relayer.Kafka;
 // An exactly-once consumer's handler sends and failure copies to its own Kafka transport. Each run swaps in a
 // transport over that run's transactional producer, so the records join the transaction Dekaf commits with the
 // consumed offsets.
-internal sealed class KafkaTransactionalSends(KafkaProducerTransport shared) : ITransport
+internal sealed class KafkaTransactionalSends(KafkaProducerTransport shared, EndpointTelemetry telemetry) : ITransport
 {
     private KafkaProducerTransport? _run;
+
+    private long _pendingDeadLetters;
+
+    internal void EnlistDeadLetterCount()
+    {
+        Interlocked.Increment(ref _pendingDeadLetters);
+    }
+
+    internal void OnTransactionCompleted(PartitionedTransactionOutcome outcome)
+    {
+        long count = Interlocked.Exchange(ref _pendingDeadLetters, 0);
+
+        if (outcome == PartitionedTransactionOutcome.Committed && count != 0)
+        {
+            telemetry.RecordDeadLettered(count);
+        }
+    }
 
     internal KafkaProducerTransport? Run
     {

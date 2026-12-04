@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Text;
 using Dekaf;
 using Dekaf.Admin;
@@ -73,10 +74,30 @@ public class KafkaDeadLetterTests
         var manager = provider.GetRequiredKeyedService<IDeadLetterManager>("events");
         await using var producer = new ProducerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap).Build();
         await producer.InitializeAsync(token);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Dekaf",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(listener);
+        const string Parent = "00-1234567890abcdef1234567890abcdef-0123456789abcdef-01";
         var headers = new Headers().Add(new Header("duplicate", new byte[] { 1 })).Add(new Header("duplicate", (byte[]?)null))
-            .Add("ce_id", "original");
-        await producer.ForTopic(source).ProduceAsync(new byte[] { 0, 255 }, null!, headers, token);
-        await producer.ForTopic(source).ProduceAsync(null!, [], new Headers().Add("ce_id", "empty").Add("duplicate", "first").Add(new Header("duplicate", (byte[]?)null)), token);
+            .Add("ce_id", "original").Add("traceparent", Parent);
+        await producer.ProduceAsync(new()
+        {
+            Topic = source,
+            Key = [0, 255],
+            Value = null!,
+            Headers = headers,
+            PreserveTraceHeaders = true,
+        }, token);
+        await producer.ProduceAsync(new()
+        {
+            Topic = source,
+            Value = [],
+            Headers = new Headers().Add("ce_id", "empty").Add("duplicate", "first").Add(new Header("duplicate", (byte[]?)null)),
+            PreserveTraceHeaders = true,
+        }, token);
         await producer.ForTopic(source).ProduceAsync("last"u8.ToArray(), "last"u8.ToArray(), new Headers(), token);
         var first = await manager.PeekAsync(source, 1, cancellationToken: token);
         var native = first.Messages.Single().Features.GetRequired<KafkaDeadLetterFeature>().Record;
@@ -106,8 +127,8 @@ public class KafkaDeadLetterTests
         await Assert.That(deleted.Headers[1].IsValueNull).IsTrue();
         await Assert.That(empty.Value.Length).IsEqualTo(0);
         await Assert.That(empty.IsKeyNull).IsTrue();
-        // Native tracing may add its own header; assert the original application prefix in order.
-        var emptyHeaders = empty.Headers.Where(header => header.Key is "ce_id" or "duplicate").ToArray();
+        await Assert.That(deleted.Headers.Single(header => header.Key == "traceparent").GetValueAsString()).IsEqualTo(Parent);
+        var emptyHeaders = empty.Headers.ToArray();
         await Assert.That(emptyHeaders.Length).IsEqualTo(3);
         await Assert.That(emptyHeaders[0].Key).IsEqualTo("ce_id");
         await Assert.That(emptyHeaders[0].GetValueAsString()).IsEqualTo("empty");
