@@ -88,7 +88,7 @@
     <PackageVersion Include="Testcontainers.Kafka" Version="4.17.0" />
     <PackageVersion Include="Testcontainers.Redpanda" Version="4.17.0" />
     <PackageVersion Include="Testcontainers" Version="4.17.0" />
-    <PackageVersion Include="TUnit" Version="1.90.3" />
+    <PackageVersion Include="TUnit" Version="1.90.4" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
   </ItemGroup>
 </Project>
