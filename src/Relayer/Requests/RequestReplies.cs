@@ -4,7 +4,7 @@ using Relayer.Pipeline;
 
 namespace Relayer;
 
-// A bounded slot table avoids dictionary nodes, locks and UTF-8 decoding on reply dispatch.
+// A bounded slot table avoids dictionary nodes, locks and string allocations on reply dispatch.
 // Each reservation has a fresh identity: a late reply can never complete a later occupant of its slot.
 internal sealed class RequestReplies<TRequest, TResponse>(string transport, string source, string destination, RequestOptions options) : IHandlerMarker
 {
@@ -65,14 +65,14 @@ internal sealed class RequestReplies<TRequest, TResponse>(string transport, stri
         var separator = value.IndexOf(':');
 
         if (separator < 1 || !int.TryParse(value[..separator], NumberStyles.None, CultureInfo.InvariantCulture, out var slot) ||
-            (uint)slot >= (uint)_pending.Length || !Guid.TryParseExact(value[(separator + 1)..], "N", out var identity))
+            (uint)slot >= (uint)_pending.Length)
         {
             return;
         }
 
         var pending = Volatile.Read(ref _pending[slot]);
 
-        if (pending is not null && pending.Identity == identity)
+        if (pending is not null && value.SequenceEqual(pending.Correlation))
         {
             pending.Completion.TrySetResult(response);
         }
@@ -80,20 +80,15 @@ internal sealed class RequestReplies<TRequest, TResponse>(string transport, stri
 
     internal sealed class Pending
     {
-        internal Guid Identity
-        {
-            get;
-        } = Guid.NewGuid();
+        // Reserve publishes the slot before it can format the correlation ID for that slot.
+        private volatile string _correlation = "";
 
         internal int Slot
         {
             get; private set;
         }
 
-        internal string Correlation
-        {
-            get; private set;
-        } = "";
+        internal string Correlation => _correlation;
 
         internal TaskCompletionSource<TResponse> Completion
         {
@@ -103,7 +98,7 @@ internal sealed class RequestReplies<TRequest, TResponse>(string transport, stri
         internal void SetSlot(int slot)
         {
             Slot = slot;
-            Correlation = string.Create(CultureInfo.InvariantCulture, $"{slot}:{Identity:N}");
+            _correlation = string.Create(CultureInfo.InvariantCulture, $"{slot}:{Guid.NewGuid():N}");
         }
     }
 }

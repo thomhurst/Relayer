@@ -74,14 +74,10 @@ var sqs = new SendOptions().AmazonSqs(request => request.DelaySeconds = 5);
 var rabbit = new SendOptions().RabbitMQ(properties => properties.Priority = 3);
 ```
 
-These callbacks run before the native send; they cannot be persisted in an outbox.
-Native capabilities still differ. Kafka exposes its native `Dekaf.Serialization.Headers`
-through this seam, not an entire producer record.
-[Dekaf 1.27.0](https://github.com/thomhurst/Dekaf/blob/48edcaa1065edf0ff76bc35b9a7f174e43a3bb6b/src/Dekaf/Producer/IKafkaProducer.cs#L522-L554) supports `ProducerMessage.Partition` and `Timestamp`, but Relayer's current
-producer path uses its allocation-free key/value overload. A future Kafka seam must wrap
-that existing native support and preserve the send-path performance contract; do not
-promise those settings through the current API or emulate partition selection. This
-separate runtime feature is tracked in [#738](https://github.com/thomhurst/Relayer/issues/738).
+These callbacks run before a direct send and cannot be persisted in an outbox.
+For Kafka, `Kafka(...)` customizes native headers. `KafkaRecord(...)` transforms Dekaf's
+immutable producer record to set a partition or timestamp. The record and its memory
+are borrowed until the send completes. See [native per-send records and headers](kafka.md#native-per-send-records-and-headers).
 
 Transport `Options` is a named `OptionsBuilder<T>` for client-level configuration.
 Consumer `Options` is the declaration's own mutable options instance, captured at startup.
