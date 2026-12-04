@@ -176,15 +176,14 @@ internal sealed class KafkaDeadLetterManager : IDeadLetterManager
 
             var key = owned.IsKeyNull ? (WireString?)null : new WireString(owned.Key!);
             (ReadOnlyMemory<byte> Body, Headers Headers)? body = owned.Value is null ? null : (owned.Value, headers);
-            // Only tombstones bypass the value serializer and need explicit native headers.
-            if (body is null)
+            await producer.ProduceAsync(new()
             {
-                await producer.ForTopic(destination).ProduceAsync(key, null, headers, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await producer.ProduceAsync(destination, key, body, cancellationToken).ConfigureAwait(false);
-            }
+                Topic = destination,
+                Key = key,
+                Value = body,
+                Headers = body is null ? headers : null,
+                PreserveTraceHeaders = true,
+            }, cancellationToken).ConfigureAwait(false);
 
             if (version != ownership.Version || !reader.Assignment.Contains(partition))
             {

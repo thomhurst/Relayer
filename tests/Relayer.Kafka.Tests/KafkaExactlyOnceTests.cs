@@ -51,8 +51,7 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
             await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(0);
             await host.StopAsync(token);
             await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsEqualTo(10L);
-            // Dekaf owns the transaction and does not report every outcome to Relayer (#1764).
-            await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(0);
+            await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(1);
 
             if (observe)
             {
@@ -239,17 +238,31 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
         await ProduceAsync(topics.Input, 1, token, [0]);
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var stopping = new ExactlyOnceControl { Block = entered };
+        var stopping = new ExactlyOnceControl { Poison = 0, Block = entered };
 
         using (var host = BuildHost(topics, stopping, TimeSpan.FromMinutes(5)))
         {
+            long deadLettered = 0;
+            using var listener = new MeterListener();
+            listener.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref deadLettered, count));
+            listener.EnableMeasurementEvents(host.Services.GetRequiredService<RelayerInstrumentation>().DeadLettered);
+            listener.Start();
             await host.StartAsync(token);
+
+            while ((await ReadOutputAsync(topics.DeadLetter, 1, token, IsolationLevel.ReadUncommitted)).Count == 0)
+            {
+                await Task.Delay(50, token);
+            }
+
+            await ProduceAsync(topics.Input, 1, token, [1]);
             await entered.Task.WaitAsync(token);
             // Dekaf aborts and faults the final commit when a lane has unfinished records.
             await Assert.That(() => host.StopAsync(token)).Throws<InvalidOperationException>()
                 .WithMessageContaining("stopped before completing the records it read");
+            await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(0);
         }
 
+        await Assert.That(await ReadOutputAsync(topics.DeadLetter, 1, token)).IsEmpty();
         await Assert.That(stopping.Handled).IsEmpty();
         await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsNull();
         await Assert.That(await ReadOutputAsync(topics.Output, 1, token)).IsEmpty();
@@ -258,7 +271,7 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
         {
             await host.StartAsync(token);
 
-            while (await CommittedAsync(topics.Input, 0, token) != 1)
+            while (await CommittedAsync(topics.Input, 0, token) != 2)
             {
                 await Task.Delay(50, token);
             }
@@ -266,7 +279,7 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
             await host.StopAsync(token);
         }
 
-        await Assert.That(await ReadOutputAsync(topics.Output, 1, token)).IsEquivalentTo([0]);
+        await Assert.That(await ReadOutputAsync(topics.Output, 1, token)).IsEquivalentTo([0, 1]);
     }
 
     private static Task WaitForProbeAsync(Process probe, CancellationToken token)

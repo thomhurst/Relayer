@@ -212,9 +212,11 @@ public class KafkaConfigurationTests
         await Assert.That(options.Ordering).IsEqualTo(PartitionedProcessingOrder.Key);
         await Assert.That(options.MaxConcurrentHandlersPerPartition).IsEqualTo(4);
         await Assert.That(options.CommitPolicy).IsEqualTo(PartitionCommitPolicy.CommitCompletedPeriodically);
+        var outcomes = new List<PartitionedTransactionOutcome>();
         var composed = KafkaProcessing.Compose(new()
         {
             StopTimeout = TimeSpan.FromSeconds(3),
+            OnTransactionCompleted = outcomes.Add,
             MaxBufferedRecords = 100
         }, 4,
             new(), null, new KafkaCommitObserver(new(new(Options.Create(new TracingOptions()), []),
@@ -228,5 +230,7 @@ public class KafkaConfigurationTests
         await Assert.That(composed.MaxBufferedRecords).IsEqualTo(100);
         await Assert.That(composed.Control).IsNotNull();
         await Assert.That(composed.CommitObserver).IsNotNull();
+        composed.OnTransactionCompleted!(PartitionedTransactionOutcome.Aborted);
+        await Assert.That(outcomes).IsEquivalentTo([PartitionedTransactionOutcome.Aborted]);
     }
 }

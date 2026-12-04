@@ -11,6 +11,8 @@ namespace Relayer.Kafka.Tests;
 [ClassDataSource<KafkaHeaderSnapshotBroker>(Shared = SharedType.PerTestSession)]
 public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
 {
+    private const string Parent = "00-1234567890abcdef1234567890abcdef-0123456789abcdef-01";
+
     [Test]
     public async Task Serialized_send_without_a_Relayer_listener_carries_the_request_context()
     {
@@ -51,6 +53,82 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Replay_and_tombstones_preserve_creation_headers_with_native_tracing(bool batch)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        await broker.Started.WaitAsync(token);
+        var topic = TestContext.Current!.Isolation.GetIsolatedName("trace").ToLowerInvariant();
+        await using var admin = new AdminClientBuilder().WithBootstrapServers(broker.Bootstrap).Build();
+        await admin.CreateTopicsAsync([new() { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }], cancellationToken: token);
+
+        try
+        {
+            var producer = await new ProducerBuilder<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>()
+                .WithBootstrapServers(broker.Bootstrap).WithKeySerializer(new KafkaKeySerializer())
+                .WithValueSerializer(new KafkaValueSerializer()).BuildAsync(token);
+            using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+            int nativeSends = 0;
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, tracing.Source) || source.Name == "Dekaf",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if (activity.Source.Name == "Dekaf" && activity.Kind == ActivityKind.Producer &&
+                        Equals(activity.GetTagItem("messaging.destination.name"), topic))
+                    {
+                        Interlocked.Increment(ref nativeSends);
+                    }
+                },
+            };
+            ActivitySource.AddActivityListener(listener);
+            await using var transport = new KafkaProducerTransport("records", producer, [topic], tracing);
+            KeyValuePair<string, WireString>[] headers = [new("traceparent", new(Parent)), new("tracestate", new("tenant=original"))];
+            var traced = new BufferedOutboxMessage();
+            var untraced = new BufferedOutboxMessage();
+            byte[] body = "value"u8.ToArray();
+            traced.Copy(new(Guid.CreateVersion7(), "records", "test;v=1", new(topic, body, headers), DateTimeOffset.UtcNow), 1);
+            untraced.Copy(new(Guid.CreateVersion7(), "records", "test;v=1", new(topic, body), DateTimeOffset.UtcNow), 1);
+            OutgoingMessage[] messages = [untraced.ToMessage(), traced.ToMessage(), new(topic, default, headers, new("key"), isTombstone: true)];
+
+            if (batch)
+            {
+                await transport.SendBatchAsync(messages, token);
+            }
+            else
+            {
+                foreach (var message in messages)
+                {
+                    await transport.SendAsync(message, token);
+                }
+            }
+
+            await using var reader = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(broker.Bootstrap)
+                .WithAutoOffsetReset(AutoOffsetReset.Earliest).Build();
+            reader.Assign(new TopicPartition(topic, 0));
+            await reader.InitializeAsync(token);
+
+            for (int i = 0; i < messages.Length; i++)
+            {
+                var record = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(30), token))!.Value;
+                var actual = record.Headers ?? new Headers();
+                await Assert.That(actual.Where(h => h.Key == "traceparent").Select(h => h.GetValueAsString()).SingleOrDefault()).IsEqualTo(i == 0 ? null : Parent);
+                await Assert.That(actual.Where(h => h.Key == "tracestate").Select(h => h.GetValueAsString()).SingleOrDefault()).IsEqualTo(i == 0 ? null : "tenant=original");
+                await Assert.That(record.Value is null).IsEqualTo(messages[i].IsTombstone);
+            }
+
+            await Assert.That(Volatile.Read(ref nativeSends)).IsEqualTo(messages.Length);
+        }
+        finally
+        {
+            await admin.DeleteTopicsAsync([topic], cancellationToken: token);
+        }
+    }
+
+    [Test]
     [Arguments(false, false)]
     [Arguments(false, true)]
     [Arguments(true, false)]
@@ -72,7 +150,7 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
             using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
             using var listener = new ActivityListener
             {
-                ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+                ShouldListenTo = source => ReferenceEquals(source, tracing.Source) || source.Name == "Dekaf",
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
             };
             ActivitySource.AddActivityListener(listener);
@@ -81,7 +159,7 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
             timestamp = DateTimeOffset.FromUnixTimeMilliseconds(timestamp.ToUnixTimeMilliseconds());
             var options = new SendOptions().Kafka(static h => h.Add("native", "yes"))
                 .KafkaRecord(record => record with { Partition = 2, Timestamp = timestamp });
-            KeyValuePair<string, WireString>[] headers = [new("x-route", new("east")), new("x-route", new("west"))];
+            KeyValuePair<string, WireString>[] headers = [new("x-route", new("east")), new("x-route", new("west")), new("traceparent", new(Parent))];
             var message = new OutgoingMessage(topic, "value"u8.ToArray(), headers, new("key"), options: options, isTombstone: tombstone);
 
             if (batch)
@@ -111,9 +189,10 @@ public class KafkaRecordSendTests(KafkaHeaderSnapshotBroker broker)
                     await Assert.That(routes.SequenceEqual(["east", "west"])).IsTrue();
                     await Assert.That(record.Value is null).IsEqualTo(tombstone);
 
+                    await Assert.That(record.Headers!.Single(header => header.Key == "traceparent").GetValueAsString()).IsEqualTo(Parent);
+
                     if (!tombstone)
                     {
-                        await Assert.That(record.Headers!.Count(header => header.Key == "traceparent")).IsEqualTo(1);
                         await Assert.That(System.Text.Encoding.UTF8.GetString(record.Value!)).IsEqualTo("value");
                     }
 
