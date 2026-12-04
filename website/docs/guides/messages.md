@@ -240,22 +240,17 @@ Writes go directly to `IBufferWriter<byte>`. Contiguous input reads directly fro
 
 ## MessagePack
 
-Reference `Relayer.Serialization.MessagePack` to use uncompressed MessagePack-CSharp 3.x bodies. Its transitive analyzer generates formatters for `[MessagePackObject]` contracts. Supply native options explicitly, including the generated resolver and each primitive formatter your contracts use:
+Reference `Relayer.Serialization.MessagePack` and pass `MessagePackSerializerOptions.DefaultAot` to use MessagePack-CSharp 4's source-generated and built-in formatters. The MessagePack generator registers formatters for annotated contracts. Register the stable Relayer message name separately.
 
 ```csharp
+using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer;
-using Relayer.Transports;
-using MessagePack;
-using MessagePack.Formatters;
-using MessagePack.Resolvers;
 using Relayer.Serialization;
 using Relayer.Serialization.MessagePack;
+using Relayer.Transports;
 
-var options = new MessagePackSerializerOptions(CompositeResolver.Create(
-    [NullableStringFormatter.Instance], [ContractResolver.Instance]))
-    .WithSecurity(MessagePackSecurity.UntrustedData);
-services.AddSingleton<IMessageSerializer>(new MessagePackMessageSerializer(options));
+services.AddSingleton<IMessageSerializer>(new MessagePackMessageSerializer(MessagePackSerializerOptions.DefaultAot));
 services.AddRelayer(relayer => relayer.Infrastructure().MessageTypes.Add<OrderPlaced>("orders.placed"));
 
 [MessagePackObject]
@@ -264,27 +259,13 @@ public sealed class OrderPlaced
     [Key(0)] public string OrderId { get; set; } = "";
     [Key(1)] public int Quantity { get; set; }
 }
-
-[GeneratedMessagePackResolver]
-internal partial class ContractResolver;
 ```
 
-For a named transport, return this serializer from `transport.UseSerializer(_ => ...)`. Resolver registration does not register the stable Relayer message identity. Generated formatters in other assemblies need their generated resolvers included explicitly in the composite.
+For a named transport, register the serializer with `transport.UseSerializer(_ => ...)`. The content type is `application/x-msgpack`. By default the body is one uncompressed MessagePack value. To send standard LZ4 frames, reference `MessagePack.LZ4` 4.0.0 in the application and pass `MessagePackSerializerOptions.DefaultAot.WithLz4Frame()`. Configure readers and writers with matching framing options before sending compressed messages.
 
-The adapter passes your `MessagePackSerializerOptions` to native `IMessagePackFormatter<T>` instances with `MessagePackWriter` and `MessagePackReader`. It writes directly to `IBufferWriter<byte>` and reads segmented `ReadOnlySequence<byte>` input without flattening it. The content type is `application/x-msgpack`. Bodies are native MessagePack values, with no schema registry envelope. Native `OldSpec` and security settings apply. Compression options fail during construction: MessagePack-CSharp 3.1.12's high-level serializer and built-in resolver retain reflection paths under strict Native AOT publishing. Relayer uses the native formatter API instead and does not implement its own compression. Malformed input, nil messages and trailing values throw `MessagePackSerializationException` and enter the normal permanent deserialization failure policy.
+The adapter writes to `IBufferWriter<byte>` and reads segmented `ReadOnlySequence<byte>` input. Malformed input, a nil message, or trailing data raises `MessagePackSerializationException` and enters the permanent deserialization failure policy. Native options control nesting depth, formatter selection and compression limits.
 
-No resolver is selected implicitly, and the adapter never reads or writes `MessagePackSerializer.DefaultOptions`. The composite above contains only explicitly supplied generated and primitive formatters; missing formatters fail rather than generating code at runtime. Avoid `MessagePackSerializerOptions.Standard`, `BuiltinResolver`, `StandardResolver`, contractless, typeless and dynamic resolvers for strict AOT/trimming: these retain reflection or dynamic code paths. Include generated or hand-written formatters for every nested type. The generator writes some primitives, such as the example's integer, directly; it resolves strings through the supplied `NullableStringFormatter`.
-
-For warning-clean Native AOT publishing with MessagePack-CSharp 3.1.12, enable MessagePack's native nonreflective object comparer in the application project. This applies with the default security settings as well as with `MessagePackSecurity.UntrustedData`. Without it, Native AOT compilation reports `IL3050` and `IL2060` from MessagePack's object comparer:
-
-```xml
-<ItemGroup>
-  <RuntimeHostConfigurationOption Include="MessagePack.Security.UseNonReflectiveObjectComparer"
-                                  Value="true" Trim="true" />
-</ItemGroup>
-```
-
-This keeps native collision resistance and depth checks, but unsupported object dictionary keys fail rather than using reflective comparers. Custom resolvers and formatters must be thread-safe, AOT-safe and enforce native security depth checks. Native AOT smoke coverage verifies the example's generated contracts, segmented reads and missing-formatter rejection without warning suppressions; publish and run your own contracts to validate more complex graphs and custom formatters. See the [MessagePack-CSharp documentation](https://github.com/MessagePack-CSharp/MessagePack-CSharp#readme) for native options and formatter support, and the [upstream trimming limitation](https://github.com/MessagePack-CSharp/MessagePack-CSharp/issues/1666).
+**Migrating from v3.** Existing uncompressed wire data keeps the same format. V4 validates nullable annotations and required members by default. Remove v3 generated resolver declarations, primitive formatter lists and the `MessagePack.Security.UseNonReflectiveObjectComparer` project switch. V4 removed `OldSpec`. Rebuild custom formatters against v4 and target .NET 9 or later for buffer-level reads. For root collection types the generator cannot infer, declare them with `[MessagePackSerializable]`. See the [v4 migration guide](https://github.com/Cysharp/MessagePack-CSharp/blob/v4.0.0/doc/migrating_v3-v4.md) and [Native AOT guidance](https://github.com/Cysharp/MessagePack-CSharp/blob/v4.0.0/README.md#native-aot).
 
 ## Versioning and unknown types
 

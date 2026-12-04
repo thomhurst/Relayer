@@ -1,18 +1,15 @@
 using System.Buffers;
 using MessagePack;
-using MessagePack.Formatters;
-using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using NativeCompressions;
 using Relayer.Transports;
 
 namespace Relayer.Serialization.MessagePack.Tests;
 
 public class MessagePackSerializerTests
 {
-    private static MessagePackSerializerOptions Options => new MessagePackSerializerOptions(
-        CompositeResolver.Create([NullableStringFormatter.Instance], [TestResolver.Instance]))
-        .WithSecurity(MessagePackSecurity.UntrustedData);
+    private static MessagePackSerializerOptions Options => MessagePackSerializerOptions.DefaultAot;
 
     [Test]
     public async Task Writes_native_bytes_and_round_trips_generated_contracts()
@@ -32,10 +29,13 @@ public class MessagePackSerializerTests
     }
 
     [Test]
-    public async Task Reads_every_byte_from_separate_segments()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Reads_every_byte_from_separate_segments(bool compress)
     {
         var message = new TestMessage { Text = "Zoë " + new string('x', 300), Number = 12345 };
-        var bytes = MessagePackSerializer.Serialize(message, Options);
+        var options = compress ? Options.WithLz4Frame() : Options;
+        var bytes = MessagePackSerializer.Serialize(message, options);
         var first = new Segment(bytes.AsMemory(0, 1));
         var last = first;
 
@@ -44,18 +44,50 @@ public class MessagePackSerializerTests
             last = last.Append(bytes.AsMemory(i, 1));
         }
 
-        var result = new MessagePackMessageSerializer(Options).Deserialize<TestMessage>(new(first, 0, last, 1));
+        var result = new MessagePackMessageSerializer(options).Deserialize<TestMessage>(new(first, 0, last, 1));
         await Assert.That(result.Text).IsEqualTo(message.Text);
         await Assert.That(result.Number).IsEqualTo(message.Number);
     }
 
     [Test]
-    [Arguments(MessagePackCompression.Lz4Block)]
-    [Arguments(MessagePackCompression.Lz4BlockArray)]
-    public async Task Rejects_compression_at_configuration_time(MessagePackCompression compression)
+    public async Task Writes_native_lz4_frames_and_rejects_trailing_data()
     {
-        var options = Options.WithCompression(compression).WithCompressionMinLength(1);
-        await Assert.That(() => new MessagePackMessageSerializer(options)).Throws<ArgumentException>();
+        var options = Options.WithLz4Frame();
+        var serializer = new MessagePackMessageSerializer(options);
+        var message = new TestMessage { Text = new string('x', 1000), Number = 12345 };
+        var destination = new ArrayBufferWriter<byte>();
+        serializer.Serialize(message, destination);
+        await Assert.That(MessagePackSerializer.Deserialize<TestMessage>(destination.WrittenSpan, options).Text).IsEqualTo(message.Text);
+        await Assert.That(destination.WrittenSpan.SequenceEqual(MessagePackSerializer.Serialize(message, options))).IsTrue();
+        destination.Write(new byte[] { 0xc0 });
+        await Assert.That(() => serializer.Deserialize<TestMessage>(new(destination.WrittenMemory))).Throws<MessagePackSerializationException>();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Reads_native_v3_block_envelopes_and_uncompressed_messages(bool blockArray)
+    {
+        var options = blockArray ? Options.WithLz4BlockArray() : Options.WithLz4Block();
+        var serializer = new MessagePackMessageSerializer(options);
+        var message = new TestMessage { Text = new string('x', 1000) };
+        var compressed = MessagePackSerializer.Serialize(message, options);
+        var plain = MessagePackSerializer.Serialize(message, Options);
+
+        await Assert.That(serializer.Deserialize<TestMessage>(new(compressed)).Text).IsEqualTo(message.Text);
+        await Assert.That(serializer.Deserialize<TestMessage>(new(plain)).Text).IsEqualTo(message.Text);
+
+        byte[] trailing = [.. compressed, 0xc0];
+        await Assert.That(() => serializer.Deserialize<TestMessage>(new(trailing))).Throws<MessagePackSerializationException>();
+    }
+
+    [Test]
+    public async Task Rejects_trailing_value_inside_a_compressed_frame()
+    {
+        byte[] values = [0x92, 0xa1, 65, 1, 2];
+        var frame = LZ4.Compress(values);
+        var serializer = new MessagePackMessageSerializer(Options.WithLz4Frame());
+        await Assert.That(() => serializer.Deserialize<TestMessage>(new(frame))).Throws<MessagePackSerializationException>();
     }
 
     [Test]
@@ -69,24 +101,14 @@ public class MessagePackSerializerTests
     }
 
     [Test]
-    public async Task Preserves_native_old_spec_options()
-    {
-        var options = Options.WithOldSpec(true);
-        var message = new TestMessage { Text = new string('x', 40) };
-        var destination = new ArrayBufferWriter<byte>();
-        var serializer = new MessagePackMessageSerializer(options);
-        serializer.Serialize(message, destination);
-        await Assert.That(destination.WrittenSpan.SequenceEqual(MessagePackSerializer.Serialize(message, options))).IsTrue();
-        await Assert.That(serializer.Deserialize<TestMessage>(new(destination.WrittenMemory)).Text).IsEqualTo(message.Text);
-    }
-
-    [Test]
     public async Task Preserves_security_depth_limit_and_isolates_options()
     {
         var message = new NestedMessage { Message = new TestMessage { Text = "nested" } };
         var bytes = MessagePackSerializer.Serialize(message, Options);
-        var limited = new MessagePackMessageSerializer(Options.WithSecurity(
-            MessagePackSecurity.UntrustedData.WithMaximumObjectGraphDepth(1)));
+        var limited = new MessagePackMessageSerializer(Options with
+        {
+            MaxDepth = 1
+        });
         await Assert.That(() => limited.Deserialize<NestedMessage>(new(bytes))).Throws<MessagePackSerializationException>();
         var normal = new MessagePackMessageSerializer(Options);
         await Assert.That(normal.Deserialize<NestedMessage>(new(bytes)).Message!.Text).IsEqualTo("nested");
@@ -223,6 +245,3 @@ public sealed class NestedMessage
 }
 
 public sealed class UnregisteredMessage;
-
-[GeneratedMessagePackResolver]
-internal partial class TestResolver;
