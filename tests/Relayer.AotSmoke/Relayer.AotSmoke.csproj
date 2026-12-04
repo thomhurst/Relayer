@@ -15,7 +15,7 @@
     <ProjectReference Include="../Relayer.TestContracts.Billing/Relayer.TestContracts.Billing.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <RuntimeHostConfigurationOption Include="MessagePack.Security.UseNonReflectiveObjectComparer" Value="true" Trim="true" />
+    <PackageReference Include="MessagePack.LZ4" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Configuration" />
     <ProjectReference Include="../../src/Relayer/Relayer.csproj" />

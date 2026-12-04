@@ -59,7 +59,8 @@
 
   <ItemGroup Label="Serialization">
     <PackageVersion Include="Dekaf.SchemaRegistry.Avro" Version="1.32.0" />
-    <PackageVersion Include="MessagePack" Version="3.1.12" />
+    <PackageVersion Include="MessagePack" Version="4.0.0" />
+    <PackageVersion Include="MessagePack.LZ4" Version="4.0.0" />
     <PackageVersion Include="Google.Protobuf" Version="3.36.2" />
   </ItemGroup>
 

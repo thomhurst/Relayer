@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="TUnit" />
+    <PackageReference Include="MessagePack.LZ4" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <ProjectReference Include="../../src/Relayer.Serialization.MessagePack/Relayer.Serialization.MessagePack.csproj" />
   </ItemGroup>

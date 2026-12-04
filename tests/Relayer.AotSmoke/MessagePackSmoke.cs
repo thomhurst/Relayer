@@ -1,7 +1,5 @@
 using System.Buffers;
 using MessagePack;
-using MessagePack.Formatters;
-using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer;
 using Relayer.Serialization;
@@ -12,9 +10,7 @@ internal static class MessagePackSmoke
 {
     public static void Run()
     {
-        var options = new MessagePackSerializerOptions(CompositeResolver.Create(
-            [NullableStringFormatter.Instance], [SmokeMessagePackResolver.Instance]))
-            .WithSecurity(MessagePackSecurity.UntrustedData);
+        var options = MessagePackSerializerOptions.DefaultAot;
         var services = new ServiceCollection();
         services.AddSingleton<IMessageSerializer>(new MessagePackMessageSerializer(options));
         services.AddRelayer(relayer => relayer.Infrastructure().MessageTypes.Add<MessagePackSmokeMessage>("aot.messagepack"));
@@ -33,6 +29,15 @@ internal static class MessagePackSmoke
             serializer.ContentType != "application/x-msgpack")
         {
             throw new InvalidOperationException("MessagePack round trip failed under Native AOT.");
+        }
+
+        var compressed = new MessagePackMessageSerializer(options.WithLz4Frame());
+        buffer.Clear();
+        compressed.Serialize(message, buffer);
+
+        if (compressed.Deserialize<MessagePackSmokeMessage>(new(buffer.WrittenMemory)).Text != message.Text)
+        {
+            throw new InvalidOperationException("LZ4 round trip failed under Native AOT.");
         }
 
         try
@@ -89,6 +94,3 @@ public sealed class MessagePackSmokeMessage
 }
 
 internal sealed class MissingMessagePackFormatter;
-
-[GeneratedMessagePackResolver]
-internal partial class SmokeMessagePackResolver;
