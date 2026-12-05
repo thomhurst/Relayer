@@ -130,3 +130,5 @@ Every issue must be understood by a reader who has never seen Relayer, from its 
 - `tests/`: TUnit suites; `benchmarks/Relayer.Benchmarks/`: BenchmarkDotNet suites.
 - `docs/`: design and decision record; `website/`: the Docusaurus documentation site (`website/docs/` holds the pages).
 - `scripts/` and `.agents/skills/issue-pr-loop/`: issue/PR loop tooling. `scripts/Start-IssuePrLoop.ps1` drives the loop with a fresh agent per unit.
+
+When a parked intermittent failure recurs, link the failing run on its issue and remove `on-hold` so the [issue/PR loop](.agents/skills/issue-pr-loop/SKILL.md) can pick it up again.
