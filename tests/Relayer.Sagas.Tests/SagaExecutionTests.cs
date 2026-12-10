@@ -318,6 +318,26 @@ public class SagaExecutionTests
     }
 
     [Test]
+    public async Task Suspended_load_of_completed_state_completes_without_application_work()
+    {
+        await using var services = Services();
+        var loaded = new TaskCompletionSource<Data?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new Process
+        {
+            Load = () => new(loaded.Task),
+            Transition = static _ => throw new InvalidOperationException("Completed state must not transition."),
+            Save = static (_, _) => throw new InvalidOperationException("Completed state must not save.")
+        };
+        var work = handler.HandleAsync(new(), new Context(services), default).AsTask();
+
+        await Assert.That(work.IsCompleted).IsFalse();
+        loaded.SetResult(new Data { Id = Guid.NewGuid(), IsCompleted = true });
+
+        await work.WaitAsync(TimeSpan.FromSeconds(30));
+        await new Process().HandleAsync(new(), new Context(services), default);
+    }
+
+    [Test]
     public async Task Cancellation_during_an_asynchronous_save_is_preserved()
     {
         await using var services = Services();

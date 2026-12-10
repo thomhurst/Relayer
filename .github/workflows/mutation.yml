@@ -1,0 +1,77 @@
+name: Mutation testing
+
+# Advisory: Mutato mutates the libraries in .mutato/config.json and reports mutants no test kills.
+# It is not part of `CI Passed` and has no score gate. Survivors are leads for new tests.
+on:
+  schedule:
+    - cron: '0 3 * * 1' # Mondays, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Only mutate code changed since this git ref (for example origin/main); empty mutates everything
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_NOLOGO: true
+  MUTATO_CACHE_DIR: ${{ github.workspace }}/../mutato-cache
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutation:
+    name: Mutation testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: '10.0.x' # runtime for the net10.0 targets; global.json selects the 11.0 SDK
+
+      # The run history lets later runs reuse steady verdicts and order likely killers first.
+      - name: Restore Mutato history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MUTATO_CACHE_DIR }}
+          key: mutato-${{ github.run_id }}
+          restore-keys: mutato-
+
+      - name: Run Mutato
+        env:
+          SINCE: ${{ inputs.since }}
+        run: |
+          dotnet tool restore
+          args=(--plain --html mutation-report/mutation-report.html --json mutation-report/mutation-report.json)
+
+          if [ -n "$SINCE" ]; then
+            args+=(--since "$SINCE")
+          fi
+
+          dotnet mutato "${args[@]}"
+
+      - name: Save Mutato history
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MUTATO_CACHE_DIR }}
+          key: mutato-${{ github.run_id }}
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutation-report/
+          if-no-files-found: ignore

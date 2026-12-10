@@ -43,7 +43,6 @@ foreach ($directory in @(
     'Release',
     'Releases',
     'results',
-    'StrykerOutput',
     'temptest',
     'TestResults',
     'Win32',
@@ -60,6 +59,9 @@ $script:DisposableWorktreeScopedDirectories = @(
     'website/.cache',
     'website/.docusaurus',
     'website/build',
+    # Mutato mutation-test reports and detached run state.
+    '.mutato/reports',
+    '.mutato/runs',
     # Root-level SDK installs and agent scratch space.
     '.dotnet',
     '.tmp'
