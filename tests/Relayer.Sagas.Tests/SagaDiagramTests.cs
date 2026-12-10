@@ -55,6 +55,22 @@ public sealed class SagaDiagramTests
     }
 
     [Test]
+    public async Task Transitions_are_sorted_by_source_before_destination_and_trigger()
+    {
+        var diagram = new SagaDiagramBuilder()
+            .State("A", initial: true)
+            .State("B")
+            .State("C", final: true)
+            .Transition("B", "A", "z")
+            .Transition("A", "C", "a")
+            .Transition("A", "B", "y")
+            .Build();
+
+        await Assert.That(diagram.Transitions.Select(static transition => $"{transition.From}>{transition.To}:{transition.Trigger}"))
+            .IsEquivalentTo(["A>B:y", "A>C:a", "B>A:z"], TUnit.Assertions.Enums.CollectionOrdering.Matching);
+    }
+
+    [Test]
     public async Task Built_diagram_is_an_immutable_snapshot()
     {
         var builder = new SagaDiagramBuilder().State("Start", initial: true);
