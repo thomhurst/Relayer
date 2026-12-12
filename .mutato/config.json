@@ -1,0 +1,63 @@
+{
+  "$schema": "https://mutato.dev/schema/v1/config.json",
+  // Libraries with fast in-process suites. Broker transports are covered by container tests,
+  // which are too slow to rerun per mutant; mutate them with --project/--test-project explicitly.
+  "projects": [
+    "src/Relayer/Relayer.csproj",
+    "src/Relayer.Sagas/Relayer.Sagas.csproj",
+    "src/Relayer.Testing/Relayer.Testing.csproj",
+    "src/Relayer.AspNetCore/Relayer.AspNetCore.csproj",
+    "src/Relayer.Serialization.MessagePack/Relayer.Serialization.MessagePack.csproj",
+    "src/Relayer.Serialization.Protobuf/Relayer.Serialization.Protobuf.csproj"
+  ],
+  "test-projects": [
+    "tests/Relayer.Tests/Relayer.Tests.csproj",
+    "tests/Relayer.Tracing.Tests/Relayer.Tracing.Tests.csproj",
+    "tests/Relayer.Sagas.Tests/Relayer.Sagas.Tests.csproj",
+    "tests/Relayer.Testing.Tests/Relayer.Testing.Tests.csproj",
+    "tests/Relayer.AspNetCore.Tests/Relayer.AspNetCore.Tests.csproj",
+    "tests/Relayer.Serialization.MessagePack.Tests/Relayer.Serialization.MessagePack.Tests.csproj",
+    "tests/Relayer.Serialization.Protobuf.Tests/Relayer.Serialization.Protobuf.Tests.csproj"
+  ],
+  // Tests that start brokers, emulators or processes, or measure process-wide allocation.
+  // Exact class names: a leading * also matches nested types and trips
+  // https://github.com/StuDevLabs/mutato/issues/935. A class with [ClassDataSource] constructor
+  // data needs its "(Fixture)" suffix and draws a "matches no test class" warning that is wrong
+  // (https://github.com/StuDevLabs/mutato/issues/941).
+  "exclude-test-classes": [
+    "AmazonSendCancellationFlociTests",
+    "BatchPipelineAllocationTests",
+    "ConcurrentReceiveAllocationTests",
+    "FailureHistorySqsTests",
+    "OutboxDispatchShutdownTests(SqlServerFixture)",
+    "OutboxMaintenanceStartupTests(SqlServerFixture)",
+    "PooledBuilderCompletionTests",
+    "RabbitMqConformanceTests",
+    "RabbitMqReceiveTests",
+    "RabbitMqTopologyTests",
+    "RequestResponseTests",
+    "SenderAllocationTests",
+    "SendTracingAllocationTests",
+    "ServiceBusCircuitEmulatorTests",
+    "ServiceBusConformanceTests",
+    "ServiceBusConsumerControlTests",
+    "ServiceBusDeadLetterEmulatorTests",
+    "ServiceBusDeadLetterTests",
+    "ServiceBusImpliedTopologyEmulatorTests",
+    "ServiceBusReceiveEmulatorTests",
+    "ServiceBusReceiveTopologyTests",
+    "ServiceBusSendAllocationTests",
+    "ServiceBusSendEmulatorTests",
+    "ServiceBusStartupDiagnosticsTests",
+    "SnsSendFlociTests",
+    "SqsBatchFlociTests",
+    "SqsConformanceTests",
+    "SqsConsumerControlTests",
+    "SqsFailureTests",
+    "SqsReceiveFlociTests",
+    "SqsSendFlociTests",
+    "SqsStartupRollbackTests"
+  ],
+  // The suites' CI runs Release; allocation and timing assertions need it.
+  "configuration": "Release"
+}

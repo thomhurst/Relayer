@@ -198,7 +198,8 @@ exit 0
         'logs/build.log',
         '__pycache__/fixture.pyc',
         'results/test-output.json',
-        'StrykerOutput/reports/mutation-report.html',
+        '.mutato/reports/mutation-report.html',
+        '.mutato/runs/20261210-120000/status.json',
         'benchmark-results/run/output.log',
         'temptest/fixture.csproj'
     )) {

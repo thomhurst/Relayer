@@ -42,6 +42,9 @@ public class HarnessTests
         await Assert.That(fixture.Harness.GetConsumed<OtherProbe>().Single().Value).IsEqualTo(7);
         await Assert.That(fixture.Harness.GetDispatched<Probe>().Single().Value).IsEqualTo(42);
         fixture.Harness.Reset();
+        await Assert.That(fixture.Harness.Sent).IsEmpty();
+        await Assert.That(fixture.Harness.Dispatched).IsEmpty();
+        await Assert.That(fixture.Harness.Consumed).IsEmpty();
         await fixture.Send(new Probe(99));
         await fixture.Idle();
         await Assert.That(consumed.Single().Value).IsEqualTo(42);
@@ -128,6 +131,37 @@ public class HarnessTests
         });
         services.AddRelayerHarness();
         return services.BuildServiceProvider();
+    }
+
+    [Test]
+    public async Task Harness_registration_requires_AddRelayer_first()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ProbeControl>();
+
+        await Assert.That(() => services.AddRelayerHarness()).Throws<InvalidOperationException>()
+            .WithMessageContaining("after AddRelayer");
+    }
+
+    [Test]
+    public async Task Harness_registration_rejects_only_unkeyed_non_singleton_transports()
+    {
+        var keyed = new ServiceCollection();
+        keyed.AddKeyedScoped<ITransport, TombstoneTransport>("keyed");
+        keyed.AddSingleton<ITransport, TombstoneTransport>();
+        keyed.AddRelayer(_ =>
+        {
+        });
+        keyed.AddRelayerHarness();
+        var scoped = new ServiceCollection();
+        scoped.AddSingleton<ITransport, TombstoneTransport>();
+        scoped.AddScoped<ITransport, TombstoneTransport>();
+        scoped.AddRelayer(_ =>
+        {
+        });
+
+        await Assert.That(() => scoped.AddRelayerHarness()).Throws<InvalidOperationException>()
+            .WithMessageContaining("singleton ITransport");
     }
 
     [Test]
@@ -894,6 +928,24 @@ public class HarnessTests
 
         await idle.WaitAsync(s_limit);
         fixture.Harness.Reset();
+    }
+
+    [Test]
+    public async Task Outbox_row_committed_twice_keeps_harness_busy_until_both_settle()
+    {
+        await using var fixture = await Fixture.Start();
+        var observer = fixture.Provider.GetRequiredService<RelayerInstrumentation>().Observer!;
+        var row = Guid.CreateVersion7();
+
+        // Redrive can reinsert a row before its previous settlement is observed.
+        observer.OutboxCommitting([row]);
+        observer.OutboxCommitting([row]);
+        var idle = fixture.Harness.WaitForIdleAsync();
+        observer.OutboxSettled(row);
+        await Assert.That(idle.IsCompleted).IsFalse();
+
+        observer.OutboxSettled(row);
+        await idle.WaitAsync(s_limit);
     }
 
     [Test]

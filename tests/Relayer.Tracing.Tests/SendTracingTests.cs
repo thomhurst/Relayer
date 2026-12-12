@@ -281,27 +281,6 @@ public class SendTracingTests
     }
 
     [Test]
-    public async Task No_listener_direct_send_is_allocation_free_after_warmup()
-    {
-        using var fixture = new Fixture(listen: false);
-
-        for (var i = 0; i < 100; i++)
-        {
-            fixture.Sender.SendWithoutOutboxAsync(fixture.Message).GetAwaiter().GetResult();
-        }
-
-        var before = GC.GetAllocatedBytesForCurrentThread();
-
-        for (var i = 0; i < 1000; i++)
-        {
-            fixture.Sender.SendWithoutOutboxAsync(fixture.Message).GetAwaiter().GetResult();
-        }
-
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        await Assert.That(allocated).IsEqualTo(0);
-    }
-
-    [Test]
     public async Task InMemory_registration_integrates_route_and_native_send_without_duplicate_spans()
     {
         var services = new ServiceCollection();
@@ -497,7 +476,7 @@ public class SendTracingTests
         return listener;
     }
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly ServiceProvider _provider;
         private readonly IServiceScope _scope;
@@ -597,7 +576,7 @@ public class SendTracingTests
         }
     }
 
-    private sealed class ProbeSerializer : IMessageSerializer
+    internal sealed class ProbeSerializer : IMessageSerializer
     {
         internal Activity? Current;
         internal Exception? Error;
@@ -623,7 +602,7 @@ public class SendTracingTests
         }
     }
 
-    private sealed class Sink : ITransport, ITransportSendTracing, IDisposable
+    internal sealed class Sink : ITransport, ITransportSendTracing, IDisposable
     {
         private readonly SendTracing _tracing;
         private readonly bool _capture;
@@ -720,7 +699,7 @@ public class SendTracingTests
         }
     }
 
-    private sealed class Logger : ILogger
+    internal sealed class Logger : ILogger
     {
         internal LogLevel Level;
         internal EventId EventId;
