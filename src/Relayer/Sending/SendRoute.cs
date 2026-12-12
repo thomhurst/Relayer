@@ -234,6 +234,8 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
         private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _pending;
         private CancellationToken _callerToken;
         private CancellationTokenRegistration _registration;
+        private long _deadline;
+        private int _timerArmed;
         private TMessage _message = default!;
         private IOutboxEnlistment? _outbox;
         private AttemptSendBuffer? _buffer;
@@ -279,7 +281,57 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
             get;
         } = new();
 
-        public override CancellationToken CancellationToken => Timeout.Token;
+        public override CancellationToken CancellationToken
+        {
+            get
+            {
+                if (Volatile.Read(ref _timerArmed) == 0)
+                {
+                    ArmTimer();
+                }
+
+                return Timeout.Token;
+            }
+        }
+
+        // Most sends never observe the token (buffered handler sends, synchronous middleware), so the timer and the
+        // caller registration are armed only when something reads it. The deadline is still measured from Start.
+        private void ArmTimer()
+        {
+            if (Interlocked.CompareExchange(ref _timerArmed, 1, 0) != 0)
+            {
+                return;
+            }
+
+            var remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), _deadline);
+
+            if (remaining > TimeSpan.Zero)
+            {
+                Timeout.CancelAfter(SendRouteTimeout.RoundUpTimerDelay(remaining));
+            }
+            else
+            {
+                Timeout.Cancel();
+            }
+
+            _registration = _callerToken.UnsafeRegister(static state => ((Operation)state!).Timeout.Cancel(), this);
+        }
+
+        private void ThrowIfCancellationRequested()
+        {
+            if (Volatile.Read(ref _timerArmed) != 0)
+            {
+                Timeout.Token.ThrowIfCancellationRequested();
+                return;
+            }
+
+            _callerToken.ThrowIfCancellationRequested();
+
+            if (Stopwatch.GetTimestamp() >= _deadline)
+            {
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+        }
 
         internal ValueTask Start(TMessage message, Action<SendOptions>? configure, IOutboxEnlistment? outbox, CancellationToken callerToken, AttemptSendBuffer? buffer, ReplyMetadata reply, WireString tenant,
             MessageEnvelopeMetadata metadata, Guid rowId, TimeSpan timerDelay)
@@ -292,15 +344,14 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
             _callerToken = callerToken;
             _metadata = metadata.MessageId == Guid.Empty ? MessageEnvelopeMetadata.Create(Activity.Current?.Context ?? default) : metadata;
             _rowId = rowId == Guid.Empty ? _metadata.MessageId : rowId;
+            _deadline = Stopwatch.GetTimestamp() + (long)(timerDelay.TotalSeconds * Stopwatch.Frequency);
             var previousActivity = Activity.Current;
             Exception? error = null;
 
             try
             {
-                Timeout.CancelAfter(timerDelay);
-                _registration = callerToken.UnsafeRegister(static state => ((Operation)state!).Timeout.Cancel(), this);
                 configure?.Invoke(Options);
-                CancellationToken.ThrowIfCancellationRequested();
+                ThrowIfCancellationRequested();
                 _pending = _route._pipeline(this).ConfigureAwait(false).GetAwaiter();
 
                 if (!_pending.IsCompleted)
@@ -320,7 +371,11 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
             }
             finally
             {
-                Activity.Current = previousActivity;
+                // Middleware can leave its own activity current; skip the AsyncLocal write when nothing changed.
+                if (!ReferenceEquals(Activity.Current, previousActivity))
+                {
+                    Activity.Current = previousActivity;
+                }
             }
 
             Reset();
@@ -399,7 +454,7 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
         public ValueTask DispatchAsync()
         {
-            CancellationToken.ThrowIfCancellationRequested();
+            ThrowIfCancellationRequested();
 
             if (!_tracingStarted && _route._tracing is { } tracing)
             {
@@ -551,7 +606,7 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
                 outgoing = outgoing.WithTracingStarted(_activity);
             }
 
-            CancellationToken.ThrowIfCancellationRequested();
+            ThrowIfCancellationRequested();
 
             if (_outbox is null && _buffer is not null)
             {
@@ -574,25 +629,35 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
         internal void Reset()
         {
-            var current = Activity.Current;
-            _activity?.Dispose();
-
-            if (!ReferenceEquals(current, _activity))
+            if (_activity is not null)
             {
-                Activity.Current = current;
+                var current = Activity.Current;
+                _activity.Dispose();
+
+                if (!ReferenceEquals(current, _activity))
+                {
+                    Activity.Current = current;
+                }
+
+                _activity = null;
             }
 
-            _activity = null;
             _tracingStarted = false;
-            // Dispose waits for a caller cancellation callback before its source can be reused.
-            _registration.Dispose();
-            _registration = default;
-            Timeout.CancelAfter(System.Threading.Timeout.InfiniteTimeSpan);
 
-            if (!Timeout.TryReset())
+            if (_timerArmed != 0)
             {
-                Timeout.Dispose();
-                Timeout = new();
+                // Dispose waits for a caller cancellation callback before its source can be reused.
+                _registration.Dispose();
+                _registration = default;
+                Timeout.CancelAfter(System.Threading.Timeout.InfiniteTimeSpan);
+
+                if (!Timeout.TryReset())
+                {
+                    Timeout.Dispose();
+                    Timeout = new();
+                }
+
+                _timerArmed = 0;
             }
 
             _message = default!;

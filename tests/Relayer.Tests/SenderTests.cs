@@ -367,6 +367,72 @@ public class SenderTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task Route_timeout_counts_from_the_send_start_when_middleware_reads_the_token_late(bool observe)
+    {
+        var transport = new RecordingTransport("events");
+        var services = Services(transport);
+        var middleware = new SlowMiddleware(TimeSpan.FromMilliseconds(200), observe);
+        services.AddSingleton<ISendMiddleware>(middleware);
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.DeclareRoute<OrderPlaced>("events", "orders", options: new()
+            {
+                Timeout = TimeSpan.FromMilliseconds(50)
+            });
+        });
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        await Assert.That(async () => await sender.SendAsync(new OrderPlaced(Guid.NewGuid())))
+            .Throws<TimeoutException>().WithMessageContaining("route timeout");
+        await Assert.That(transport.Count).IsEqualTo(0);
+
+        if (observe)
+        {
+            await Assert.That(middleware.ObservedCancellation).IsTrue();
+        }
+    }
+
+    [Test]
+    public async Task Untraced_send_restores_the_ambient_activity_after_middleware_replaces_it()
+    {
+        var previous = Activity.Current;
+
+        try
+        {
+            using var ambient = new Activity("ambient").Start();
+            using var leaked = new Activity("leaked").Start();
+            Activity.Current = ambient;
+            var transport = new RecordingTransport("events");
+            var services = Services(transport);
+            services.AddSingleton<ISendMiddleware>(new ReplaceActivityMiddleware(leaked));
+            services.AddRelayer(builder =>
+            {
+                builder.AddMessageTypesFromThisAssembly();
+                builder.DeclareRoute<OrderPlaced>("events", "orders");
+            });
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+            using var scope = provider.CreateScope();
+            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+            await sender.SendAsync(new OrderPlaced(Guid.NewGuid()));
+            await Assert.That(Activity.Current).IsSameReferenceAs(ambient);
+
+            await sender.SendAsync(new OrderPlaced(Guid.NewGuid()));
+            await Assert.That(Activity.Current).IsSameReferenceAs(ambient);
+            await Assert.That(transport.Count).IsEqualTo(2);
+        }
+        finally
+        {
+            Activity.Current = previous;
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task Middleware_cancellation_preserves_the_caller_token(bool suspend)
     {
         using var caller = new CancellationTokenSource();
@@ -1595,6 +1661,36 @@ public class SenderTests
 
             caller.Cancel();
             context.CancellationToken.ThrowIfCancellationRequested();
+            return next(context);
+        }
+    }
+
+    private sealed class SlowMiddleware(TimeSpan delay, bool observe) : ISendMiddleware
+    {
+        public bool ObservedCancellation
+        {
+            get; private set;
+        }
+
+        public ValueTask InvokeAsync(SendContext context, SendDelegate next)
+        {
+            // Blocks synchronously past the route timeout before anything has read the token.
+            Thread.Sleep(delay);
+
+            if (observe)
+            {
+                ObservedCancellation = context.CancellationToken.IsCancellationRequested;
+            }
+
+            return next(context);
+        }
+    }
+
+    private sealed class ReplaceActivityMiddleware(Activity replacement) : ISendMiddleware
+    {
+        public ValueTask InvokeAsync(SendContext context, SendDelegate next)
+        {
+            Activity.Current = replacement;
             return next(context);
         }
     }
