@@ -50,6 +50,7 @@ public class CoreSlotPoolBenchmarks
         }
     }
 
+    // The shared scan is guarded; compare it with both previous scans.
     [Benchmark]
     public void SharedBounded()
     {
@@ -90,20 +91,6 @@ public class CoreSlotPoolBenchmarks
                     break;
                 }
             }
-        }
-    }
-
-    [Benchmark]
-    public void SharedGuarded()
-    {
-        for (var i = 0; i < Capacity; i++)
-        {
-            _items[i] = _pool.TryRentGuarded()!;
-        }
-
-        for (var i = 0; i < Capacity; i++)
-        {
-            _pool.TryReturnGuarded(_items[i]);
         }
     }
 
