@@ -191,14 +191,8 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
     private void Return(State state)
     {
-        if (_consumer.IsBatch)
-        {
-            _states.TryReturn(state, state.PoolSlot);
-        }
-        else
-        {
-            _states.TryReturn(state);
-        }
+        // Every pooled state owns a fixed slot; overflow states (slot -1) are left for collection.
+        _states.TryReturn(state, state.PoolSlot);
     }
 
     private sealed class State : ReceiveMessageState, IValueTaskSource<Disposition>, IValueTaskSource
