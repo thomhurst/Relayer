@@ -218,6 +218,25 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task WireString_formats_a_UTF8_slice_into_an_exact_fit_character_span()
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes("xé😀y");
+        ReadOnlyMemory<byte> payload = bytes.AsMemory(1, bytes.Length - 2);
+        var value = new WireString(payload);
+        char[] destination = "[...]".ToCharArray();
+
+        await Assert.That(value.Utf8.Equals(payload)).IsTrue();
+        await Assert.That(value.ToString()).IsEqualTo("é😀");
+
+        await Assert.That(value.TryFormat(destination.AsSpan(1, 3), out var written)).IsTrue();
+        await Assert.That(written).IsEqualTo(3);
+        await Assert.That(new string(destination)).IsEqualTo("[é😀]");
+
+        await Assert.That(value.TryFormat(destination.AsSpan(1, 2), out written)).IsFalse();
+        await Assert.That(written).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Unaccessed_headers_and_core_writes_allocate_zero_bytes()
     {
         var names = new HeaderNames();
