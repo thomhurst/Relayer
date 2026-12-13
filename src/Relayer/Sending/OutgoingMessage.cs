@@ -14,8 +14,6 @@ public readonly struct OutgoingMessage
 {
     private readonly SendOptions? _options;
 
-    internal bool HasNativeConfigurators => _options is { HasNativeConfigurators: true };
-
     internal bool TracingStarted
     {
         get; private init;
