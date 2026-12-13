@@ -14,6 +14,7 @@ namespace Relayer.Kafka;
 internal sealed class KafkaConsumer : IAsyncDisposable
 {
     private static readonly Func<int, string> s_partitionText = static partition => partition.ToString(CultureInfo.InvariantCulture);
+    private static readonly string[] s_commonPartitions = CreatePartitionNames();
     private readonly Func<IKafkaConsumer<byte[], byte[]>> _create;
     private IKafkaConsumer<byte[], byte[]> _native;
     private bool _ran;
@@ -215,28 +216,75 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         }
     }
 
-    // Returning marks the record processed for native contiguous commits, so return only after durable handling.
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ProcessAsync(PartitionRecordProcessorContext<byte[], byte[]> context,
+    private static string[] CreatePartitionNames()
+    {
+        var names = new string[256];
+
+        for (int i = 0; i < names.Length; i++)
+        {
+            names[i] = s_partitionText(i);
+        }
+
+        return names;
+    }
+
+    // Dekaf marks progress when this returns successfully, only after durable handling.
+    internal ValueTask ProcessAsync(PartitionRecordProcessorContext<byte[], byte[]> context,
         ConsumeResult<byte[], byte[]> record, CancellationToken cancellationToken)
     {
-        var delivery = new KafkaDelivery(record, _partitions.GetOrAdd(record.Partition, s_partitionText));
+        int partition = record.Partition;
+        string partitionId = (uint)partition < (uint)s_commonPartitions.Length
+            ? s_commonPartitions[partition]
+            : _partitions.GetOrAdd(partition, s_partitionText);
+        var delivery = new KafkaDelivery(record, partitionId);
 
+        if (_circuit is not null)
+        {
+            return ProcessWithCircuitAsync(context, delivery, cancellationToken);
+        }
+
+        var pending = _receive(delivery, cancellationToken);
+
+        if (!pending.IsCompletedSuccessfully)
+        {
+            return AwaitReceiveAsync(pending);
+        }
+
+        EnsureComplete(pending.GetAwaiter().GetResult());
+        return default;
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AwaitReceiveAsync(ValueTask<Disposition> pending)
+    {
+        EnsureComplete(await pending.ConfigureAwait(false));
+    }
+
+    private static void EnsureComplete(Disposition disposition)
+    {
+        if (disposition.Kind is not (DispositionKind.Complete or DispositionKind.SettledByHandler))
+        {
+            throw new InvalidOperationException("Kafka receive must complete durable failure handling before returning Complete. Kafka has no native redelivery or dead-letter settlement.");
+        }
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ProcessWithCircuitAsync(PartitionRecordProcessorContext<byte[], byte[]> context,
+        KafkaDelivery delivery, CancellationToken cancellationToken)
+    {
         while (true)
         {
-            var changed = _circuit is null ? null : Volatile.Read(ref _circuitChanged);
+            var changed = Volatile.Read(ref _circuitChanged);
             var disposition = await _receive(delivery, cancellationToken).ConfigureAwait(false);
 
-            if (disposition.Kind is DispositionKind.Complete or DispositionKind.SettledByHandler)
+            if (disposition.Kind != DispositionKind.Redeliver)
             {
+                EnsureComplete(disposition);
                 return;
             }
 
-            if (changed is null || disposition.Kind != DispositionKind.Redeliver)
-            {
-                throw new InvalidOperationException("Kafka receive must complete durable failure handling before returning Complete. Kafka has no native redelivery or dead-letter settlement.");
-            }
             // Hold this record in its key lane until the circuit admits another attempt. When the lane starts stopping
             // (revoke, seek or shutdown), the native stop-requested token leaves it unprocessed for replay.
             await changed.Task.WaitAsync(context.StopRequestedToken).ConfigureAwait(false);

@@ -3,7 +3,9 @@ using Dekaf;
 using Dekaf.Admin;
 using Dekaf.Consumer;
 using Dekaf.Serialization;
+using Microsoft.Extensions.Options;
 using Relayer.Kafka;
+using Relayer.Transports;
 
 namespace Relayer.Benchmarks;
 
@@ -12,6 +14,8 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class KafkaDeliveryHeaderBenchmarks
 {
+    private KafkaConsumer _adapter = null!;
+    private MessageTracing _tracing = null!;
     private IAdminClient _admin = null!;
     private IKafkaConsumer<byte[], byte[]> _consumer = null!;
     private IAsyncEnumerator<ConsumeBatch<byte[], byte[]>> _batches = null!;
@@ -57,6 +61,20 @@ public class KafkaDeliveryHeaderBenchmarks
         }
 
         _record = records.Current;
+        _tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        _adapter = new(() => _consumer, static (delivery, _) =>
+        {
+            if (delivery.PartitionId != "0" || !KafkaMessageBinding.TryGetHeader(delivery, "ce_id", out var id) || id.IsEmpty)
+            {
+                throw new InvalidOperationException("Missing partition or message ID.");
+            }
+
+            return new(Disposition.Complete);
+        }, _tracing, new()
+        {
+            System = "kafka",
+            Destination = _topic
+        }, KafkaProcessing.Defaults(1), 1);
 
         if (NativeSingleLookup() != 1 || NativeEnvelopeLookups() != 2 || SharedNativeSnapshot() != 2 || RelayerEnvelopeLookups() != 2)
         {
@@ -107,6 +125,13 @@ public class KafkaDeliveryHeaderBenchmarks
             + (KafkaMessageBinding.TryGetHeader(delivery, FailureHeaders.Redeliveries, out _) ? 1 : 0);
     }
 
+    [Benchmark]
+    public ValueTask SynchronousProcessor()
+    {
+        // Only a circuit uses the native lane context.
+        return _adapter.Processor(null!, _record, default);
+    }
+
     private static bool Find(IReadOnlyList<Header> headers, string name)
     {
         for (var i = 0; i < headers.Count; i++)
@@ -128,7 +153,13 @@ public class KafkaDeliveryHeaderBenchmarks
             await _batches.DisposeAsync();
         }
 
-        if (_consumer is not null)
+        _tracing?.Dispose();
+
+        if (_adapter is not null)
+        {
+            await _adapter.DisposeAsync();
+        }
+        else if (_consumer is not null)
         {
             await _consumer.DisposeAsync();
         }

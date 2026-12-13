@@ -401,24 +401,16 @@ dotnet run -c Release --framework net10.0 --project benchmarks/Relayer.Benchmark
 
 ### Kafka delivery header snapshots
 
-Kafka envelope lookups read pooled header storage through Dekaf's borrowed
-`TryGetHeader`. Deliveries also retain one native Dekaf header view for failure
-copies. The readonly delivery value and its copies share that view;
-replacing `Result` through an initializer or `with` expression obtains a view for
-the replacement record. Equality and deconstruction still use only `Result` and
-`PartitionId`. Native access through `context.Kafka().ConsumeResult` returns the
-original record. Reading its `Headers` property separately still uses Dekaf's
-native snapshot behavior.
+Kafka envelope lookups use Dekaf's borrowed `ConsumeResult.TryGetHeader`.
+Constructing or copying a delivery leaves `Headers` untouched. This avoids
+allocating a lazy view for successful deliveries, including the four envelope
+lookups for `ce_type`, `ce_id`, attempts and redeliveries. A delivery and its
+borrowed header values are valid only during the receive callback.
 
-Dekaf's `ConsumeResult.Headers` creates a lazy view for each property read.
-Reading an element materializes safe owned header/value arrays. Retaining that
-view avoids redundant snapshots on the failure-copy path, and the borrowed lookup
-avoids materializing it on the normal four-lookups envelope path (`ce_type`,
-`ce_id`, attempts and redeliveries). It reuses Dekaf's storage
-lifetime checks and copying rather than introducing a second header cache or
-borrowing pooled values past their lifetime. The receive pipeline clears the
-delivery reference on completion, including failure and cancellation. Deliveries
-remain borrowed values valid only during the receive callback.
+For pooled records, each read of `ConsumeResult.Headers` creates a new lazy
+view. Indexing the view materializes an owned snapshot. The dead-letter path
+reads the property once and reuses that view for the entire copy. Handlers
+can access the original record through `context.Kafka().ConsumeResult`.
 
 `KafkaDeliveryHeaderBenchmarks` holds a real Kafka fetch batch and compares no
 header access, one native lookup, four independent native lookups, one shared
@@ -454,7 +446,7 @@ without establishing a throughput improvement, regression or the 5% budget.
 No unfavorable timing is discarded. The allocation controls attribute the
 removed repeated snapshots independently of these end-to-end totals.
 
-The remaining required snapshot is native-client cost under D52; redundant
+The snapshot required for failure copies counts as native-client cost under D52. Redundant
 snapshots caused by repeated Relayer property reads are avoidable. These controls
 exclude fetching, JSON, scopes and settlement, so their timings cannot establish
 the 5% end-to-end receive budget. The raw receive comparison reads no headers;
@@ -464,10 +456,9 @@ diagnostic and do not establish budget compliance.
 ### Kafka header allocation attribution
 
 `KafkaHeaderAllocationBenchmarks` retains the attribution controls introduced in
-[#673](https://github.com/thomhurst/Relayer/pull/673). Its binding case now uses
-the shared delivery view described above. Use `KafkaDeliveryHeaderBenchmarks`
-for fresh-delivery construction cost; a delivery retained during setup can reuse
-an already materialized snapshot.
+[#673](https://github.com/thomhurst/Relayer/pull/673). Its binding case uses
+borrowed lookups on a delivery constructed during setup. Use
+`KafkaDeliveryHeaderBenchmarks` to include fresh delivery construction.
 
 To collect separate allocation profiles of the complete receive comparison, set
 `RELAYER_KAFKA_ALLOCATION_PROFILE=1` and filter `*KafkaReceiveBenchmarks*`.
