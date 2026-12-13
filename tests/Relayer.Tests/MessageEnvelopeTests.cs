@@ -8,20 +8,43 @@ namespace Relayer.Tests;
 public class MessageEnvelopeTests
 {
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task Route_headers_match_native_writer_and_reuse_constants(bool withState)
+    public async Task Constructor_rejects_invalid_route_settings()
+    {
+        var type = new MessageType("orders", 1);
+        var names = new HeaderNames();
+        const string Source = "orders";
+
+        await Assert.That(() => new MessageEnvelope(type, Source, names, (MessageEnvelopeMode)99))
+            .Throws<ArgumentOutOfRangeException>();
+        await Assert.That(() => new MessageEnvelope(new MessageType("orders", 0), Source, names))
+            .Throws<ArgumentOutOfRangeException>();
+        await Assert.That(() => new MessageEnvelope(new MessageType(" ", 1), Source, names))
+            .Throws<ArgumentException>();
+        await Assert.That(() => new MessageEnvelope(type, " ", names)).Throws<ArgumentException>();
+        await Assert.That(() => new MessageEnvelope(type, Source, null!)).Throws<ArgumentNullException>();
+    }
+
+    [Test]
+    [Arguments(false, 2)]
+    [Arguments(true, 2)]
+    [Arguments(false, -5)]
+    public async Task Route_headers_match_native_writer_and_reuse_constants(bool withState, int offsetHours)
     {
         var names = new HeaderNames("cloudEvents:");
         var envelope = new MessageEnvelope(new MessageType("orders", 2), "/orders/東京", names);
         var headers = new SendHeaders();
         var context = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
             (ActivityTraceFlags)0xab, withState ? "vendor=value" : null);
-        var metadata = new MessageEnvelopeMetadata(Guid.NewGuid(), DateTimeOffset.UnixEpoch.ToOffset(TimeSpan.FromHours(2)), context);
+        var time = DateTimeOffset.UnixEpoch.ToOffset(TimeSpan.FromHours(offsetHours));
+        var metadata = new MessageEnvelopeMetadata(Guid.NewGuid(), time, context);
         var native = new NativeMessage(true);
         envelope.Write<NativeMessage, NativeBinding>(native, metadata);
         envelope.WriteToEmpty(headers, metadata);
 
+        const string ExpectedTime = "1970-01-01T00:00:00.0000000Z";
+        await Assert.That(native.Values[names.Time].ToString()).IsEqualTo(ExpectedTime);
+        await Assert.That(SendHeaders.TryGetHeader(headers, names.Time, out var writtenTime)).IsTrue();
+        await Assert.That(writtenTime.ToString()).IsEqualTo(ExpectedTime);
         await Assert.That(headers.Written.Length).IsEqualTo(native.Values.Count);
 
         foreach (var (key, value) in headers.Written.ToArray())
@@ -92,7 +115,7 @@ public class MessageEnvelopeTests
     public async Task Retry_preserves_metadata_and_overwrites_existing_attributes()
     {
         var names = new HeaderNames();
-        var envelope = new MessageEnvelope(new MessageType("orders", 1), "/orders", names);
+        var envelope = new MessageEnvelope(new MessageType("orders", 1), "orders", names);
         var metadata = MessageEnvelopeMetadata.Create(CreateContext());
         var message = new NativeMessage(false);
         message.Values[names.Id] = new WireString("stale");
@@ -146,7 +169,7 @@ public class MessageEnvelopeTests
     public async Task Raw_mode_writes_nothing_and_uses_explicit_type_without_reading_headers()
     {
         var names = new HeaderNames();
-        var envelope = new MessageEnvelope(new MessageType("legacy", 1), "/legacy", names, MessageEnvelopeMode.Raw);
+        var envelope = new MessageEnvelope(new MessageType("legacy", 1), "legacy", names, MessageEnvelopeMode.Raw);
         var message = new NativeMessage(false);
         message.Values[names.Type] = new WireString("ignore;v=99");
         var headers = new MessageHeaders<NativeMessage, NativeBinding>(message, names);
