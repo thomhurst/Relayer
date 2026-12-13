@@ -1406,6 +1406,27 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Test_context_features_are_isolated_between_instances()
+    {
+        var messageType = new MessageType("harness.probe", 1);
+        var first = new TestMessageContext(messageType);
+        var second = new TestMessageContext(messageType);
+        var firstMarker = new Marker(1);
+        var secondMarker = new Marker(2);
+
+        first.Features.Set(firstMarker);
+        await Assert.That(second.Features.Get<Marker>()).IsNull();
+
+        second.Features.Set(secondMarker);
+        await Assert.That(first.Features.Get<Marker>()).IsSameReferenceAs(firstMarker);
+        await Assert.That(second.Features.Get<Marker>()).IsSameReferenceAs(secondMarker);
+
+        first.Features.Clear();
+        await Assert.That(first.Features.Get<Marker>()).IsNull();
+        await Assert.That(second.Features.Get<Marker>()).IsSameReferenceAs(secondMarker);
+    }
+
+    [Test]
     public async Task Registration_rejects_missing_relayer_and_duplicate_harness()
     {
         var services = new ServiceCollection();
