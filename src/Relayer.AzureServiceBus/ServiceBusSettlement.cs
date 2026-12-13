@@ -79,9 +79,7 @@ internal sealed class ServiceBusSettlement : IConsumeMiddleware
         return properties;
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ExecuteAsync(ServiceBusDelivery delivery, ServiceBusDisposition operation,
+    internal ValueTask ExecuteAsync(ServiceBusDelivery delivery, ServiceBusDisposition operation,
         IDictionary<string, object>? properties, string? reason, string? description, CancellationToken cancellationToken)
     {
         var tracing = operation switch
@@ -91,9 +89,30 @@ internal sealed class ServiceBusSettlement : IConsumeMiddleware
             ServiceBusDisposition.Defer => _defer,
             _ => _deadLetter,
         };
-        using var activity = tracing.Start();
 
-        if (activity is { IsAllDataRequested: true })
+        var parent = Activity.Current;
+        var activity = tracing.Start();
+
+        if (activity is null)
+        {
+            return new(delivery.ExecuteAsync(operation, properties, reason, description, cancellationToken));
+        }
+
+        var pending = ExecuteTracedAsync(activity, delivery, operation, properties, reason, description, cancellationToken);
+        // The async continuation owns the settlement activity. Restore the caller's context on suspension.
+        Activity.Current = parent;
+        return pending;
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ExecuteTracedAsync(Activity activity, ServiceBusDelivery delivery,
+        ServiceBusDisposition operation, IDictionary<string, object>? properties, string? reason, string? description,
+        CancellationToken cancellationToken)
+    {
+        using var scope = activity;
+
+        if (activity.IsAllDataRequested)
         {
             ServiceBusMessageBinding.EnrichActivity(activity, delivery.Message);
             activity.SetTag("messaging.message.id", ServiceBusMessageBinding.TryGetHeader(delivery.Message, "cloudEvents:id", out var id)

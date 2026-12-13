@@ -322,7 +322,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ProcessTrackedAsync(ProcessMessageEventArgs args)
     {
-        var slot = Activate();
+        var slot = ReceiveHealth.Activate(_active, _time);
 
         try
         {
@@ -338,7 +338,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ProcessSessionTrackedAsync(ProcessSessionMessageEventArgs args)
     {
-        var slot = Activate();
+        var slot = ReceiveHealth.Activate(_active, _time);
 
         try
         {
@@ -348,22 +348,6 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         {
             Deactivate(slot);
         }
-    }
-
-    // Liveness bookkeeping never affects delivery. A callback without a slot is processed but not reported.
-    private int Activate()
-    {
-        var ticks = _time.GetUtcNow().UtcTicks;
-
-        for (var i = 0; i < _active.Length; i++)
-        {
-            if (Interlocked.CompareExchange(ref _active[i], ticks, 0) == 0)
-            {
-                return i;
-            }
-        }
-
-        return -1;
     }
 
     private void Deactivate(int slot)

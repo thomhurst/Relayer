@@ -59,6 +59,7 @@ public class SqsReceiveBatchBenchmarks
             });
         }
 
+        successful.Reverse();
         _client = new(new()
         {
             Messages = messages

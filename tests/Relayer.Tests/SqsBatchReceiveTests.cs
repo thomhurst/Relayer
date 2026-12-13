@@ -80,6 +80,54 @@ public sealed class SqsBatchReceiveTests
     }
 
     [Test]
+    public async Task Reordered_delete_results_preserve_first_failure_and_reject_missing_ids()
+    {
+        using var client = new BatchClient
+        {
+            DeleteResponse = Task.FromResult(new DeleteMessageBatchResponse
+            {
+                ResponseMetadata = new()
+                {
+                    RequestId = "delete-id"
+                },
+                Successful = [new() { Id = "9" }, new() { Id = "4" }, new() { Id = "01" }, new() { Id = "0" }],
+                Failed = [new() { Id = "4", Code = "first" }, new() { Id = "4", Code = "second" }]
+            })
+        };
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var settlement = new SqsSettlement(tracing, new()
+        {
+            System = "aws_sqs",
+            Destination = "orders"
+        });
+        var errors = new Exception?[10];
+        await using var consumer = new SqsConsumer(Declaration(10), client, "url", async (delivery, token) =>
+        {
+            var index = delivery.Message.Body[0] - '0';
+
+            try
+            {
+                await settlement.SettleAsync(delivery, Disposition.Complete, token);
+            }
+            catch (Exception error)
+            {
+                errors[index] = error;
+            }
+        });
+        using var batch = new SqsConsumer.SqsReceiveBatch(consumer, 10);
+        await batch.ProcessAsync(new()
+        {
+            Messages = "0123456789".Select(id => Message(id.ToString())).ToList()
+        }, TimeProvider.System.GetTimestamp(), default);
+        await Assert.That(errors[0]).IsNull();
+        await Assert.That(errors[9]).IsNull();
+        await Assert.That(errors[1]).IsTypeOf<InvalidOperationException>();
+        var failure = (AmazonSQSException)errors[4]!;
+        await Assert.That(failure.ErrorCode).IsEqualTo("first");
+        await Assert.That(failure.RequestId).IsEqualTo("delete-id");
+    }
+
+    [Test]
     [Arguments("success")]
     [Arguments("partial")]
     [Arguments("omitted")]

@@ -334,7 +334,6 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             DeleteMessageBatchResponse? deleted = null;
             Exception? failure = null;
             TimeSpan? duration = null;
-            var batchFailed = false;
 
             if (_delete.Entries.Count > 0)
             {
@@ -355,55 +354,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 }
             }
 
-            for (var i = 0; i < started; i++)
-            {
-                var slot = _slots[i];
-
-                if (!slot.PendingDelete)
-                {
-                    continue;
-                }
-
-                Exception? error = failure;
-
-                if (error is null)
-                {
-                    var success = false;
-
-                    if (deleted?.Successful is { } successes)
-                    {
-                        foreach (var entry in successes)
-                        {
-                            if (entry.Id == slot.Entry.Id)
-                            {
-                                success = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (deleted?.Failed is { } failures)
-                    {
-                        foreach (var entry in failures)
-                        {
-                            if (entry.Id == slot.Entry.Id)
-                            {
-                                error = new AmazonSQSException(entry.Message) { ErrorCode = entry.Code, RequestId = deleted.ResponseMetadata?.RequestId };
-                                break;
-                            }
-                        }
-                    }
-
-                    if (error is null && !success)
-                    {
-                        error = new InvalidOperationException("SQS DeleteMessageBatch omitted the delivery's result; native redelivery remains enabled.");
-                    }
-                }
-
-                batchFailed |= error is not null;
-                slot.DeleteRequestId = deleted?.ResponseMetadata?.RequestId;
-                slot.CompleteDelete(error);
-            }
+            var batchFailed = CompleteDeletes(started, deleted, failure);
 
             if (duration is { } elapsed)
             {
@@ -417,6 +368,74 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             }
 
             _delete.Entries.Clear();
+        }
+
+        private bool CompleteDeletes(int started, DeleteMessageBatchResponse? deleted, Exception? failure)
+        {
+            // SqsBatchSlot assigns a single decimal digit (SQS accepts at most ten messages).
+            // Zero means missing, -1 success, and positive values index Failed from one.
+            Span<int> results = stackalloc int[10];
+            results.Clear();
+
+            if (deleted?.Successful is { } successes)
+            {
+                foreach (var entry in successes)
+                {
+                    if (entry.Id is [>= '0' and <= '9'])
+                    {
+                        results[entry.Id[0] - '0'] = -1;
+                    }
+                }
+            }
+
+            if (deleted?.Failed is { } failures)
+            {
+                for (var i = 0; i < failures.Count; i++)
+                {
+                    var id = failures[i].Id;
+
+                    if (id is [>= '0' and <= '9'] && results[id[0] - '0'] <= 0)
+                    {
+                        results[id[0] - '0'] = i + 1;
+                    }
+                }
+            }
+
+            var batchFailed = false;
+            var requestId = deleted?.ResponseMetadata?.RequestId;
+
+            for (var i = 0; i < started; i++)
+            {
+                var slot = _slots[i];
+
+                if (!slot.PendingDelete)
+                {
+                    continue;
+                }
+
+                var error = failure;
+                var result = results[i];
+
+                if (result > 0)
+                {
+                    var entry = deleted!.Failed[result - 1];
+                    error = new AmazonSQSException(entry.Message)
+                    {
+                        ErrorCode = entry.Code,
+                        RequestId = requestId
+                    };
+                }
+                else if (result == 0 && error is null)
+                {
+                    error = new InvalidOperationException("SQS DeleteMessageBatch omitted the delivery's result; native redelivery remains enabled.");
+                }
+
+                batchFailed |= error is not null;
+                slot.DeleteRequestId = requestId;
+                slot.CompleteDelete(error);
+            }
+
+            return batchFailed;
         }
 
         public void Dispose()

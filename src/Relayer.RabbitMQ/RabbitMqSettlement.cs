@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Relayer.Transports;
 
@@ -8,55 +9,85 @@ internal sealed class RabbitMqSettlement(MessageTracing tracing, MessagingEndpoi
     private readonly MessageOperationTracing _ack = new(tracing, endpoint, MessagingOperation.Settle, "ack");
     private readonly MessageOperationTracing _nack = new(tracing, endpoint, MessagingOperation.Settle, "nack");
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask SettleAsync(MessageContext context)
+    internal ValueTask SettleAsync(MessageContext context)
     {
         var native = context.Features.GetRequired<NativeMessage<RabbitMqDelivery>>();
-        await (native.Message.Endpoint?.Settlement ?? this)
-            .SettleAsync(native.Message, native.Disposition, context.CancellationToken).ConfigureAwait(false);
+        var pending = (native.Message.Endpoint?.Settlement ?? this)
+            .SettleAsync(native.Message, native.Disposition, context.CancellationToken);
+
+        if (!pending.IsCompletedSuccessfully)
+        {
+            return MarkSettledAsync(native, pending);
+        }
+
+        pending.GetAwaiter().GetResult();
         native.Disposition = Disposition.SettledByHandler;
+        return default;
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask SettleAsync(RabbitMqDelivery delivery, Disposition disposition, CancellationToken token)
+    private static async ValueTask MarkSettledAsync(NativeMessage<RabbitMqDelivery> native, ValueTask pending)
+    {
+        await pending.ConfigureAwait(false);
+        native.Disposition = Disposition.SettledByHandler;
+    }
+
+    internal ValueTask SettleAsync(RabbitMqDelivery delivery, Disposition disposition, CancellationToken token)
     {
         if (disposition.Kind == DispositionKind.SettledByHandler)
         {
-            return;
+            return default;
         }
 
         if (disposition.Kind == DispositionKind.Redeliver && disposition.Delay != TimeSpan.Zero)
         {
-            throw new NotSupportedException("RabbitMQ nack can only requeue immediately. Use in-process retries or durable scheduled copies.");
+            return ValueTask.FromException(new NotSupportedException("RabbitMQ nack can only requeue immediately. Use in-process retries or durable scheduled copies."));
         }
 
         var ack = disposition.Kind == DispositionKind.Complete;
 
         if (!ack && disposition.Kind is not (DispositionKind.Redeliver or DispositionKind.DeadLetter))
         {
-            throw new InvalidOperationException("Unknown RabbitMQ settlement disposition.");
+            return ValueTask.FromException(new InvalidOperationException("Unknown RabbitMQ settlement disposition."));
         }
 
-        using var activity = (ack ? _ack : _nack).Start();
+        var parent = Activity.Current;
+        var activity = (ack ? _ack : _nack).Start();
 
-        if (activity is { IsAllDataRequested: true })
+        if (activity is null)
+        {
+            return SettleNativeAsync(delivery, disposition.Kind, token);
+        }
+
+        var pending = SettleTracedAsync(activity, delivery, disposition.Kind, token);
+        // The async continuation owns the settlement activity. Restore the caller's context on suspension.
+        Activity.Current = parent;
+        return pending;
+    }
+
+    private static ValueTask SettleNativeAsync(RabbitMqDelivery delivery, DispositionKind kind, CancellationToken token)
+    {
+        return kind == DispositionKind.Complete
+            ? delivery.Channel.BasicAckAsync(delivery.Message.DeliveryTag, false, token)
+            : delivery.Channel.BasicNackAsync(delivery.Message.DeliveryTag, false, kind == DispositionKind.Redeliver, token);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask SettleTracedAsync(Activity activity, RabbitMqDelivery delivery,
+        DispositionKind kind, CancellationToken token)
+    {
+        using var scope = activity;
+
+        if (activity.IsAllDataRequested)
         {
             RabbitMqMessageBinding.EnrichActivity(activity, delivery);
         }
 
         try
         {
-            if (ack)
-            {
-                await delivery.Channel.BasicAckAsync(delivery.Message.DeliveryTag, false, token).ConfigureAwait(false);
-            }
-            else
-            {
-                await delivery.Channel.BasicNackAsync(delivery.Message.DeliveryTag, false,
-                disposition.Kind == DispositionKind.Redeliver, token).ConfigureAwait(false);
-            }
+            await SettleNativeAsync(delivery, kind, token).ConfigureAwait(false);
         }
         catch
         {
