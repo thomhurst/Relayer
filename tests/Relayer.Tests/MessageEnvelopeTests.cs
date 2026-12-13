@@ -244,6 +244,21 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task CloudEvents_mode_requires_the_wire_type_even_when_a_raw_mapping_is_supplied()
+    {
+        var message = new NativeMessage(false);
+        var headers = new MessageHeaders<NativeMessage, NativeBinding>(message, new HeaderNames());
+        var mapping = new WireString("legacy;v=1");
+
+        await Assert.That(() => headers.GetMessageType(MessageEnvelopeMode.CloudEvents, mapping))
+            .Throws<InvalidOperationException>().WithMessageContaining("ce_type");
+
+        NativeBinding.SetHeader(message, "ce_type", "orders;v=2");
+        var type = headers.GetMessageType(MessageEnvelopeMode.CloudEvents, mapping);
+        await Assert.That(type.ToString()).IsEqualTo("orders;v=2");
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Empty_CloudEvents_type_is_rejected_even_when_the_header_exists(bool utf8)
