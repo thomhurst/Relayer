@@ -355,6 +355,73 @@ public class BatchPipelineTests
     }
 
     [Test]
+    public async Task Body_read_failure_during_batch_setup_releases_every_rented_state_before_reuse()
+    {
+        await using var provider = Provider(size: 3);
+        var control = provider.GetRequiredService<Control>();
+        var pipeline = new ReceivePipeline<Incoming, Binding>(Consumer(provider), new HeaderNames(), contextPoolCapacity: 3);
+
+        // Observe the entire pool so a replacement for the partially initialized state cannot hide a leak.
+        var pooled = new HashSet<NativeMessage<Incoming>>(ReferenceEqualityComparer.Instance);
+        control.Invoke = (batch, _) =>
+        {
+            pooled.UnionWith(batch.Items.Select(item => item.Context.Features.GetRequired<NativeMessage<Incoming>>()));
+            return new(BatchResult.Success);
+        };
+        await pipeline.ProcessBatchAsync(Input(3), new Disposition[3]);
+        await Assert.That(pooled.Count).IsEqualTo(3);
+
+        var error = new InvalidOperationException("Cannot read body");
+        var reads = new List<string>();
+
+        void ReadBody(string id)
+        {
+            reads.Add(id);
+
+            if (id == "second")
+            {
+                throw error;
+            }
+        }
+
+        Incoming[] failing =
+        [
+            new("first") { OnRead = ReadBody },
+            new("second") { OnRead = ReadBody },
+            new("third") { OnRead = ReadBody }
+        ];
+        var output = Sentinels(3);
+        var thrown = await Assert.That(async () => await pipeline.ProcessBatchAsync(failing, output))
+            .Throws<InvalidOperationException>();
+
+        await Assert.That(thrown).IsSameReferenceAs(error);
+        await Assert.That(reads.SequenceEqual(["first", "second"])).IsTrue();
+        await Assert.That(control.Scopes.Count).IsEqualTo(1);
+        await Assert.That(output.SequenceEqual(Sentinels(3))).IsTrue();
+        await Assert.That(pooled.All(native => native.Message is null)).IsTrue();
+
+        var seen = new List<(string Id, byte Body)>();
+        var reused = new List<NativeMessage<Incoming>>();
+        control.Invoke = (batch, _) =>
+        {
+            foreach (var item in batch.Items)
+            {
+                var context = (DefaultMessageContext)item.Context;
+                seen.Add((context.MessageId, context.Body.FirstSpan[0]));
+                reused.Add(context.Features.GetRequired<NativeMessage<Incoming>>());
+            }
+
+            return new(BatchResult.Success);
+        };
+        Incoming[] valid = [new("a") { Value = 2 }, new("b") { Value = 3 }, new("c") { Value = 4 }];
+        await pipeline.ProcessBatchAsync(valid, output);
+
+        await Assert.That(seen.SequenceEqual(valid.Select(message => (message.Id, message.Value)))).IsTrue();
+        await Assert.That(pooled.SetEquals(reused)).IsTrue();
+        await Assert.That(output.All(item => item.Kind == DispositionKind.Complete)).IsTrue();
+    }
+
+    [Test]
     public async Task Cancellation_keeps_output_untouched_and_releases_all_native_references()
     {
         await using var provider = Provider();
@@ -1240,6 +1307,11 @@ public class BatchPipelineTests
             get; init;
         } = "batch.payload;v=1";
 
+        public Action<string>? OnRead
+        {
+            get; init;
+        }
+
         public byte Value
         {
             get; init;
@@ -1250,6 +1322,7 @@ public class BatchPipelineTests
     {
         public static ReadOnlySequence<byte> GetBody(Incoming message)
         {
+            message.OnRead?.Invoke(message.Id);
             return new(new[] { message.Value });
         }
 
