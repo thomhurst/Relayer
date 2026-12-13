@@ -84,7 +84,8 @@ public sealed class SqsDelivery : IDisposable
         Delete.ReceiptHandle = Visibility.ReceiptHandle = message.ReceiptHandle;
         var body = message.Body ?? string.Empty;
 
-        if (!Encoding.UTF8.TryGetBytes(body, _buffer, out var written))
+        // A failed TryGetBytes can allocate encoder fallback state. Skip it when even ASCII cannot fit.
+        if (body.Length > _buffer.Length || !Encoding.UTF8.TryGetBytes(body, _buffer, out var written))
         {
             ReturnBuffer();
             _buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(body));
