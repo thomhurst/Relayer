@@ -150,7 +150,7 @@ public class GooglePubSubSendBenchmarks
     }
 }
 
-/// <summary>Alternating-topic native and Relayer batches with identical payloads and publisher settings.</summary>
+/// <summary>Single-topic and alternating-topic native and Relayer batches with identical payloads and publisher settings.</summary>
 [MemoryDiagnoser]
 public class GooglePubSubMixedBatchBenchmarks
 {
@@ -164,6 +164,12 @@ public class GooglePubSubMixedBatchBenchmarks
     private PublisherClient _secondPublisher = null!;
     private OutgoingMessage[] _messages = null!;
     private PubsubMessage[] _nativeMessages = null!;
+
+    [Params(false, true)]
+    public bool SingleTopic
+    {
+        get; set;
+    }
 
     [GlobalSetup]
     public async Task Setup()
@@ -193,14 +199,32 @@ public class GooglePubSubMixedBatchBenchmarks
         _transport = _provider.GetRequiredService<ITransport>();
         await _transport.ApplyTopologyAsync(TopologyMode.Provision, default);
         var firstDestination = _firstTopic.ToString();
-        var secondDestination = _secondTopic.ToString();
+        var secondDestination = SingleTopic ? firstDestination : _secondTopic.ToString();
         var publishers = (IGooglePubSubClients)_transport;
         _firstPublisher = publishers.PublisherFor(firstDestination);
         _secondPublisher = publishers.PublisherFor(secondDestination);
         byte[] body = [1, 2, 3, 4];
-        _messages = [new(firstDestination, body), new(secondDestination, body), new(firstDestination, body), new(secondDestination, body)];
-        _nativeMessages = Array.ConvertAll(_messages,
-            static message => new PubsubMessage { Data = UnsafeByteOperations.UnsafeWrap(message.Body) });
+        KeyValuePair<string, WireString>[] headers =
+        [
+            new("ce-id", new("id")), new("ce-source", new("/")), new("ce-type", new("order")),
+            new("ce-specversion", new("1.0")), new("content-type", new("application/json"))
+        ];
+        _messages =
+        [
+            new(firstDestination, body, headers), new(secondDestination, body, headers),
+            new(firstDestination, body, headers), new(secondDestination, body, headers)
+        ];
+        _nativeMessages = Array.ConvertAll(_messages, static message =>
+        {
+            var native = new PubsubMessage { Data = UnsafeByteOperations.UnsafeWrap(message.Body) };
+
+            foreach (var header in message.Headers.Span)
+            {
+                native.Attributes[header.Key] = header.Value.ToString();
+            }
+
+            return native;
+        });
     }
 
     [Benchmark(Baseline = true)]

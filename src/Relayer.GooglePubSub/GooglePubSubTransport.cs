@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Threading.Tasks.Sources;
 using Google.Cloud.PubSub.V1;
 using Google.Protobuf;
 using Relayer.Transports;
@@ -76,19 +77,12 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
                 throw new InvalidOperationException($"Pub/Sub transport '{name}': duplicate topic '{destination}'.");
             }
 
-            var sendTracing = new SendTracing(tracing, new()
+            topics.Add(destination, new(this, topic, destination, new()
             {
-                System = "gcp_pubsub",
-                Destination = destination
-            }, SendCoreAsync, SendBatchCoreAsync, headerNames: new("ce-"));
-            var publisherApi = new GooglePubSubPublishTelemetry(options.Publisher, sendTracing);
-            topics.Add(destination, new(new PublisherClientImpl(topic, [publisherApi], options.PublisherSettings.Clone(), static () => Task.CompletedTask),
-                new()
-                {
-                    OrderedByKey = _publisherOrderingEnabled && !topicsWithUnorderedSubscriptions.Contains(destination),
-                    MaxBatchSize = 1000,
-                    MaxMessageBytes = 10_000_000
-                }, sendTracing));
+                OrderedByKey = _publisherOrderingEnabled && !topicsWithUnorderedSubscriptions.Contains(destination),
+                MaxBatchSize = 1000,
+                MaxMessageBytes = 10_000_000
+            }));
         }
 
         _topics = topics.ToFrozenDictionary(StringComparer.Ordinal);
@@ -207,30 +201,6 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         return GetEndpoint(message.Destination).Tracing.SendAsync(message, cancellationToken);
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken cancellationToken)
-    {
-        var endpoint = Validate(message, cancellationToken);
-        var state = endpoint.Rent();
-
-        try
-        {
-            state.Prepare(message);
-            cancellationToken.ThrowIfCancellationRequested();
-            endpoint.Tracing.RecordNativeSend();
-            // PublishAsync has no cancellation parameter and borrows the message until completion.
-            // Never abandon that task with WaitAsync: it would release borrowed serializer storage too soon.
-            await endpoint.Publisher.PublishAsync(state.Message).ConfigureAwait(false);
-
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-        finally
-        {
-            endpoint.Return(state);
-        }
-    }
-
     public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -258,35 +228,41 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendMixedAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
-        for (var i = 0; i < messages.Length; i++)
-        {
-            Validate(messages.Span[i], cancellationToken);
-        }
-
-        var pending = ArrayPool<ValueTask>.Shared.Rent(messages.Length);
-        var count = 0;
+        var runs = ArrayPool<DestinationRun>.Shared.Rent(messages.Length);
+        var runCount = 0;
         Exception? admissionFailure = null;
 
         try
         {
+            // Resolve every run before admitting any publish, including later undeclared topics.
+            for (var i = 0; i < messages.Length; i++)
+            {
+                var message = messages.Span[i];
+                ValidateMessage(message, cancellationToken);
+
+                if (i == 0 || messages.Span[i - 1].Destination != message.Destination)
+                {
+                    runs[runCount++] = new()
+                    {
+                        Endpoint = GetEndpoint(message.Destination)
+                    };
+                }
+
+                runs[runCount - 1].Length++;
+            }
+
+            var count = 0;
+
             try
             {
                 // A topic may need messages from later runs to reach its native batch threshold.
                 var start = 0;
 
-                while (start < messages.Length)
+                for (var i = 0; i < runCount; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var destination = messages.Span[start].Destination;
-                    var end = start + 1;
-
-                    while (end < messages.Length && messages.Span[end].Destination == destination)
-                    {
-                        end++;
-                    }
-
-                    var operation = GetEndpoint(destination).Tracing
-                        .SendBatchAsync(messages.Slice(start, end - start), cancellationToken);
+                    var length = runs[i].Length;
+                    var operation = runs[i].Endpoint.Tracing.SendBatchAsync(messages.Slice(start, length), cancellationToken);
 
                     if (operation.IsCompleted)
                     {
@@ -294,10 +270,10 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
                     }
                     else
                     {
-                        pending[count++] = operation;
+                        runs[count++].Pending = operation;
                     }
 
-                    start = end;
+                    start += length;
                 }
             }
             catch (Exception error)
@@ -312,7 +288,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             {
                 try
                 {
-                    await pending[i].ConfigureAwait(false);
+                    await runs[i].Pending.ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
@@ -327,20 +303,20 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         }
         finally
         {
-            ArrayPool<ValueTask>.Shared.Return(pending, clearArray: true);
+            ArrayPool<DestinationRun>.Shared.Return(runs, clearArray: true);
         }
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendBatchCoreAsync(Endpoint endpoint, ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
         for (var i = 0; i < messages.Length; i++)
         {
-            Validate(messages.Span[i], cancellationToken);
+            ValidateMessage(messages.Span[i], cancellationToken);
         }
 
-        var endpoint = GetEndpoint(messages.Span[0].Destination);
+        var attempted = 0;
         var pending = ArrayPool<SendState>.Shared.Rent(messages.Length);
         var count = 0;
         Exception? failure = null;
@@ -359,7 +335,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
                     {
                         state.Prepare(messages.Span[count]);
                         cancellationToken.ThrowIfCancellationRequested();
-                        endpoint.Tracing.RecordNativeSend();
+                        attempted++;
                         state.Pending = endpoint.Publisher.PublishAsync(state.Message);
                     }
                     catch
@@ -373,6 +349,19 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             {
                 failure = error;
             }
+
+            if (attempted > 0)
+            {
+                try
+                {
+                    endpoint.Tracing.RecordNativeSend(attempted);
+                }
+                catch (Exception error)
+                {
+                    failure ??= error;
+                }
+            }
+
             // Drain every admitted native send, including when a later callback throws.
             for (var i = 0; i < count; i++)
             {
@@ -409,7 +398,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         }
     }
 
-    private Endpoint Validate(OutgoingMessage message, CancellationToken token)
+    private void ValidateMessage(OutgoingMessage message, CancellationToken token)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         token.ThrowIfCancellationRequested();
@@ -419,15 +408,11 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             throw new NotSupportedException("Pub/Sub has no native tombstones or per-message scheduled sends. Use the durable outbox for scheduling.");
         }
 
-        var endpoint = GetEndpoint(message.Destination);
-
         // Native publishing can preserve keys on dead-letter copies even when delivery is unordered.
         if (message.OrderingKey is not null && !_publisherOrderingEnabled)
         {
             throw new InvalidOperationException("Pub/Sub publishing with an ordering key requires PublisherSettings.EnableMessageOrdering = true.");
         }
-
-        return endpoint;
     }
 
     internal GooglePubSubConsumer CreateConsumer(string source, SubscriberClient.Settings settings)
@@ -533,23 +518,71 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         }
     }
 
-    private sealed class Endpoint(PublisherClient publisher, TransportCapabilities capabilities, SendTracing tracing)
+    private struct DestinationRun
     {
+        internal Endpoint Endpoint;
+        internal int Length;
+        internal ValueTask Pending;
+    }
+
+    private sealed class Endpoint
+    {
+        private readonly GooglePubSubPool<SendState> _states;
+        private readonly GooglePubSubTransport _transport;
+
+        internal Endpoint(GooglePubSubTransport transport, TopicName topic, string destination, TransportCapabilities capabilities)
+        {
+            _transport = transport;
+            _states = new(() => new(this));
+            Capabilities = capabilities;
+            Tracing = new(transport._tracing, new()
+            {
+                System = "gcp_pubsub",
+                Destination = destination
+            }, SendAsync, SendBatchAsync, headerNames: new("ce-"));
+            var publisherApi = new GooglePubSubPublishTelemetry(transport._options.Publisher!, Tracing);
+            Publisher = new PublisherClientImpl(topic, [publisherApi], transport._options.PublisherSettings.Clone(), static () => Task.CompletedTask);
+        }
+
         internal PublisherClient Publisher
         {
             get;
-        } = publisher;
+        }
 
         internal TransportCapabilities Capabilities
         {
             get;
-        } = capabilities;
+        }
 
         internal SendTracing Tracing
         {
             get;
-        } = tracing;
-        private readonly GooglePubSubPool<SendState> _states = new(static () => new());
+        }
+
+        private ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken token)
+        {
+            return _transport.SendBatchCoreAsync(this, messages, token);
+        }
+
+        private ValueTask SendAsync(OutgoingMessage message, CancellationToken token)
+        {
+            _transport.ValidateMessage(message, token);
+            var state = Rent();
+
+            try
+            {
+                state.Prepare(message);
+                token.ThrowIfCancellationRequested();
+                Tracing.RecordNativeSend();
+                // PublishAsync borrows the body until completion and has no cancellation parameter.
+                return state.Track(Publisher.PublishAsync(state.Message), token);
+            }
+            catch
+            {
+                Return(state);
+                throw;
+            }
+        }
 
         internal SendState Rent()
         {
@@ -559,7 +592,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         internal void Return(SendState state)
         {
             state.Message.Data = ByteString.Empty;
-            state.Message.Attributes.Clear();
+            state.ResetAttributes();
             state.Message.OrderingKey = "";
             state.Message.MessageId = "";
             state.Message.PublishTime = null;
@@ -568,18 +601,147 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         }
     }
 
-    private sealed class SendState
+    private sealed class SendState : IValueTaskSource
     {
+        private const int MaxKeys = 16;
+        private readonly Endpoint _endpoint;
+        private readonly Action _complete;
+        private ManualResetValueTaskSourceCore<bool> _completion;
+        private CancellationToken _token;
+        private AttributeKeys _keys;
+        private int _keyCount;
+
+        [InlineArray(MaxKeys)]
+        private struct AttributeKeys
+        {
+            private string _first;
+        }
+
+        internal SendState(Endpoint endpoint)
+        {
+            _endpoint = endpoint;
+            _complete = Complete;
+        }
+
         internal readonly PubsubMessage Message = new();
         internal Task<string>? Pending;
+
+        internal ValueTask Track(Task<string> publish, CancellationToken token)
+        {
+            if (publish.IsCompleted)
+            {
+                publish.GetAwaiter().GetResult();
+                token.ThrowIfCancellationRequested();
+                _endpoint.Return(this);
+                return default;
+            }
+
+            Pending = publish;
+            _token = token;
+            var version = _completion.Version;
+            publish.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_complete);
+            return new(this, version);
+        }
+
+        private void Complete()
+        {
+            try
+            {
+                Pending!.GetAwaiter().GetResult();
+                _token.ThrowIfCancellationRequested();
+            }
+            catch (Exception error)
+            {
+                _completion.SetException(error);
+                return;
+            }
+
+            // The continuation can immediately rent this state again.
+            _completion.SetResult(true);
+        }
+
+        public void GetResult(short token)
+        {
+            if (_completion.GetStatus(token) == ValueTaskSourceStatus.Pending)
+            {
+                throw new InvalidOperationException("The Pub/Sub publication has not completed.");
+            }
+
+            try
+            {
+                _completion.GetResult(token);
+            }
+            finally
+            {
+                _token = default;
+                _completion.Reset();
+                _endpoint.Return(this);
+            }
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+        {
+            return _completion.GetStatus(token);
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            _completion.OnCompleted(continuation, state, token, flags);
+        }
+
+        internal void ResetAttributes()
+        {
+            // MapField updates existing nodes in place. Release values while retaining only keys.
+            for (var i = 0; i < _keyCount; i++)
+            {
+                Message.Attributes[_keys[i]] = "";
+            }
+
+            // Restoring the known keys exposes even a same-count replacement by a custom publisher.
+            if (Message.Attributes.Count != _keyCount || _keyCount == 0)
+            {
+                Message.Attributes.Clear();
+                _keys = default;
+                _keyCount = 0;
+            }
+        }
+
+        private bool Matches(ReadOnlySpan<KeyValuePair<string, WireString>> headers)
+        {
+            if (headers.Length != _keyCount)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < headers.Length; i++)
+            {
+                if (headers[i].Key != _keys[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
 
         internal void Prepare(OutgoingMessage outgoing)
         {
             Message.Data = UnsafeByteOperations.UnsafeWrap(outgoing.Body);
             Message.OrderingKey = outgoing.OrderingKey?.ToString() ?? "";
+            var headers = outgoing.Headers.Span;
+            var reuse = _keyCount > 0 && Matches(headers);
+
+            if (_keyCount > 0 && !reuse)
+            {
+                Message.Attributes.Clear();
+                _keys = default;
+            }
+
+            // A failed preparation or native callback can leave an arbitrary set of attributes.
+            _keyCount = 0;
             var failure = false;
 
-            foreach (var header in outgoing.Headers.Span)
+            foreach (var header in headers)
             {
                 if (header.Key == FailureHeaders.History)
                 {
@@ -597,6 +759,18 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             if (failure)
             {
                 GooglePubSubFailureHeaders.Validate(Message);
+            }
+            else if (!outgoing.HasNativeConfigurators && headers.Length <= MaxKeys && headers.Length == Message.Attributes.Count)
+            {
+                if (!reuse)
+                {
+                    for (var i = 0; i < headers.Length; i++)
+                    {
+                        _keys[i] = headers[i].Key;
+                    }
+                }
+
+                _keyCount = headers.Length;
             }
         }
     }
