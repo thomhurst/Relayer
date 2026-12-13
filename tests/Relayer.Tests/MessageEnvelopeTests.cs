@@ -171,6 +171,24 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Empty_CloudEvents_type_is_rejected_even_when_the_header_exists(bool utf8)
+    {
+        const string TypeHeader = "cloudEvents:type";
+        var message = new NativeMessage(utf8);
+        var headers = new MessageHeaders<NativeMessage, NativeBinding>(message, new HeaderNames("cloudEvents:"));
+        NativeBinding.SetHeader(message, TypeHeader, string.Empty);
+
+        await Assert.That(headers.TryGetValue(TypeHeader, out var value)).IsTrue();
+        await Assert.That(value.IsEmpty).IsTrue();
+        await Assert.That(() => headers.GetMessageType()).Throws<InvalidOperationException>().WithMessageContaining(TypeHeader);
+
+        NativeBinding.SetHeader(message, TypeHeader, "orders;v=1");
+        await Assert.That(headers.GetMessageType().ToString()).IsEqualTo("orders;v=1");
+    }
+
+    [Test]
     public async Task Native_header_lookup_is_lazy_and_preserves_original_storage()
     {
         var message = new NativeMessage(true);
