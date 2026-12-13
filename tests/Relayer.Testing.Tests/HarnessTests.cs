@@ -1510,6 +1510,36 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Failed_native_batch_dispatch_preserves_each_failure_and_releases_work()
+    {
+        await using var fixture = await Fixture.Start();
+        var transport = fixture.Provider.GetServices<ITransport>().Single(item => item.Name == "first");
+        var first = "first"u8.ToArray();
+        var second = "second"u8.ToArray();
+        OutgoingMessage[] batch = [new("missing", first), new("missing", second)];
+
+        var error = await Assert.That(async () => await transport.SendBatchAsync(batch, default))
+            .Throws<InvalidOperationException>();
+        Array.Clear(first);
+        Array.Clear(second);
+        await fixture.Idle();
+
+        var failures = fixture.Harness.Failed;
+        await Assert.That(failures.Count).IsEqualTo(2);
+
+        foreach (var failure in failures)
+        {
+            await Assert.That(failure.Operation).IsEqualTo(HarnessOperation.Dispatch);
+            await Assert.That(failure.Error).IsSameReferenceAs(error);
+        }
+
+        await Assert.That(failures[0].Message.Body.Span.SequenceEqual("first"u8)).IsTrue();
+        await Assert.That(failures[1].Message.Body.Span.SequenceEqual("second"u8)).IsTrue();
+        await Assert.That(fixture.Harness.Dispatched.Count).IsEqualTo(0);
+        await Assert.That(fixture.Harness.Sent.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Failed_native_dispatch_preserves_failure_and_releases_work()
     {
         await using var fixture = await Fixture.Start();
