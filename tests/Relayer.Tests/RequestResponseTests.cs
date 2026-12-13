@@ -753,6 +753,55 @@ public class RequestResponseTests
     }
 
     [Test]
+    [Arguments(MessageEnvelopeMode.Raw, "CloudEvents send route")]
+    [Arguments(MessageEnvelopeMode.CloudEvents, "ReplyAsync requires Relayer's scoped ISender")]
+    public async Task Responder_without_request_client_rejects_invalid_reply_configuration(
+        MessageEnvelopeMode mode, string expectedError)
+    {
+        var sink = new Sink();
+        var replacement = new RecordingSender();
+        var services = new ServiceCollection();
+        services.AddSingleton<ITransport>(sink);
+
+        if (mode == MessageEnvelopeMode.CloudEvents)
+        {
+            services.AddScoped<ISender>(_ => replacement);
+        }
+
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.AddTransport<Options, Options>("sink", transport =>
+                transport.Send<RpcResponse>("replies", route => route.SendOptions = new() { EnvelopeMode = mode }));
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var headers = new Dictionary<string, WireString>();
+        var pipeline = new ConsumePipelineBuilder(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<MessageTypeRegistry>(),
+            provider.GetRequiredService<IMessageSerializer>(),
+            static (_, error, _) => ValueTask.FromException(error))
+            .Handler(new EchoDescriptor(headers, false)).Build(1);
+        headers[pipeline.EnvelopeNames.ReplyTo] = new("replies");
+        headers[pipeline.EnvelopeNames.CorrelationId] = new("test-correlation");
+        using var context = pipeline.RentContext(new ConsumeMessage
+        {
+            MessageId = "request",
+            MessageType = new("tests.rpc.request", 1),
+            Body = ReadOnlySequence<byte>.Empty,
+            Headers = new Headers(headers)
+        });
+        context.SetServices(scope.ServiceProvider);
+
+        await Assert.That(async () => await context.ReplyAsync(new RpcResponse(7)))
+            .Throws<InvalidOperationException>().WithMessageContaining(expectedError);
+        await Assert.That(replacement.Called).IsFalse();
+        await Assert.That(sink.Sent.Reader.TryRead(out _)).IsFalse();
+    }
+
+    [Test]
     [Arguments(null, "first-request")]
     [Arguments("", "first-request")]
     [Arguments("replies", null)]
@@ -856,6 +905,50 @@ public class RequestResponseTests
         await pipeline.ProcessAsync(context);
         await Assert.That(context.FailureDisposition!.Value.Kind).IsEqualTo(DispositionKind.DeadLetter);
         await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+    }
+
+    private sealed class RecordingSender : ISender
+    {
+        internal bool Called
+        {
+            get; private set;
+        }
+
+        public ValueTask SendAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
+
+        public ValueTask SendAsync<TMessage>(TMessage message, Action<SendOptions> configure, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
+
+        public ValueTask SendWithoutOutboxAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
+
+        public ValueTask SendWithoutOutboxAsync<TMessage>(TMessage message, Action<SendOptions> configure, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
+
+        public ValueTask SendViaOutboxAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
+
+        public ValueTask SendViaOutboxAsync<TMessage>(TMessage message, Action<SendOptions> configure, CancellationToken cancellationToken = default)
+        {
+            Called = true;
+            return default;
+        }
     }
 
     private sealed class EchoDescriptor(Dictionary<string, WireString> headers, bool fail) : HandlerDescriptor<RpcRequest>(typeof(RequestEchoHandler)), IHandlerMarker
