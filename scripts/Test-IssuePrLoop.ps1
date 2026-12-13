@@ -378,10 +378,12 @@ Assert-Equal (Get-DeferCategory 'deferred #50 [human]: x') 'human' 'A deferral n
 # Arming or marking ready can cancel the reported run, so a wait follows the newest run of
 # the same workflow on the same head.
 $script:runs = @{ 'view 111' = '{"headSha":"abc","workflowDatabaseId":9}'; 'list abc 9' = '[{"status":"in_progress"}]' }
+# Keep simulated gh failures out of the Actions wrapper, which exits with the global status.
+$beforeRunChecks = $global:LASTEXITCODE
 function gh {
-    $global:LASTEXITCODE = 0
+    $script:LASTEXITCODE = 0
     $key = if ($args[1] -eq 'view') { "view $($args[2])" } else { "list $($args[$args.IndexOf('--commit') + 1]) $($args[$args.IndexOf('--workflow') + 1])" }
-    if (-not $script:runs.ContainsKey($key)) { $global:LASTEXITCODE = 1; return }
+    if (-not $script:runs.ContainsKey($key)) { $script:LASTEXITCODE = 1; return }
     $script:runs[$key]
 }
 $runCompleted = @{}
@@ -391,7 +393,10 @@ $runCompleted = @{}
 Assert-Equal (Test-RunCompleted '111') $true 'A wait ends when the newest run for its head completes'
 $runCompleted = @{}
 Assert-Equal (Test-RunCompleted '404') $true 'A run that cannot be read cannot be waited on'
+Assert-Equal $script:LASTEXITCODE 1 'Missing run must simulate a failed gh command'
 Remove-Item Function:gh
+Remove-Variable LASTEXITCODE -Scope Script
+Assert-Equal $LASTEXITCODE $beforeRunChecks 'Mock gh failure must not change the caller exit code'
 
 # -Stop touches the shared stop file, which every running driver honours.
 $stopProbe = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
