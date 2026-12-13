@@ -11,14 +11,22 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class SqsReceiveBindingBenchmarks
 {
-    private readonly Message _message = new() { Body = new string('x', 256), Attributes = new() { ["ApproximateReceiveCount"] = "1" }, MessageAttributes = [] };
-    private readonly byte[] _raw = new byte[256];
+    private readonly Message _message = new() { Attributes = new() { ["ApproximateReceiveCount"] = "1" }, MessageAttributes = [] };
+    private byte[] _raw = null!;
     private AmazonSQSClient _client = null!;
     private SqsDelivery _delivery = null!;
+
+    [Params(256, 65536, 131072)]
+    public int BodyBytes
+    {
+        get; set;
+    }
 
     [GlobalSetup]
     public void Setup()
     {
+        _message.Body = new string('x', BodyBytes);
+        _raw = new byte[BodyBytes];
         _client = new(new BasicAWSCredentials("test", "test"), new AmazonSQSConfig { ServiceURL = "http://localhost", AuthenticationRegion = "us-east-1" });
         _delivery = new(_client, "http://localhost/queue");
         Binding();

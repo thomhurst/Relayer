@@ -83,19 +83,15 @@ public sealed class SqsDelivery : IDisposable
         RequestId = requestId;
         Delete.ReceiptHandle = Visibility.ReceiptHandle = message.ReceiptHandle;
         var body = message.Body ?? string.Empty;
-        var needed = Encoding.UTF8.GetByteCount(body);
 
-        if (_buffer.Length < needed)
+        if (!Encoding.UTF8.TryGetBytes(body, _buffer, out var written))
         {
-            if (_buffer.Length != 0)
-            {
-                ArrayPool<byte>.Shared.Return(_buffer);
-            }
-
-            _buffer = ArrayPool<byte>.Shared.Rent(needed);
+            ReturnBuffer();
+            _buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(body));
+            written = Encoding.UTF8.GetBytes(body, _buffer);
         }
 
-        Body = _buffer.AsMemory(0, Encoding.UTF8.GetBytes(body, _buffer));
+        Body = _buffer.AsMemory(0, written);
         DeliveryCount = 1;
         _invalidRedeliveries = null;
 
@@ -135,13 +131,22 @@ public sealed class SqsDelivery : IDisposable
         _invalidRedeliveries = null;
         Body = default;
         Delete.ReceiptHandle = Visibility.ReceiptHandle = null;
+
+        if (_buffer.Length > 64 * 1024)
+        {
+            ReturnBuffer();
+        }
     }
 
     /// <summary>Releases pooled body storage. Owned by the receiver; handlers must not dispose deliveries.</summary>
     public void Dispose()
     {
         Clear();
+        ReturnBuffer();
+    }
 
+    private void ReturnBuffer()
+    {
         if (_buffer.Length != 0)
         {
             ArrayPool<byte>.Shared.Return(_buffer);

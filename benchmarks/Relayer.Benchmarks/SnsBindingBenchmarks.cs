@@ -14,10 +14,16 @@ public class SnsBindingBenchmarks
     private readonly PublishRequest _raw = new() { MessageAttributes = new(10) };
     private readonly HeaderBuffer _headers = new();
     private readonly MessageEnvelope _envelope = new(new("benchmark.order", 1), "/benchmarks", new());
-    private readonly byte[] _body = Encoding.UTF8.GetBytes(new string('x', 256));
+    private byte[] _body = null!;
     private readonly DateTimeOffset _time = DateTimeOffset.UtcNow;
     private long _sequence;
     private readonly byte[] _group = "customer-123"u8.ToArray();
+
+    [Params(256, 65536)]
+    public int BodyBytes
+    {
+        get; set;
+    }
 
     [Params(false, true)]
     public bool Fifo
@@ -28,6 +34,7 @@ public class SnsBindingBenchmarks
     [GlobalSetup]
     public void Setup()
     {
+        _body = Encoding.UTF8.GetBytes(new string('x', BodyBytes));
         var message = Next();
 
         foreach (var header in message.Headers.Span)

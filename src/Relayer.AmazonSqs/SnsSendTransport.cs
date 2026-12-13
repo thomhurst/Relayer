@@ -21,6 +21,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
     private readonly bool _ownsClient;
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
     private readonly AmazonSnsTransportOptions _options;
+    private readonly SlotPool<SnsSendState> _singles = new(pageSize: 32, capacity: 256);
     private readonly SnsOperationPool _operations = new();
     private readonly Lock _topicCacheLock = new();
     private SqsSendTransport? _queues;
@@ -167,14 +168,13 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         var topic = GetResolvedTopic(endpoint);
         var arn = topic.Arn;
         ValidateMessage(message, endpoint);
-        var state = _operations.Rent();
-        state.Used = 1;
+        var state = _singles.TryRent() ?? new SnsSendState("0");
         var activity = message.SendActivity;
         Enrich(activity, arn, null);
 
         try
         {
-            var size = state.Messages[0].Prepare(message, arn, endpoint.Fifo, endpoint.IdentityHeader);
+            var size = state.Prepare(message, arn, endpoint.Fifo, endpoint.IdentityHeader);
             ValidateSize(endpoint, size, topic.MaximumMessageBytes);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -184,7 +184,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
             try
             {
-                var response = await _client.PublishAsync(state.Messages[0].Request, cancellationToken).ConfigureAwait(false);
+                var response = await _client.PublishAsync(state.Request, cancellationToken).ConfigureAwait(false);
                 failed = false;
                 Enrich(activity, arn, response.ResponseMetadata?.RequestId);
             }
@@ -200,40 +200,54 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
         }
         finally
         {
-            _operations.Return(state);
+            state.Clear();
+            _singles.TryReturn(state);
         }
+    }
+
+    public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    {
+        try
+        {
+            Check(cancellationToken);
+
+            if (messages.IsEmpty)
+            {
+                return default;
+            }
+
+            var end = AwsBatch.GroupEnd(messages.Span, 0);
+            return end == messages.Length
+                ? SendGroupAsync(messages, cancellationToken)
+                : SendGroupsAsync(messages, end, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return ValueTask.FromException(error);
+        }
+    }
+
+    private ValueTask SendGroupAsync(ReadOnlyMemory<OutgoingMessage> group, CancellationToken cancellationToken)
+    {
+        var tracing = GetEndpoint(group.Span[0].Destination).Tracing;
+        return tracing is null ? SendBatchCoreAsync(group, cancellationToken) : tracing.SendBatchAsync(group, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendGroupsAsync(ReadOnlyMemory<OutgoingMessage> messages, int end, CancellationToken cancellationToken)
     {
-        Check(cancellationToken);
         var start = 0;
 
-        while (start < messages.Length)
+        while (true)
         {
-            var destination = messages.Span[start].Destination;
-            var end = start + 1;
-
-            while (end < messages.Length && messages.Span[end].Destination == destination)
-            {
-                end++;
-            }
-
-            var group = messages.Slice(start, end - start);
-            var tracing = GetEndpoint(destination).Tracing;
-
             try
             {
-                if (tracing is null)
-                {
-                    await SendBatchCoreAsync(group, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await tracing.SendBatchAsync(group, cancellationToken).ConfigureAwait(false);
-                }
+                await SendGroupAsync(messages.Slice(start, end - start), cancellationToken).ConfigureAwait(false);
             }
             catch (AmazonSnsBatchException error)
             {
@@ -241,7 +255,13 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
                 throw;
             }
 
+            if (end == messages.Length)
+            {
+                return;
+            }
+
             start = end;
+            end = AwsBatch.GroupEnd(messages.Span, start);
         }
     }
 
@@ -269,97 +289,100 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
 
         try
         {
-            for (var i = 0; i < messages.Length; i++)
+            var i = 0;
+
+            while (true)
             {
-                Check(cancellationToken);
-                ValidateMessage(messages.Span[i], endpoint);
+                var size = 0;
 
-                if (count == 10)
+                while (i < messages.Length)
                 {
-                    await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
+                    Check(cancellationToken);
+                    ValidateMessage(messages.Span[i], endpoint);
 
-                    for (var j = 0; j < count; j++)
+                    if (count == 10)
                     {
-                        state.Messages[j].Clear();
+                        break;
                     }
 
-                    state.Batch.PublishBatchRequestEntries.Clear();
-                    state.Used = 0;
-                    count = bytes = 0;
-                    batchStart = i;
-                }
+                    var pending = state.Messages[count];
+                    state.Used = count + 1;
+                    size = pending.Prepare(messages.Span[i], arn, endpoint.Fifo, endpoint.IdentityHeader);
+                    ValidateSize(endpoint, size, maximumMessageBytes);
 
-                var pending = state.Messages[count];
-                state.Used = count + 1;
-                var size = pending.Prepare(messages.Span[i], arn, endpoint.Fifo, endpoint.IdentityHeader);
-                ValidateSize(endpoint, size, maximumMessageBytes);
-
-                if (count > 0 && bytes + size > maximumMessageBytes)
-                {
-                    await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
-
-                    for (var j = 0; j < count; j++)
+                    if (count > 0 && bytes + size > maximumMessageBytes)
                     {
-                        state.Messages[j].Clear();
+                        break;
                     }
 
-                    state.Batch.PublishBatchRequestEntries.Clear();
-                    // Carry the already prepared request across a byte boundary without repeating its callback.
-                    (state.Messages[0], state.Messages[count]) = (pending, state.Messages[0]);
-                    state.Used = 1;
-                    count = bytes = 0;
-                    batchStart = i;
+                    state.AddEntry(count++);
+                    bytes += size;
+                    i++;
                 }
 
-                pending.CopyToEntry();
-                pending.Entry.Id = state.Ids[count];
-                state.Batch.PublishBatchRequestEntries.Add(pending.Entry);
-                count++;
-                bytes += size;
-            }
+                Enrich(activity, state.Batch.TopicArn, null);
+                cancellationToken.ThrowIfCancellationRequested();
 
-            if (count > 0)
-            {
-                await FlushAsync(state, endpoint, batchStart, activity, cancellationToken).ConfigureAwait(false);
+                endpoint.Tracing?.RecordNativeSend(state.Batch.PublishBatchRequestEntries.Count);
+                var duration = endpoint.Tracing?.StartNativeSend() ?? default;
+                var failed = true;
+
+                try
+                {
+                    var response = await _client.PublishBatchAsync(state.Batch, cancellationToken).ConfigureAwait(false);
+                    Enrich(activity, state.Batch.TopicArn, response.ResponseMetadata?.RequestId);
+
+                    if (response.Failed is { Count: > 0 })
+                    {
+                        throw new AmazonSnsBatchException(response, batchStart);
+                    }
+
+                    failed = false;
+                }
+                catch (AmazonSimpleNotificationServiceException error)
+                {
+                    Enrich(activity, state.Batch.TopicArn, error.RequestId);
+                    throw;
+                }
+                finally
+                {
+                    duration.Complete(failed);
+                }
+
+                if (i == messages.Length)
+                {
+                    return;
+                }
+
+                for (var j = 0; j < count; j++)
+                {
+                    state.Messages[j].Clear();
+                }
+
+                state.Batch.PublishBatchRequestEntries.Clear();
+                batchStart = i;
+                bytes = 0;
+
+                if (state.Used > count)
+                {
+                    // Carry the prepared entry across a byte boundary without repeating its callback.
+                    (state.Messages[0], state.Messages[count]) = (state.Messages[count], state.Messages[0]);
+                    state.AddEntry(0);
+                    bytes = size;
+                    i++;
+                    count = 1;
+                }
+                else
+                {
+                    count = 0;
+                }
+
+                state.Used = count;
             }
         }
         finally
         {
             _operations.Return(state);
-        }
-    }
-
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask FlushAsync(SnsOperationState state, Endpoint endpoint, int offset, Activity? activity, CancellationToken cancellationToken)
-    {
-        Enrich(activity, state.Batch.TopicArn, null);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        endpoint.Tracing?.RecordNativeSend(state.Batch.PublishBatchRequestEntries.Count);
-        var duration = endpoint.Tracing?.StartNativeSend() ?? default;
-        var failed = true;
-
-        try
-        {
-            var response = await _client.PublishBatchAsync(state.Batch, cancellationToken).ConfigureAwait(false);
-            Enrich(activity, state.Batch.TopicArn, response.ResponseMetadata?.RequestId);
-
-            if (response.Failed is { Count: > 0 })
-            {
-                throw new AmazonSnsBatchException(response, offset);
-            }
-
-            failed = false;
-        }
-        catch (AmazonSimpleNotificationServiceException error)
-        {
-            Enrich(activity, state.Batch.TopicArn, error.RequestId);
-            throw;
-        }
-        finally
-        {
-            duration.Complete(failed);
         }
     }
 

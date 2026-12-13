@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
 using Amazon.Runtime;
@@ -16,6 +17,25 @@ namespace Relayer.Tests;
 
 public sealed class SqsReceiveTests
 {
+    [Test]
+    public async Task Delivery_releases_oversized_storage_and_encodes_multibyte_bodies_after_reuse()
+    {
+        using var client = new ReceiveClient();
+        using var delivery = new SqsDelivery(client, "url");
+        delivery.Prepare(Message("small", 1), 0, null);
+        delivery.Clear();
+
+        var large = new string('界', 32 * 1024);
+        delivery.Prepare(Message(large, 1), 0, null);
+        await Assert.That(Encoding.UTF8.GetString(delivery.Body.Span)).IsEqualTo(large);
+        delivery.Clear();
+
+        delivery.Prepare(Message("🚚é", 1), 0, null);
+        await Assert.That(Encoding.UTF8.GetString(delivery.Body.Span)).IsEqualTo("🚚é");
+        MemoryMarshal.TryGetArray(delivery.Body, out var storage);
+        await Assert.That(storage.Array!.Length).IsLessThanOrEqualTo(64 * 1024);
+    }
+
     [Test]
     public async Task Binding_reuses_body_and_native_objects_and_combines_copy_and_receive_counts()
     {

@@ -41,7 +41,8 @@ internal sealed class SnsSendState
     {
         Request.TopicArn = topicArn;
         // SNS has a native text body. Reject invalid UTF-8 rather than silently replacing serializer bytes.
-        Request.Message = s_utf8.GetString(outgoing.Body.Span);
+        var decoded = s_utf8.GetString(outgoing.Body.Span);
+        Request.Message = decoded;
         var groupId = outgoing.OrderingKey?.ToString();
 
         if (groupId is not null)
@@ -96,7 +97,7 @@ internal sealed class SnsSendState
             Request.MessageGroupId = groupId;
         }
 
-        if (outgoing.DeliverAt > DateTimeOffset.UtcNow)
+        if (outgoing.DeliverAt is { } deliverAt && deliverAt > DateTimeOffset.UtcNow)
         {
             throw new NotSupportedException("SNS has no native delivery timer. Use the durable outbox for scheduling.");
         }
@@ -111,12 +112,13 @@ internal sealed class SnsSendState
             throw new InvalidOperationException("SNS topic routes require a plain message; TargetArn, PhoneNumber and MessageStructure are unsupported.");
         }
 
-        var size = s_utf8.GetByteCount(Request.Message);
+        var size = ReferenceEquals(Request.Message, decoded) ? outgoing.Body.Length : s_utf8.GetByteCount(Request.Message);
 
         foreach (var attribute in _attributes)
         {
             var value = attribute.Value;
-            size = checked(size + s_utf8.GetByteCount(attribute.Key) + s_utf8.GetByteCount(value.DataType));
+            var typeBytes = ReferenceEquals(value.DataType, "String") ? "String"u8.Length : s_utf8.GetByteCount(value.DataType);
+            size = checked(size + s_utf8.GetByteCount(attribute.Key) + typeBytes);
 
             if (value.StringValue is { } text)
             {
@@ -170,7 +172,6 @@ internal sealed class SnsSendState
 internal sealed class SnsOperationState
 {
     internal readonly SnsSendState[] Messages = new SnsSendState[10];
-    internal readonly string[] Ids = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     internal readonly PublishBatchRequest Batch = new() { PublishBatchRequestEntries = new(10) };
     internal int Used;
 
@@ -178,8 +179,16 @@ internal sealed class SnsOperationState
     {
         for (var i = 0; i < Messages.Length; i++)
         {
-            Messages[i] = new(i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Messages[i] = new(AwsBatch.EntryId(i));
         }
+    }
+
+    internal void AddEntry(int index)
+    {
+        var message = Messages[index];
+        message.CopyToEntry();
+        message.Entry.Id = AwsBatch.EntryId(index);
+        Batch.PublishBatchRequestEntries.Add(message.Entry);
     }
 
     internal void Clear()
