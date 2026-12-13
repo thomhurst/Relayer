@@ -71,6 +71,17 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Standalone_harness_requires_registration_for_typed_queries_and_waits_with_empty_history()
+    {
+        var harness = new RelayerHarness();
+
+        await Assert.That(() => harness.GetConsumed<Probe>()).Throws<InvalidOperationException>()
+            .WithMessageContaining("AddRelayerHarness");
+        await Assert.That(() => harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit))
+            .Throws<InvalidOperationException>().WithMessageContaining("AddRelayerHarness");
+    }
+
+    [Test]
     public async Task Typed_logical_reads_distinguish_payloads_and_tombstones_with_the_same_identity()
     {
         await using var provider = CreateTombstoneProvider(logicalOnly: true);
