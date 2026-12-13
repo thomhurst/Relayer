@@ -239,21 +239,23 @@ public class SenderTests
     public async Task Middleware_runs_in_registration_order_and_can_change_options()
     {
         var calls = new List<string>();
-        var transport = new RecordingTransport("events");
+        var transport = new RecordingTransport("events", calls);
         var services = Services(transport);
-        services.AddSingleton<ISendMiddleware>(new RecordingMiddleware("one", calls));
-        services.AddSingleton<ISendMiddleware>(new RecordingMiddleware("two", calls));
+        services.AddSingleton(calls);
         services.AddRelayer(builder =>
         {
             builder.AddMessageTypesFromThisAssembly();
             builder.DeclareRoute<OrderPlaced>("events", "orders");
+            builder.UseSendMiddleware<FirstMiddleware>()
+                .UseSendMiddleware<SecondMiddleware>();
         });
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         using var scope = provider.CreateScope();
+
         await scope.ServiceProvider.GetRequiredService<ISender>().SendAsync(new OrderPlaced(Guid.NewGuid()));
 
-        await Assert.That(calls).IsEquivalentTo(new[] { "one-before", "two-before", "two-after", "one-after" });
-        await Assert.That(string.Join(",", calls)).IsEqualTo("one-before,two-before,two-after,one-after");
+        await Assert.That(string.Join(",", calls)).IsEqualTo("one-before,two-before,transport,two-after,one-after");
+        await Assert.That(transport.Count).IsEqualTo(1);
         await Assert.That(transport.Headers["middleware"]).IsEqualTo("two");
     }
 
@@ -1416,7 +1418,7 @@ public class SenderTests
         }
     }
 
-    private sealed class RecordingTransport(string name) : ITransport
+    private sealed class RecordingTransport(string name, List<string>? calls = null) : ITransport
     {
         public string Name => name;
 
@@ -1518,6 +1520,7 @@ public class SenderTests
 
         public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
         {
+            calls?.Add("transport");
             ObservedToken = cancellationToken;
             Entered.TrySetResult();
 
@@ -1647,7 +1650,11 @@ public class SenderTests
         }
     }
 
-    private sealed class RecordingMiddleware(string name, List<string> calls) : ISendMiddleware
+    private sealed class FirstMiddleware(List<string> calls) : RecordingMiddleware("one", calls);
+
+    private sealed class SecondMiddleware(List<string> calls) : RecordingMiddleware("two", calls);
+
+    private abstract class RecordingMiddleware(string name, List<string> calls) : ISendMiddleware
     {
         public async ValueTask InvokeAsync(SendContext context, SendDelegate next)
         {
