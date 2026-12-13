@@ -1754,6 +1754,42 @@ public class HarnessTests
         await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
     }
 
+    [Test]
+    public async Task Wait_for_consumed_reports_deserialization_failures_only_to_the_waiter()
+    {
+        var error = new InvalidOperationException("harness read");
+        var control = new ProbeControl
+        {
+            Handle = (_, context) =>
+            {
+                // The handler already has the decoded message. Fail only the next read of its recorded body.
+                var serializer = (MarkedSerializer)context.Services.GetMessageSerializer("first");
+                serializer.NextReadError = error;
+                return default;
+            }
+        };
+        await using var fixture = await Fixture.Start(control, serializerMarker: 11);
+        var predicateCalled = false;
+        var consumed = fixture.Harness.WaitForConsumedAsync<Probe>(_ =>
+        {
+            predicateCalled = true;
+            return true;
+        });
+
+        await fixture.Send(new Probe(1));
+        await fixture.Idle();
+
+        var thrown = await Assert.That(async () => await consumed.WaitAsync(s_limit)).Throws<InvalidOperationException>();
+        await Assert.That(thrown).IsSameReferenceAs(error);
+        await Assert.That(predicateCalled).IsFalse();
+        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
+        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
+        await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(0);
+
+        var recorded = await fixture.Harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit);
+        await Assert.That(recorded.Value).IsEqualTo(1);
+    }
+
     private sealed class TestOutbox : IOutboxEnlistment
     {
         public bool IsActive => true;
@@ -1944,6 +1980,11 @@ public class HarnessTests
     {
         public string ContentType => inner.ContentType;
 
+        public Exception? NextReadError
+        {
+            get; set;
+        }
+
         public int Reads
         {
             get; private set;
@@ -1961,6 +2002,12 @@ public class HarnessTests
             if (source.FirstSpan[0] != marker)
             {
                 throw new InvalidOperationException("Wrong provider's serializer.");
+            }
+
+            if (NextReadError is { } error)
+            {
+                NextReadError = null;
+                throw error;
             }
 
             Reads++;
