@@ -25,6 +25,45 @@ internal partial class CustomJsonContext : JsonSerializerContext;
 public class JsonSerializerTests
 {
     [Test]
+    public async Task Json_overloads_reject_a_null_builder()
+    {
+        IRelayerBuilder builder = null!;
+        var context = CustomJsonContext.Default;
+        var error = Assert.Throws<ArgumentNullException>(() => builder.UseJsonSerializer(context));
+        var rootsError = Assert.Throws<ArgumentNullException>(() => builder.UseJsonSerializer(context, [typeof(JsonOrder)]));
+
+        await Assert.That(error!.ParamName).IsEqualTo("builder");
+        await Assert.That(rootsError!.ParamName).IsEqualTo("builder");
+    }
+
+    [Test]
+    public async Task Rejected_json_registrations_leave_the_builder_available_for_a_custom_context()
+    {
+        ArgumentNullException? contextError = null;
+        ArgumentNullException? scopedContextError = null;
+        ArgumentNullException? rootsError = null;
+
+        var services = new ServiceCollection().AddRelayer(builder =>
+        {
+            builder.AddOrdersContracts();
+            contextError = Assert.Throws<ArgumentNullException>(() => builder.UseJsonSerializer(null!));
+            scopedContextError = Assert.Throws<ArgumentNullException>(() =>
+                builder.UseJsonSerializer(null!, [typeof(Relayer.TestContracts.Orders.Order)]));
+            rootsError = Assert.Throws<ArgumentNullException>(() => builder.UseJsonSerializer(CustomJsonContext.Default, null!));
+            builder.UseJsonSerializer(CustomJsonContext.Default);
+        });
+
+        await Assert.That(contextError!.ParamName).IsEqualTo("context");
+        await Assert.That(scopedContextError!.ParamName).IsEqualTo("context");
+        await Assert.That(rootsError!.ParamName).IsEqualTo("messageRoots");
+
+        using var provider = services.BuildServiceProvider();
+        var buffer = new ArrayBufferWriter<byte>();
+        provider.GetRequiredService<IMessageSerializer>().Serialize(new Relayer.TestContracts.Orders.Order(42), buffer);
+        await Assert.That(Encoding.UTF8.GetString(buffer.WrittenSpan)).IsEqualTo("""{"message_id":42}""");
+    }
+
+    [Test]
     public async Task Composed_writers_reuse_their_own_context_options()
     {
         using var camel = CreateProvider(new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });

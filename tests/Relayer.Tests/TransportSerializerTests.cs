@@ -12,6 +12,49 @@ namespace Relayer.Tests;
 public class TransportSerializerTests
 {
     [Test]
+    public async Task Serializer_extensions_reject_a_null_transport_builder()
+    {
+        TransportBuilder<InMemoryTransportOptions, InMemoryConsumerOptions> builder = null!;
+        var factoryError = Assert.Throws<ArgumentNullException>(() => builder.UseSerializer(_ => new PreparedSerializer()));
+        var resolverError = Assert.Throws<ArgumentNullException>(() =>
+            builder.UseSerializerFromServices(provider => provider.GetRequiredService<PreparedSerializer>()));
+
+        await Assert.That(factoryError!.ParamName).IsEqualTo("builder");
+        await Assert.That(resolverError!.ParamName).IsEqualTo("builder");
+    }
+
+    [Test]
+    public async Task Null_callbacks_leave_each_transport_available_for_serializer_selection()
+    {
+        var created = new PreparedSerializer();
+        var singleton = new PreparedSerializer();
+        var services = new ServiceCollection();
+        services.AddSingleton(singleton);
+        ArgumentNullException? factoryError = null;
+        ArgumentNullException? resolverError = null;
+
+        services.AddRelayer(builder =>
+        {
+            builder.InMemory("created", transport =>
+            {
+                factoryError = Assert.Throws<ArgumentNullException>(() => transport.UseSerializer(null!));
+                transport.UseSerializer(_ => created);
+            });
+            builder.InMemory("singleton", transport =>
+            {
+                resolverError = Assert.Throws<ArgumentNullException>(() => transport.UseSerializerFromServices(null!));
+                transport.UseSerializerFromServices(provider => provider.GetRequiredService<PreparedSerializer>());
+            });
+        });
+
+        await Assert.That(factoryError!.ParamName).IsEqualTo("factory");
+        await Assert.That(resolverError!.ParamName).IsEqualTo("resolve");
+        await using var provider = services.BuildServiceProvider();
+        await Assert.That(provider.GetMessageSerializer("created")).IsSameReferenceAs(created);
+        await Assert.That(provider.GetMessageSerializer("singleton")).IsSameReferenceAs(singleton);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Application_keyed_serializers_are_independent_of_transport_overrides(bool useWildcard)
