@@ -12,6 +12,76 @@ namespace Relayer.Tests;
 public class ServiceBusSendAllocationTests
 {
     [Test]
+    public async Task Reset_and_missing_header_reads_leave_absent_sections_absent()
+    {
+        var state = new ServiceBusSendState();
+        state.Prepare(new("orders", default, new KeyValuePair<string, WireString>[] { new("custom", new("value")) }), [], []);
+        state.Clear();
+        var raw = state.Message.GetRawAmqpMessage();
+        await Assert.That(raw.ApplicationProperties.Count).IsEqualTo(0);
+        await Assert.That(raw.HasSection(AmqpMessageSection.Properties)).IsFalse();
+
+        var empty = new ServiceBusSendState();
+        empty.Clear();
+        raw = empty.Message.GetRawAmqpMessage();
+        var received = ServiceBusReceivedMessage.FromAmqpMessage(raw, new BinaryData(Guid.NewGuid().ToByteArray()));
+        await Assert.That(ServiceBusMessageBinding.TryGetHeader(received, "content-type", out _)).IsFalse();
+        await Assert.That(ServiceBusMessageBinding.TryGetHeader(received, "missing", out _)).IsFalse();
+
+        foreach (var section in Enum.GetValues<AmqpMessageSection>())
+        {
+            if (section != AmqpMessageSection.Body)
+            {
+                await Assert.That(raw.HasSection(section)).IsFalse();
+            }
+        }
+    }
+
+    [Test]
+    public async Task Durable_headers_reuse_invariant_text_without_borrowing_row_memory()
+    {
+        var state = new ServiceBusSendState();
+        var buffer = new ArrayBufferWriter<byte>();
+        KeyValuePair<string, WireString>[] entries = [];
+        string[] names = ["cloudEvents:type", "cloudEvents:source", "cloudEvents:specversion", "content-type"];
+        string[] values = ["order;v=1", "/caf\u00e9", "1.0", "application/json"];
+        string[] previous = new string[4];
+
+        for (var row = 0; row < 3; row++)
+        {
+            buffer.Clear();
+            var dynamicValue = $"row-{row}";
+            var headers = names.Select((name, i) => new KeyValuePair<string, WireString>(name,
+                new(row == 1 ? dynamicValue : values[i]))).ToList();
+            headers.Add(new("cloudEvents:id", new(dynamicValue)));
+            headers.Add(new("custom", new(dynamicValue)));
+            DurableOutboxHeaderCodec.Write(buffer, headers.ToArray());
+            state.Prepare(new("orders", default, DurableOutboxHeaderCodec.Read(buffer.WrittenMemory, ref entries)), s_subjectHeaders, s_idHeaders);
+            var message = state.Message;
+            await Assert.That(message.MessageId).IsEqualTo(dynamicValue);
+            await Assert.That(message.ApplicationProperties["custom"]).IsEqualTo(dynamicValue);
+
+            for (var i = 0; i < names.Length; i++)
+            {
+                var text = i == 3 ? message.ContentType : (string)message.ApplicationProperties[names[i]];
+                await Assert.That(text).IsEqualTo(row == 1 ? dynamicValue : values[i]);
+
+                if (row == 2)
+                {
+                    await Assert.That(text).IsSameReferenceAs(previous[i]);
+                }
+
+                if (row == 0)
+                {
+                    previous[i] = text;
+                }
+            }
+
+            state.Clear();
+        }
+    }
+
+    [Test]
     [Arguments(false, false)]
     [Arguments(false, true)]
     [Arguments(true, false)]
