@@ -399,6 +399,32 @@ public class RequestResponseTests
     }
 
     [Test]
+    [Arguments(null, "replies", "destination")]
+    [Arguments("", "replies", "destination")]
+    [Arguments(" ", "replies", "destination")]
+    [Arguments("requests", null, "replyAddress")]
+    [Arguments("requests", "", "replyAddress")]
+    [Arguments("requests", " ", "replyAddress")]
+    public async Task Invalid_required_address_fails_before_request_configuration(
+        string? destination, string? replyAddress, string parameter)
+    {
+        var configured = false;
+
+        void Register()
+        {
+            new ServiceCollection().AddRelayer(builder =>
+                builder.InMemory("local", transport => transport.Request<RpcRequest, RpcResponse>(
+                    destination!, replyAddress!, _ => configured = true)));
+        }
+
+        ArgumentException? error = destination is null || replyAddress is null
+            ? await Assert.That(Register).ThrowsExactly<ArgumentNullException>()
+            : await Assert.That(Register).ThrowsExactly<ArgumentException>();
+        await Assert.That(error!.ParamName).IsEqualTo(parameter);
+        await Assert.That(configured).IsFalse();
+    }
+
+    [Test]
     [Arguments("")]
     [Arguments(" ")]
     public async Task Blank_reply_destination_fails_registration(string destination)
