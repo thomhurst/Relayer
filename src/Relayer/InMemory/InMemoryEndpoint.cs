@@ -412,12 +412,18 @@ internal sealed class InMemoryEndpoint
 
                 if (due.TryPeek(out var message, out var at))
                 {
-                    var delay = at.Due - now;
-
-                    if (delay <= TimeSpan.Zero)
+                    if (at.Due <= now)
                     {
                         await _partitions[partition].Writer.WriteAsync(message, stop).ConfigureAwait(false);
                         due.Dequeue();
+                        continue;
+                    }
+
+                    // A schedule may have arrived after the pre-drain clock sample.
+                    var delay = at.Due - Clock.GetUtcNow();
+
+                    if (delay <= TimeSpan.Zero)
+                    {
                         continue;
                     }
 

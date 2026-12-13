@@ -1190,6 +1190,49 @@ public class InMemoryTransportTests
     }
 
     [Test]
+    public async Task Scheduler_uses_remaining_delay_for_a_send_accepted_after_the_clock_sample()
+    {
+        var clock = new InMemoryTestClock();
+        using var resume = new ManualResetEventSlim();
+        await using var transport = Transport(clock: clock);
+        var values = Channel.CreateUnbounded<int>();
+        transport.RegisterConsumer("orders", (delivery, _) =>
+        {
+            values.Writer.TryWrite(Value(delivery));
+            return new(Disposition.Complete);
+        });
+
+        var sampled = Signal();
+        clock.AfterNextUtcRead(() =>
+        {
+            sampled.SetResult();
+
+            if (!resume.Wait(s_limit))
+            {
+                throw new TimeoutException("The test did not resume the scheduler after sampling the clock.");
+            }
+        });
+
+        try
+        {
+            await transport.StartAsync(default);
+            await sampled.Task.WaitAsync(s_limit);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await Send(transport, 1, at: clock.GetUtcNow().AddMinutes(1));
+        }
+        finally
+        {
+            resume.Set();
+        }
+
+        await clock.NextTimer();
+        await Assert.That(values.Reader.TryRead(out _)).IsFalse();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await Assert.That(await Next(values)).IsEqualTo(1);
+        await transport.StopAsync(default).WaitAsync(s_limit);
+    }
+
+    [Test]
     public async Task Scheduler_delivers_when_deadline_passes_during_timer_arming()
     {
         var clock = new InMemoryTestClock();
@@ -1245,6 +1288,7 @@ public class InMemoryTransportTests
         }
 
         await transport.StopAsync(default).WaitAsync(s_limit);
+        await Assert.That(values.Reader.TryRead(out _)).IsFalse();
         await Assert.That(clock.TimersCreated).IsEqualTo(partitions);
     }
 
