@@ -1372,6 +1372,22 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Test_context_defaults_to_distinct_uuidv7_ids_attempt_one_and_empty_services()
+    {
+        var messageType = new MessageType("harness.probe", 1);
+        var first = new TestMessageContext(messageType);
+        var second = new TestMessageContext(messageType);
+
+        var firstId = Guid.Parse(first.MessageId);
+        var secondId = Guid.Parse(second.MessageId);
+        await Assert.That(firstId.Version).IsEqualTo(7);
+        await Assert.That(secondId.Version).IsEqualTo(7);
+        await Assert.That(firstId).IsNotEqualTo(secondId);
+        await Assert.That(first.Attempt).IsEqualTo(1);
+        await Assert.That(first.Services.GetService(typeof(ProbeControl))).IsNull();
+    }
+
+    [Test]
     public async Task Test_context_generates_a_message_id_for_null()
     {
         var context = new TestMessageContext(new("probe", 1), messageId: null);
