@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using Google.Api.Gax.Grpc;
 using Google.Cloud.PubSub.V1;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +13,101 @@ public class GooglePubSubSendTests
     private const string Topic = "projects/test/topics/orders";
     private const string DeadLetterTopic = "projects/test/topics/orders-dead";
     private const string SourceSubscription = "projects/test/subscriptions/orders";
+
+    [Test]
+    public async Task Reused_messages_replace_values_and_drop_changed_or_native_attributes()
+    {
+        var native = new SnapshotPublisher();
+        await using var provider = Provider(native);
+        var transport = provider.GetRequiredService<ITransport>();
+
+        static OutgoingMessage Message(string key, string value, SendOptions? options = null)
+        {
+            KeyValuePair<string, WireString>[] headers = [new(key, new(value))];
+            return new(Topic, default, headers, options: options);
+        }
+
+        await transport.SendAsync(Message("a", "first"), default);
+        await transport.SendAsync(Message("a", "second"), default);
+        await transport.SendAsync(Message("b", "third"), default);
+        var mutate = new SendOptions().GooglePubSub(static message =>
+        {
+            message.Attributes.Remove("b");
+            message.Attributes["native"] = "private";
+        });
+        await transport.SendAsync(Message("b", "fourth", mutate), default);
+        await transport.SendAsync(Message("b", "last"), default);
+        await transport.SendAsync(new(Topic, default), default);
+
+        var snapshots = native.Messages.ToArray();
+        await Assert.That(snapshots[0].Attributes["a"]).IsEqualTo("first");
+        await Assert.That(snapshots[1].Attributes["a"]).IsEqualTo("second");
+        await Assert.That(snapshots[2].Attributes.ContainsKey("a")).IsFalse();
+        await Assert.That(snapshots[2].Attributes["b"]).IsEqualTo("third");
+        await Assert.That(snapshots[3].Attributes["native"]).IsEqualTo("private");
+        await Assert.That(snapshots[4].Attributes.ContainsKey("native")).IsFalse();
+        await Assert.That(snapshots[4].Attributes["b"]).IsEqualTo("last");
+        await Assert.That(snapshots[5].Attributes.ContainsKey("b")).IsFalse();
+    }
+
+    [Test]
+    public async Task Publisher_replacing_a_key_cannot_leak_attributes_to_the_next_send()
+    {
+        var native = new SnapshotPublisher();
+        await using var provider = Provider(native);
+        var transport = provider.GetRequiredService<ITransport>();
+        KeyValuePair<string, WireString>[] headers = [new("original", new("value"))];
+        var message = new OutgoingMessage(Topic, default, headers);
+        native.Mutate = static published =>
+        {
+            published.Attributes.Remove("original");
+            published.Attributes["injected"] = "private";
+        };
+        await transport.SendAsync(message, default);
+        native.Mutate = null;
+        await transport.SendAsync(message, default);
+
+        var second = native.Messages.Last();
+        await Assert.That(second.Attributes.ContainsKey("injected")).IsFalse();
+        await Assert.That(second.Attributes["original"]).IsEqualTo("value");
+    }
+
+    [Test]
+    public async Task Batch_counts_only_attempted_publishes_once_when_preparation_fails()
+    {
+        var native = new SnapshotPublisher();
+        await using var provider = Provider(native);
+        var transport = provider.GetRequiredService<ITransport>();
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        var counts = new ConcurrentQueue<long>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter.Scope, instrumentation) && instrument.Name == "messaging.client.sent.messages")
+            {
+                owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, count, _, _) => counts.Enqueue(count));
+        listener.Start();
+
+        var reject = new SendOptions().GooglePubSub(static _ => throw new InvalidOperationException("rejected"));
+        OutgoingMessage[] messages = [new(Topic, default), new(Topic, default), new(Topic, default, options: reject)];
+        await Assert.That(async () => await transport.SendBatchAsync(messages, default)).Throws<InvalidOperationException>();
+        await Assert.That(counts.ToArray()).IsEquivalentTo(new long[] { 2 });
+        await Assert.That(native.Messages.Count).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task Unknown_later_topic_rejects_entire_mixed_batch()
+    {
+        var native = new SnapshotPublisher();
+        await using var provider = Provider(native);
+        var transport = provider.GetRequiredService<ITransport>();
+        OutgoingMessage[] messages = [new(Topic, default), new(DeadLetterTopic, default), new("unknown", default)];
+        await Assert.That(async () => await transport.SendBatchAsync(messages, default)).Throws<InvalidOperationException>();
+        await Assert.That(native.Messages.IsEmpty).IsTrue();
+    }
 
     [Test]
     public async Task Cancellation_after_admission_keeps_borrowed_storage_until_native_completion()
@@ -387,6 +483,23 @@ public class GooglePubSubSendTests
             configure?.Invoke(transport);
         }));
         return services.BuildServiceProvider();
+    }
+
+    private sealed class SnapshotPublisher : PublisherServiceApiClient
+    {
+        internal readonly ConcurrentQueue<PubsubMessage> Messages = new();
+        internal Action<PubsubMessage>? Mutate;
+
+        public override Task<PublishResponse> PublishAsync(PublishRequest request, CallSettings? callSettings = null)
+        {
+            var message = request.Messages.Single();
+            Mutate?.Invoke(message);
+            Messages.Enqueue(message.Clone());
+            return Task.FromResult(new PublishResponse
+            {
+                MessageIds = { "id" }
+            });
+        }
     }
 
     private sealed class GatedPublisher : PublisherServiceApiClient
