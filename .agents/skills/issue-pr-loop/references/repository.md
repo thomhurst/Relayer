@@ -1,5 +1,7 @@
 # Relayer
 
+Under the PR lock run `pwsh scripts/Read-PrFeedback.ps1 -Pr <N>` for paginated review bodies, inline comments, PR conversation, thread state and the head. A failed read leaves inspection incomplete. Read every finding and apply this repository’s reviewer, evidence and disposition rules. A snapshot identifies feedback and conveys no approval.
+
 Read [AGENTS.md](../../../../AGENTS.md) for validation, public contracts, and performance acceptance. It owns the zero-allocation pipeline rules, the AOT and dependency policy, and the benchmark rules; review/simplification must preserve them. [docs/design.md](../../../../docs/design.md) and [docs/decisions.md](../../../../docs/decisions.md) are the specification: an issue that conflicts with a recorded decision either follows the decision or updates the record in the same PR.
 
 - Issues carry `phase-*` and `area: *` labels. Within a priority, prefer the earliest phase: later phases build on the core.
