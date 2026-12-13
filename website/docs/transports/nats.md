@@ -57,7 +57,7 @@ Relayer builds every receive pipeline before registering the named transport's w
 
 ## Delivery and failure boundaries
 
-Sends await native JetStream publication acknowledgements. Borrowed payload/header storage remains owned by the caller until completion. `SendBatchAsync` performs individual confirmed publications in input order; it is not an atomic broker batch.
+Sends await native JetStream publication acknowledgements. Borrowed payload/header storage remains owned by the caller until completion. `SendBatchAsync` starts individual confirmed publications in input order. For one subject, it pipelines up to 64 publications at a time. Mixed subjects send sequentially. A batch is not atomic. After a failure or cancellation, Relayer waits for all started publications before returning. Later messages in the same window may succeed even if an earlier send fails. Allow for duplicates on retry.
 
 When tracing is enabled, a batch for one subject emits a logical send span with the batch count and links to each message's creation context. A batch across subjects emits per-message send spans. See [send tracing](../guides/sending.md#send-tracing).
 

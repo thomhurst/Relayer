@@ -27,6 +27,12 @@ public class NatsBatchSendBenchmarks
         get; set;
     }
 
+    [Params(8, 64)]
+    public int BatchSize
+    {
+        get; set;
+    }
+
     [GlobalSetup]
     public async Task Setup()
     {
@@ -52,7 +58,7 @@ public class NatsBatchSendBenchmarks
         }, definition, _tracing);
         await _transport.StartAsync(default);
         var message = new OutgoingMessage(_subject, "payload"u8.ToArray());
-        _messages = new OutgoingMessage[8];
+        _messages = new OutgoingMessage[BatchSize];
         Array.Fill(_messages, message);
 
         if (RecordSpans)
@@ -66,7 +72,7 @@ public class NatsBatchSendBenchmarks
         }
     }
 
-    [Benchmark(Baseline = true)]
+    [Benchmark]
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask NativeConfirmedPublications()
@@ -75,6 +81,32 @@ public class NatsBatchSendBenchmarks
         {
             var ack = await _jetStream.PublishAsync(message.Destination, message.Body, NatsRawSerializer<ReadOnlyMemory<byte>>.Default);
             ack.EnsureSuccess();
+        }
+    }
+
+    [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask NativePipelinedPublications()
+    {
+        var pending = System.Buffers.ArrayPool<ValueTask<PubAckResponse>>.Shared.Rent(_messages.Length);
+
+        try
+        {
+            for (var i = 0; i < _messages.Length; i++)
+            {
+                var message = _messages[i];
+                pending[i] = _jetStream.PublishAsync(message.Destination, message.Body, NatsRawSerializer<ReadOnlyMemory<byte>>.Default);
+            }
+
+            for (var i = 0; i < _messages.Length; i++)
+            {
+                (await pending[i]).EnsureSuccess();
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<ValueTask<PubAckResponse>>.Shared.Return(pending, clearArray: true);
         }
     }
 

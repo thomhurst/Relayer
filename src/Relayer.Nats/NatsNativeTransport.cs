@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -21,7 +22,8 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
     private bool _disposed;
     private bool _started;
     private bool _stopping;
-    private static readonly TransportCapabilities s_capabilities = new();
+    private const int PublishWindow = 64;
+    private static readonly TransportCapabilities s_capabilities = new() { MaxBatchSize = PublishWindow };
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
     private readonly FrozenSet<(string Stream, string Name)> _declaredConsumers;
     private readonly MessageTracing _tracing;
@@ -376,6 +378,11 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     private ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken token)
     {
+        return SendCoreAsync(EndpointFor(message.Destination), message, token);
+    }
+
+    private ValueTask SendCoreAsync(Endpoint endpoint, OutgoingMessage message, CancellationToken token)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
         token.ThrowIfCancellationRequested();
 
@@ -385,22 +392,14 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         }
 
         var context = _context ?? throw new InvalidOperationException("Start the NATS transport before sending.");
-        var endpoint = EndpointFor(message.Destination);
         var operation = endpoint.Rent();
         var headers = operation.Headers;
 
         try
         {
-            foreach (var header in message.Headers.Span)
-            {
-                headers[header.Key] = header.Value.ToString();
-            }
-
-            message.ApplyNative(headers);
+            headers.Prepare(message);
             token.ThrowIfCancellationRequested();
             endpoint.Tracing.RecordNativeSend();
-            headers.TryGetValue("traceparent", out headers.TraceParent);
-            headers.TryGetValue("tracestate", out headers.TraceState);
             return operation.Publish(context, message, _publishOptions, token, endpoint.Tracing.StartNativeSend());
         }
         catch
@@ -418,7 +417,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         ObjectDisposedException.ThrowIf(_disposed, this);
         token.ThrowIfCancellationRequested();
 
-        if (!messages.IsEmpty && _tracing.Source.HasListeners() && HasSingleSubject(messages.Span))
+        if (!messages.IsEmpty && HasSingleSubject(messages.Span))
         {
             await EndpointFor(messages.Span[0].Destination).Tracing.SendBatchAsync(messages, token).ConfigureAwait(false);
             return;
@@ -449,9 +448,60 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken token)
     {
-        for (var i = 0; i < messages.Length; i++)
+        if (messages.IsEmpty)
         {
-            await SendCoreAsync(messages.Span[i], token).ConfigureAwait(false);
+            return;
+        }
+
+        var endpoint = EndpointFor(messages.Span[0].Destination);
+        var pending = ArrayPool<ValueTask>.Shared.Rent(Math.Min(messages.Length, PublishWindow));
+
+        try
+        {
+            while (!messages.IsEmpty)
+            {
+                var size = Math.Min(messages.Length, PublishWindow);
+                var started = 0;
+                Exception? failure = null;
+
+                try
+                {
+                    // Keep PublishAsync's native retries and request mode. PublishConcurrentAsync
+                    // bypasses both in NATS.Net 3.4.1.
+                    for (; started < size; started++)
+                    {
+                        pending[started] = SendCoreAsync(endpoint, messages.Span[started], token);
+                    }
+                }
+                catch (Exception error)
+                {
+                    failure = error;
+                }
+
+                // Even a throwing native callback cannot release another send's borrowed memory.
+                for (var i = 0; i < started; i++)
+                {
+                    try
+                    {
+                        await pending[i].ConfigureAwait(false);
+                    }
+                    catch (Exception error)
+                    {
+                        failure ??= error;
+                    }
+                }
+
+                if (failure is not null)
+                {
+                    ExceptionDispatchInfo.Capture(failure).Throw();
+                }
+
+                messages = messages[size..];
+            }
+        }
+        finally
+        {
+            ArrayPool<ValueTask>.Shared.Return(pending, clearArray: true);
         }
     }
 
@@ -466,18 +516,13 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     internal sealed class Endpoint
     {
-        private readonly NatsSendOperation?[] _operations = new NatsSendOperation?[64];
+        private readonly SlotPool<NatsSendOperation> _operations = new(capacity: PublishWindow);
         private readonly bool _caseSensitive;
 
         internal Endpoint(SendTracing tracing, bool caseSensitive)
         {
             Tracing = tracing;
             _caseSensitive = caseSensitive;
-
-            for (var i = 0; i < _operations.Length; i++)
-            {
-                _operations[i] = new(this, caseSensitive);
-            }
         }
 
         internal SendTracing Tracing
@@ -487,26 +532,12 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
         internal NatsSendOperation Rent()
         {
-            for (var i = 0; i < _operations.Length; i++)
-            {
-                if (Interlocked.Exchange(ref _operations[i], null) is { } operation)
-                {
-                    return operation;
-                }
-            }
-
-            return new(this, _caseSensitive);
+            return _operations.TryRent() ?? new(this, _caseSensitive);
         }
 
         internal void Return(NatsSendOperation operation)
         {
-            for (var i = 0; i < _operations.Length; i++)
-            {
-                if (Interlocked.CompareExchange(ref _operations[i], operation, null) is null)
-                {
-                    return;
-                }
-            }
+            _operations.TryReturn(operation);
         }
     }
 }

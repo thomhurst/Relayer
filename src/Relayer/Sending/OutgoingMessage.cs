@@ -14,6 +14,8 @@ public readonly struct OutgoingMessage
 {
     private readonly SendOptions? _options;
 
+    internal bool HasNativeConfigurators => _options is { HasNativeConfigurators: true };
+
     internal bool TracingStarted
     {
         get; private init;
@@ -178,7 +180,7 @@ public readonly struct OutgoingMessage
             throw new InvalidOperationException("Native tombstones cannot yet be persisted in the outbox. Use SendWithoutOutboxAsync.");
         }
 
-        if (_options is { HasNativeConfigurators: true })
+        if (HasNativeConfigurators)
         {
             throw new InvalidOperationException(
                 "Native configurators cannot be persisted in the outbox. " +

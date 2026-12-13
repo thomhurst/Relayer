@@ -64,6 +64,8 @@ public class NatsConfigurationTests
         var transport = provider.GetRequiredService<ITransport>();
         await Assert.That(async () => await transport.SendAsync(new("orders", default), default)).Throws<InvalidOperationException>();
         await transport.SendBatchAsync(ReadOnlyMemory<OutgoingMessage>.Empty, default);
+        var tracing = ((ITransportSendTracing)transport).GetSendTracing("orders")!;
+        await tracing.SendBatchAsync(ReadOnlyMemory<OutgoingMessage>.Empty);
         var consumers = new ServiceCollection();
         consumers.AddRelayer(builder => builder.Nats("nats", nats => nats.Consume("orders", consumer => consumer.Handler<SampleHandler>())));
         await using var consumerProvider = consumers.BuildServiceProvider();

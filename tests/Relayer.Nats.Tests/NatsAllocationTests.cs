@@ -1,11 +1,42 @@
 using System.Buffers;
 using System.Text;
 using NATS.Client.Core;
+using Relayer.Transports;
 
 namespace Relayer.Nats.Tests;
 
 public class NatsAllocationTests
 {
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Preparation_respects_native_casing_callbacks_and_reuse(bool caseSensitive)
+    {
+        var headers = new NatsPublishHeaders(caseSensitive);
+        var context = new NatsMsgContext("orders", headers: headers);
+        var writer = new ArrayBufferWriter<byte>();
+        KeyValuePair<string, WireString>[] stored = [new("TraceParent", new WireString("stored"u8.ToArray()))];
+        headers.Prepare(new OutgoingMessage("orders", default, stored));
+        headers["traceparent"] = "injected";
+        headers.Serialize(writer, default, context);
+        await Assert.That(headers["TraceParent"].ToString()).IsEqualTo("stored");
+        await Assert.That(headers.ContainsKey("traceparent")).IsEqualTo(!caseSensitive);
+
+        headers.Reset();
+        var options = new SendOptions();
+        options.Nats(native => native["tracestate"] = "callback");
+        headers.Prepare(new OutgoingMessage("orders", default, options: options));
+        headers["tracestate"] = "injected";
+        headers.Serialize(writer, default, context);
+        await Assert.That(headers["tracestate"].ToString()).IsEqualTo("callback");
+
+        headers.Reset();
+        headers.Prepare(new OutgoingMessage("orders", default));
+        headers["traceparent"] = "injected";
+        headers.Serialize(writer, default, context);
+        await Assert.That(headers.Count).IsEqualTo(0);
+    }
+
     [Test]
     [Arguments("Nats-Msg-Id")]
     [Arguments("Nats-Rollup")]
