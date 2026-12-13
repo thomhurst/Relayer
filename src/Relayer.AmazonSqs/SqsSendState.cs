@@ -41,7 +41,8 @@ internal sealed class SqsSendState
     {
         Request.QueueUrl = queueUrl;
         // SQS has a native text body. Reject invalid UTF-8 rather than silently replacing serializer bytes.
-        Request.MessageBody = s_utf8.GetString(outgoing.Body.Span);
+        var decoded = s_utf8.GetString(outgoing.Body.Span);
+        Request.MessageBody = decoded;
         var groupId = outgoing.OrderingKey?.ToString();
 
         if (groupId is not null)
@@ -115,12 +116,13 @@ internal sealed class SqsSendState
             throw new ArgumentOutOfRangeException(nameof(Request.DelaySeconds), "SQS DelaySeconds must be between 0 and 900.");
         }
 
-        var size = s_utf8.GetByteCount(Request.MessageBody);
+        var size = ReferenceEquals(Request.MessageBody, decoded) ? outgoing.Body.Length : s_utf8.GetByteCount(Request.MessageBody);
 
         foreach (var attribute in _attributes)
         {
             var value = attribute.Value;
-            size = checked(size + s_utf8.GetByteCount(attribute.Key) + s_utf8.GetByteCount(value.DataType));
+            var typeBytes = ReferenceEquals(value.DataType, "String") ? "String"u8.Length : s_utf8.GetByteCount(value.DataType);
+            size = checked(size + s_utf8.GetByteCount(attribute.Key) + typeBytes);
 
             if (value.StringValue is { } text)
             {
@@ -189,7 +191,6 @@ internal sealed class SqsSendState
 internal sealed class SqsOperationState
 {
     internal readonly SqsSendState[] Messages = new SqsSendState[10];
-    internal readonly string[] Ids = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     internal readonly SendMessageBatchRequest Batch = new() { Entries = new(10) };
     internal int Used;
 
@@ -197,8 +198,16 @@ internal sealed class SqsOperationState
     {
         for (var i = 0; i < Messages.Length; i++)
         {
-            Messages[i] = new(i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Messages[i] = new(AwsBatch.EntryId(i));
         }
+    }
+
+    internal void AddEntry(int index)
+    {
+        var message = Messages[index];
+        message.CopyToEntry();
+        message.Entry.Id = AwsBatch.EntryId(index);
+        Batch.Entries.Add(message.Entry);
     }
 
     internal void Clear()

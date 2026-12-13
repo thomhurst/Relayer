@@ -14,6 +14,27 @@ namespace Relayer.Tests;
 public class SqsSendTests
 {
     [Test]
+    public async Task Size_uses_utf8_bytes_of_the_final_native_body_and_attributes()
+    {
+        var state = new SqsSendState("0");
+        var body = "🚚é"u8.ToArray();
+        await Assert.That(state.Prepare(new("orders", body), "target", false)).IsEqualTo(body.Length);
+        state.Clear();
+
+        var options = new SendOptions().AmazonSqs(request =>
+        {
+            request.MessageBody = "界";
+            request.MessageAttributes["key"] = new()
+            {
+                DataType = "String.custom",
+                StringValue = "é"
+            };
+        });
+        var size = state.Prepare(new("orders", body, options: options), "target", false);
+        await Assert.That(size).IsEqualTo("界keyString.customé"u8.Length);
+    }
+
+    [Test]
     public async Task Native_receipts_index_completed_groups_and_chunks_in_the_original_batch()
     {
         using var client = new SqsTestClient { FailBatch = true, FailBatchOnCall = 3 };

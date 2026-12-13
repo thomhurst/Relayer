@@ -17,6 +17,7 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
     private readonly TimeProvider _time;
     private readonly ILogger? _logger;
+    private readonly SlotPool<SqsSendState> _singles = new(pageSize: 32, capacity: 256);
     private readonly SqsOperationPool _operations = new();
     private int _disposed;
 
@@ -305,15 +306,17 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken cancellationToken)
     {
-        var endpoint = Validate(message, cancellationToken);
-        var state = _operations.Rent();
-        state.Used = 1;
+        Check(cancellationToken);
+        var endpoint = GetEndpoint(message.Destination);
+        var url = GetResolvedUrl(endpoint, message.Destination);
+        ValidateMessage(message, endpoint);
+        var state = _singles.TryRent() ?? new SqsSendState("0");
         var activity = message.SendActivity;
-        Enrich(activity, endpoint.Url!, null);
+        Enrich(activity, url, null);
 
         try
         {
-            var size = state.Messages[0].Prepare(message, endpoint.Url!, endpoint.Fifo, endpoint.IdentityHeader, _time);
+            var size = state.Prepare(message, url, endpoint.Fifo, endpoint.IdentityHeader, _time);
             ValidateSize(endpoint, size);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -323,9 +326,9 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
 
             try
             {
-                var response = await _client.SendMessageAsync(state.Messages[0].Request, cancellationToken).ConfigureAwait(false);
+                var response = await _client.SendMessageAsync(state.Request, cancellationToken).ConfigureAwait(false);
                 failed = false;
-                Enrich(activity, endpoint.Url!, response.ResponseMetadata?.RequestId);
+                Enrich(activity, url, response.ResponseMetadata?.RequestId);
             }
             finally
             {
@@ -334,45 +337,59 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         }
         catch (AmazonSQSException error)
         {
-            Enrich(activity, endpoint.Url!, error.RequestId);
+            Enrich(activity, url, error.RequestId);
             throw;
         }
         finally
         {
-            _operations.Return(state);
+            state.Clear();
+            _singles.TryReturn(state);
         }
+    }
+
+    public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    {
+        try
+        {
+            Check(cancellationToken);
+
+            if (messages.IsEmpty)
+            {
+                return default;
+            }
+
+            var end = AwsBatch.GroupEnd(messages.Span, 0);
+            return end == messages.Length
+                ? SendGroupAsync(messages, cancellationToken)
+                : SendGroupsAsync(messages, end, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return ValueTask.FromException(error);
+        }
+    }
+
+    private ValueTask SendGroupAsync(ReadOnlyMemory<OutgoingMessage> group, CancellationToken cancellationToken)
+    {
+        var tracing = GetEndpoint(group.Span[0].Destination).Tracing;
+        return tracing is null ? SendBatchCoreAsync(group, cancellationToken) : tracing.SendBatchAsync(group, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendGroupsAsync(ReadOnlyMemory<OutgoingMessage> messages, int end, CancellationToken cancellationToken)
     {
-        Check(cancellationToken);
         var start = 0;
 
-        while (start < messages.Length)
+        while (true)
         {
-            var destination = messages.Span[start].Destination;
-            var end = start + 1;
-
-            while (end < messages.Length && messages.Span[end].Destination == destination)
-            {
-                end++;
-            }
-
-            var group = messages.Slice(start, end - start);
-            var tracing = GetEndpoint(destination).Tracing;
-
             try
             {
-                if (tracing is null)
-                {
-                    await SendBatchCoreAsync(group, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await tracing.SendBatchAsync(group, cancellationToken).ConfigureAwait(false);
-                }
+                await SendGroupAsync(messages.Slice(start, end - start), cancellationToken).ConfigureAwait(false);
             }
             catch (AmazonSqsBatchException error)
             {
@@ -380,7 +397,13 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
                 throw;
             }
 
+            if (end == messages.Length)
+            {
+                return;
+            }
+
             start = end;
+            end = AwsBatch.GroupEnd(messages.Span, start);
         }
     }
 
@@ -396,69 +419,115 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         }
 
         var endpoint = GetEndpoint(messages.Span[0].Destination);
+        var url = GetResolvedUrl(endpoint, messages.Span[0].Destination);
         var state = _operations.Rent();
         var count = 0;
         var bytes = 0;
         var batchStart = 0;
         var hasPortableTimers = false;
-        state.Batch.QueueUrl = endpoint.Url;
+        state.Batch.QueueUrl = url;
 
         try
         {
-            for (var i = 0; i < messages.Length; i++)
+            var i = 0;
+
+            while (true)
             {
-                Validate(messages.Span[i], cancellationToken);
+                var size = 0;
 
-                if (count == 10)
+                while (i < messages.Length)
                 {
-                    await FlushAsync(state, endpoint, messages, batchStart, hasPortableTimers, cancellationToken).ConfigureAwait(false);
+                    Check(cancellationToken);
+                    ValidateMessage(messages.Span[i], endpoint);
 
-                    for (var j = 0; j < count; j++)
+                    if (count == 10)
                     {
-                        state.Messages[j].Clear();
+                        break;
                     }
 
-                    state.Batch.Entries.Clear();
-                    state.Used = 0;
-                    count = bytes = 0;
-                    hasPortableTimers = false;
-                    batchStart = i;
-                }
+                    var pending = state.Messages[count];
+                    state.Used = count + 1;
+                    size = pending.Prepare(messages.Span[i], url, endpoint.Fifo, endpoint.IdentityHeader, _time);
+                    ValidateSize(endpoint, size);
 
-                var pending = state.Messages[count];
-                state.Used = count + 1;
-                var size = pending.Prepare(messages.Span[i], endpoint.Url!, endpoint.Fifo, endpoint.IdentityHeader, _time);
-                ValidateSize(endpoint, size);
-
-                if (count > 0 && bytes + size > 1_048_576)
-                {
-                    await FlushAsync(state, endpoint, messages, batchStart, hasPortableTimers, cancellationToken).ConfigureAwait(false);
-
-                    for (var j = 0; j < count; j++)
+                    if (count > 0 && bytes + size > 1_048_576)
                     {
-                        state.Messages[j].Clear();
+                        break;
                     }
 
-                    state.Batch.Entries.Clear();
-                    // Carry the already prepared request across a byte boundary without repeating its callback.
-                    (state.Messages[0], state.Messages[count]) = (pending, state.Messages[0]);
-                    state.Used = 1;
-                    count = bytes = 0;
-                    hasPortableTimers = false;
-                    batchStart = i;
+                    state.AddEntry(count++);
+                    hasPortableTimers |= messages.Span[i].DeliverAt.HasValue;
+                    bytes += size;
+                    i++;
                 }
 
-                pending.CopyToEntry();
-                pending.Entry.Id = state.Ids[count];
-                hasPortableTimers |= messages.Span[i].DeliverAt.HasValue;
-                state.Batch.Entries.Add(pending.Entry);
-                count++;
-                bytes += size;
-            }
+                var activity = messages.Span[batchStart].SendActivity;
+                Enrich(activity, state.Batch.QueueUrl, null);
 
-            if (count > 0)
-            {
-                await FlushAsync(state, endpoint, messages, batchStart, hasPortableTimers, cancellationToken).ConfigureAwait(false);
+                if (hasPortableTimers && !endpoint.Fifo)
+                {
+                    RefreshTimers(state, messages.Span[batchStart..]);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                endpoint.Tracing?.RecordNativeSend(state.Batch.Entries.Count);
+                var duration = endpoint.Tracing?.StartNativeSend() ?? default;
+                var failed = true;
+
+                try
+                {
+                    var response = await _client.SendMessageBatchAsync(state.Batch, cancellationToken).ConfigureAwait(false);
+                    Enrich(activity, state.Batch.QueueUrl, response.ResponseMetadata?.RequestId);
+
+                    if (response.Failed is { Count: > 0 })
+                    {
+                        throw new AmazonSqsBatchException(response, batchStart);
+                    }
+
+                    failed = false;
+                }
+                catch (AmazonSQSException error)
+                {
+                    Enrich(activity, state.Batch.QueueUrl, error.RequestId);
+                    throw;
+                }
+                finally
+                {
+                    duration.Complete(failed);
+                }
+
+                if (i == messages.Length)
+                {
+                    return;
+                }
+
+                for (var j = 0; j < count; j++)
+                {
+                    state.Messages[j].Clear();
+                }
+
+                state.Batch.Entries.Clear();
+                batchStart = i;
+                bytes = 0;
+                hasPortableTimers = false;
+
+                if (state.Used > count)
+                {
+                    // Carry the prepared entry across a byte boundary without repeating its callback.
+                    (state.Messages[0], state.Messages[count]) = (state.Messages[count], state.Messages[0]);
+                    state.AddEntry(0);
+                    hasPortableTimers = messages.Span[i].DeliverAt.HasValue;
+                    bytes = size;
+                    i++;
+                    count = 1;
+                }
+                else
+                {
+                    count = 0;
+                }
+
+                state.Used = count;
             }
         }
         finally
@@ -467,56 +536,18 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         }
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask FlushAsync(SqsOperationState state, Endpoint endpoint, ReadOnlyMemory<OutgoingMessage> messages,
-        int offset, bool hasPortableTimers, CancellationToken cancellationToken)
+    private void RefreshTimers(SqsOperationState state, ReadOnlySpan<OutgoingMessage> outgoing)
     {
-        var activity = messages.Span[offset].SendActivity;
-        Enrich(activity, state.Batch.QueueUrl, null);
+        // Earlier byte flushes and intervening preparation can age a prepared entry.
+        var entries = state.Batch.Entries;
+        var now = _time.GetUtcNow();
 
-        if (hasPortableTimers && !endpoint.Fifo)
+        for (var i = 0; i < entries.Count; i++)
         {
-            // Earlier byte flushes and intervening preparation can age a prepared entry.
-            var entries = state.Batch.Entries;
-            var outgoing = messages.Span.Slice(offset, entries.Count);
-            var now = _time.GetUtcNow();
-
-            for (var i = 0; i < entries.Count; i++)
+            if (outgoing[i].DeliverAt is { } deliverAt)
             {
-                if (outgoing[i].DeliverAt is { } deliverAt)
-                {
-                    entries[i].DelaySeconds = SqsSendState.CalculateDelaySeconds(deliverAt - now, fifo: false);
-                }
+                entries[i].DelaySeconds = SqsSendState.CalculateDelaySeconds(deliverAt - now, fifo: false);
             }
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        endpoint.Tracing?.RecordNativeSend(state.Batch.Entries.Count);
-        var duration = endpoint.Tracing?.StartNativeSend() ?? default;
-        var failed = true;
-
-        try
-        {
-            var response = await _client.SendMessageBatchAsync(state.Batch, cancellationToken).ConfigureAwait(false);
-            Enrich(activity, state.Batch.QueueUrl, response.ResponseMetadata?.RequestId);
-
-            if (response.Failed is { Count: > 0 })
-            {
-                throw new AmazonSqsBatchException(response, offset);
-            }
-
-            failed = false;
-        }
-        catch (AmazonSQSException error)
-        {
-            Enrich(activity, state.Batch.QueueUrl, error.RequestId);
-            throw;
-        }
-        finally
-        {
-            duration.Complete(failed);
         }
     }
 
@@ -530,16 +561,13 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         }
     }
 
-    private Endpoint Validate(OutgoingMessage message, CancellationToken cancellationToken)
+    private string GetResolvedUrl(Endpoint endpoint, string destination)
     {
-        Check(cancellationToken);
-        var endpoint = GetEndpoint(message.Destination);
+        return endpoint.Url ?? throw new InvalidOperationException($"SQS transport '{Name}': start the host or apply topology before sending to '{destination}'.");
+    }
 
-        if (endpoint.Url is null)
-        {
-            throw new InvalidOperationException($"SQS transport '{Name}': start the host or apply topology before sending to '{message.Destination}'.");
-        }
-
+    private static void ValidateMessage(OutgoingMessage message, Endpoint endpoint)
+    {
         if (message.IsTombstone)
         {
             throw new NotSupportedException("SQS does not support native tombstones.");
@@ -549,8 +577,6 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         {
             throw new NotSupportedException("SQS ordering keys require a FIFO queue.");
         }
-
-        return endpoint;
     }
 
     private static void ValidateSize(Endpoint endpoint, int size)
