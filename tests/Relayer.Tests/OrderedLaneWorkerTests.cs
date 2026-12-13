@@ -84,6 +84,49 @@ public sealed class OrderedLaneWorkerTests
     }
 
     [Test]
+    public async Task Stop_drains_both_slots_even_when_the_first_is_cancelled()
+    {
+        using var stop = new CancellationTokenSource();
+        var drain = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deadlines = new List<CancellationTokenSource>();
+        var independent = false;
+        var worker = new Worker
+        {
+            Concurrency = 2,
+            Send = lane =>
+            {
+                if (lane == 0)
+                {
+                    return ValueTask.FromCanceled<int>(new CancellationToken(true));
+                }
+
+                deadlines[0].Cancel();
+                independent = !deadlines[1].IsCancellationRequested;
+                stop.Cancel();
+                return new(drain.Task);
+            }
+        };
+        var run = OrderedLaneWorker.RunAsync(worker, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(1),
+            TimeProvider.System, stop.Token, stop.Token, scheduleTimeout: (source, _) => deadlines.Add(source));
+
+        try
+        {
+            // The first cancellation is observed synchronously before RunAsync returns.
+            await Assert.That(independent).IsTrue();
+            await Assert.That(worker.Releases).IsEqualTo(0);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            drain.SetResult(1);
+            await run;
+        }
+
+        await Assert.That(worker.Errors).IsEqualTo(0);
+        await Assert.That(worker.Releases).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task Local_stop_drains_active_batch_before_releasing_and_skips_later_lanes()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -242,6 +285,11 @@ public sealed class OrderedLaneWorkerTests
 
     private sealed class Worker : IOrderedLaneWorker
     {
+        public int Concurrency
+        {
+            get; init;
+        } = 1;
+
         public int Lanes => 2;
 
         public bool StopRequested
@@ -282,7 +330,7 @@ public sealed class OrderedLaneWorkerTests
             return ValueTask.CompletedTask;
         }
 
-        public ValueTask<int> DispatchLaneAsync(int lane, CancellationToken token)
+        public ValueTask<int> DispatchLaneAsync(int lane, int slot, CancellationToken token)
         {
             return Send(lane);
         }

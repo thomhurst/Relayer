@@ -111,7 +111,7 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
         return _coordinator.RebalanceAsync(token);
     }
 
-    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, CancellationToken token)
+    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, int slot, CancellationToken token)
     {
         return DispatchLaneAsync(lane, token);
     }

@@ -15,16 +15,16 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
     private readonly PostgreSqlOrderedDispatchOptions _options;
     private readonly TimeSpan _laneTimeout;
     private readonly PostgreSqlLaneCoordinator _coordinator;
-    private readonly PostgreSqlOrderedLane _lane;
+    private readonly PostgreSqlOutboxOptions _store;
+    private readonly DispatchSlot?[] _slots;
+    private readonly DispatchSlot _first;
     private readonly Dictionary<string, ITransport> _transports = new(StringComparer.Ordinal);
-    private readonly OutboxRecord[] _rows;
     private readonly bool[] _ready;
     private int _nextLane;
     private int _localStop;
     private readonly CancellationTokenSource _idleStop = new();
     private readonly OrderedLaneWake _wake = new();
     private readonly bool _hasLocal;
-    private readonly OrderedDispatchCapabilityCache _capabilities = new();
     private readonly ILogger<PostgreSqlOrderedDispatcher> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly RelayerInstrumentation? _instrumentation;
@@ -40,11 +40,11 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         _instrumentation = instrumentation;
         _hostLifetime = hostLifetime;
         _options = options;
-        var store = options.Validate();
+        _store = options.Validate();
         _laneTimeout = OrderedLaneWorker.HalfLeaseTimeout(options.LeaseDuration);
         _coordinator = new(source, options);
-        _lane = new(source, store, options.LeaseDuration);
-        _rows = new OutboxRecord[options.BatchSize];
+        _slots = new DispatchSlot[Math.Min(4, options.Lanes)];
+        _first = _slots[0] = new(source, _store, options);
         _ready = new bool[options.Lanes];
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -103,6 +103,8 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         }
     }
 
+    int IOrderedLaneWorker.Concurrency => _slots.Length;
+
     int IOrderedLaneWorker.Lanes => _options.Lanes;
 
     bool IOrderedLaneWorker.StopRequested => Volatile.Read(ref _localStop) != 0;
@@ -119,7 +121,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
 
     ValueTask IOrderedLaneWorker.FindReadyAsync(CancellationToken token)
     {
-        return _lane.FindReadyAsync(_coordinator.Assigned, _ready, token);
+        return _first.Commands.FindReadyAsync(_coordinator.Assigned, _ready, token);
     }
 
     ValueTask IOrderedLaneWorker.RebalanceAsync(CancellationToken token)
@@ -127,9 +129,9 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         return _coordinator.RebalanceAsync(token);
     }
 
-    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, CancellationToken token)
+    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, int slot, CancellationToken token)
     {
-        return DispatchLaneAsync(lane, token);
+        return DispatchLaneAsync(lane, token, slot: slot);
     }
 
     ValueTask IOrderedLaneWorker.ReleaseAsync(CancellationToken token)
@@ -155,7 +157,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
     {
         var started = _timeProvider.GetTimestamp();
         await _coordinator.RebalanceAsync(cancellationToken).ConfigureAwait(false);
-        await _lane.FindReadyAsync(_coordinator.Assigned, _ready, cancellationToken).ConfigureAwait(false);
+        await _first.Commands.FindReadyAsync(_coordinator.Assigned, _ready, cancellationToken).ConfigureAwait(false);
         var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         try
@@ -245,14 +247,21 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         base.Dispose();
         _idleStop.Dispose();
         _coordinator.Dispose();
-        _lane.Dispose();
+
+        foreach (var slot in _slots)
+        {
+            slot?.Commands.Dispose();
+        }
     }
 
     // One connection and lease-row transaction lock per batch. Never run concurrent sends within a lane.
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken, TimeSpan? turnAdmissionBudget = null)
+    internal async ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken, TimeSpan? turnAdmissionBudget = null, int slot = 0)
     {
+        // Catalog passes use slot zero only. Allocate extra buffers only on concurrent scans.
+        var state = _slots[slot] ??= new(_source, _store, _options);
+        var rows = state.Rows;
         var started = _timeProvider.GetTimestamp();
         // Reserve half the hard deadline for the final admitted send and its database commit.
         var admissionBudget = _options.LeaseDuration / 4;
@@ -279,7 +288,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                 return 0;
             }
 
-            count = await _lane.ReadAsync(connection, transaction, lane, _rows, cancellationToken).ConfigureAwait(false);
+            count = await state.Commands.ReadAsync(connection, transaction, lane, rows, cancellationToken).ConfigureAwait(false);
 
             for (var index = 0; index < count && Volatile.Read(ref _localStop) == 0; index++)
             {
@@ -302,7 +311,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                     }
                 }
 
-                var row = _rows[index];
+                var row = rows[index];
                 var localTransport = _transports.TryGetValue(row.TransportName, out var registered) ? PostgreSqlLocalTransport.Find(registered) : null;
                 var localAdmission = localTransport?.TryEnter(row.Message.Destination);
 
@@ -315,7 +324,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                 {
                     var claim = new OutboxClaim(row.Id, Guid.NewGuid());
 
-                    if (!await _lane.ClaimAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
+                    if (!await state.Commands.ClaimAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
                     {
                         break;
                     }
@@ -325,7 +334,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
 
                     try
                     {
-                        var prepared = Prepare(row, _transports, _capabilities);
+                        var prepared = Prepare(row, _transports, state.Capabilities);
                         _instrumentation?.RecordOutboxDispatchLag(_timeProvider.GetUtcNow() - row.CreatedAt);
 
                         if (PostgreSqlLocalTransport.Find(prepared.Transport) is { } local)
@@ -338,7 +347,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                                 // Commit the lease, the claim and earlier completions; the fenced claim settles the row afterwards.
                                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                                 _instrumentation?.AddOutboxPending(-sent);
-                                _instrumentation?.ObserveOutboxSettlements(_rows, settlementStart, sent);
+                                _instrumentation?.ObserveOutboxSettlements(rows, settlementStart, sent);
                                 settlementStart = index;
                                 committed += sent;
                                 sent = 0;
@@ -392,7 +401,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
 
                         if (action == FailureAction.Discard)
                         {
-                            if (!await _lane.CompleteAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
+                            if (!await state.Commands.CompleteAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
                             {
                                 throw new InvalidOperationException("Ordered outbox claim expired while discarding a failed send.", error);
                             }
@@ -411,9 +420,9 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                         var consumer = preparedForSend && !nativeSend ? localAdmission : null;
 
                         if (!(consumer is not null && !permanent
-                                ? await _lane.FailLocalAsync(connection!, transaction, claim, PostgreSqlDispatchFailures.Describe(error), consumer.MaxAttempts,
+                                ? await state.Commands.FailLocalAsync(connection!, transaction, claim, PostgreSqlDispatchFailures.Describe(error), consumer.MaxAttempts,
                                     consumer.RedeliveryDelay(row.Attempts + 1), cancellationToken).ConfigureAwait(false)
-                                : await _lane.FailAsync(connection!, transaction, claim, PostgreSqlDispatchFailures.Describe(error), cancellationToken, permanent, retryable: nativeSend).ConfigureAwait(false)))
+                                : await state.Commands.FailAsync(connection!, transaction, claim, PostgreSqlDispatchFailures.Describe(error), cancellationToken, permanent, retryable: nativeSend).ConfigureAwait(false)))
                         {
                             throw new InvalidOperationException("Ordered outbox claim expired while recording a dispatch failure.", error);
                         }
@@ -432,7 +441,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                     }
                     // Do not advance to another row after an uncertain completion. Rollback safely permits duplicates.
                     if (PostgreSqlLocalTransport.Find(_transports[row.TransportName]) is null &&
-                        !await _lane.CompleteAsync(connection!, transaction!, claim, cancellationToken).ConfigureAwait(false))
+                        !await state.Commands.CompleteAsync(connection!, transaction!, claim, cancellationToken).ConfigureAwait(false))
                     {
                         throw new InvalidOperationException("Ordered outbox claim expired after native send. The batch remains available for recovery.");
                     }
@@ -451,7 +460,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
             }
 
             _instrumentation?.AddOutboxPending(-sent);
-            _instrumentation?.ObserveOutboxSettlements(_rows, settlementStart, sent);
+            _instrumentation?.ObserveOutboxSettlements(rows, settlementStart, sent);
 
             if (poisoned is { } parked)
             {
@@ -464,7 +473,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         }
         finally
         {
-            Array.Clear(_rows);
+            Array.Clear(rows);
 
             if (transaction is not null)
             {
@@ -476,6 +485,13 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                 await connection.DisposeAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private sealed class DispatchSlot(NpgsqlDataSource source, PostgreSqlOutboxOptions store, PostgreSqlOrderedDispatchOptions options)
+    {
+        internal readonly PostgreSqlOrderedLane Commands = new(source, store, options.LeaseDuration);
+        internal readonly OutboxRecord[] Rows = new OutboxRecord[options.BatchSize];
+        internal readonly OrderedDispatchCapabilityCache Capabilities = new();
     }
 
     internal static (ITransport Transport, OutgoingMessage Message) Prepare(OutboxRecord row,
