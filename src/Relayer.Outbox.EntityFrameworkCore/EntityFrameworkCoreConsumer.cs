@@ -1,4 +1,5 @@
 using System.Data;
+using System.Data.Common;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -12,6 +13,9 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
     bool scopedValidation = false, bool explicitOptions = false, bool requireOutbox = false) : IConsumeTransactionMiddleware, IConsumeInbox where TContext : DbContext
 {
     private readonly IsolationLevel _isolationLevel = isolationLevel ?? IsolationLevel.Unspecified;
+
+    // Delivery scopes can replace the configuration. Only the consumer owns reusable commands.
+    private readonly SlotPool<DbCommand>? _inboxCommands = inbox || scopedValidation ? new() : null;
 
     internal bool ScopedValidation => scopedValidation;
 
@@ -56,7 +60,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
                 // the exact configuration with this transaction; never write the inbox to a different schema.
                 var current = settings.Outbox ? context.Services.GetRequiredService<EntityFrameworkCoreOutbox>().Get(db, settings.Configuration).Configuration : settings.Configuration;
                 // The native provider insert waits on the unique key for overlapping transactions.
-                var insert = await current.InsertInboxAsync(db.Database.GetDbConnection(), transaction.GetDbTransaction(),
+                var insert = await current.InsertInboxAsync(_inboxCommands!, db.Database.GetDbConnection(), transaction.GetDbTransaction(),
                     consumer, messageId, operation is not null, cancellation).ConfigureAwait(false);
 
                 if (!insert.Inserted)

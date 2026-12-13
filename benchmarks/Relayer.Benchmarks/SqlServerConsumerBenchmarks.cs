@@ -50,10 +50,8 @@ public class SqlServerConsumerBenchmarks
             .Handler(_provider.GetRequiredService<HandlerRegistry>().GetHandler<Probe, Handler>()).Build(contextPoolCapacity: 1);
         await Execute(SqlServerOutboxSchema.CreateScript(_options));
 
-        if (Duplicate)
-        {
-            await NativeInbox();
-        }
+        // Warm the consumer command pool. Reset removes this key for fresh-insert iterations.
+        await ConsumerInbox();
     }
 
     // IterationSetup limits invocation count to one, keeping fresh-key measurements bounded.

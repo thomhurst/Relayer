@@ -20,6 +20,25 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class InboxTests : InboxContractTests
 {
     [Test]
+    public async Task Failed_inbox_insert_allows_concurrent_redelivery_and_new_ids()
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services(outbox: true);
+        var pipeline = Pipeline(provider).Build();
+        var message = Message();
+        const string Table = "\"Case\"\"Inbox\".\"test_inbox\"";
+        await database.Execute($"ALTER TABLE {Table} ADD CONSTRAINT reject_rows CHECK (false)");
+        await Assert.That(async () => await Deliver(pipeline, message)).Throws<PostgresException>();
+        await database.Execute($"ALTER TABLE {Table} DROP CONSTRAINT reject_rows");
+
+        await Task.WhenAll(Deliver(pipeline, message), Deliver(pipeline, message));
+        await Deliver(pipeline, Message());
+        await Assert.That(provider.GetRequiredService<Control>().Invocations).IsEqualTo(2);
+        await Assert.That(await database.Count("inbox")).IsEqualTo(2L);
+    }
+
+    [Test]
     public async Task Orders_model_is_ready_before_concurrent_database_work()
     {
         var options = new DbContextOptionsBuilder<OrdersContext>().UseNpgsql("Host=unused").Options;
