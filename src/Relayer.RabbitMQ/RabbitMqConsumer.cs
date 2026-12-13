@@ -241,19 +241,7 @@ internal sealed partial class RabbitMqConsumer
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ProcessCoreAsync(BasicDeliverEventArgs message)
     {
-        var slot = -1;
-
-        if (TrackHealth)
-        {
-            for (var i = 0; i < _active.Length; i++)
-            {
-                if (Interlocked.CompareExchange(ref _active[i], _clock.GetUtcNow().UtcTicks, 0) == 0)
-                {
-                    slot = i;
-                    break;
-                }
-            }
-        }
+        var slot = TrackHealth ? ReceiveHealth.Activate(_active, _clock) : -1;
 
         try
         {
