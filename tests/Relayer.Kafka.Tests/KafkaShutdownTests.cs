@@ -108,7 +108,7 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
 
                         try
                         {
-                            await ObserveForcedStop(stopping);
+                            await KafkaShutdownAssertions.ObserveForcedStopAsync(stopping, partition, options.StopTimeout);
                         }
                         catch (OperationCanceledException error) when (error.CancellationToken == deadline.Token
                             && !token.IsCancellationRequested)
@@ -116,7 +116,8 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
                         }
 
                         await Assert.That(stopping.IsCompletedSuccessfully).IsFalse();
-                        await ObserveForcedStop(adapter.Completion.WaitAsync(token));
+                        await KafkaShutdownAssertions.ObserveForcedStopAsync(adapter.Completion.WaitAsync(token),
+                            partition, options.StopTimeout);
                         // Dekaf can report the deadline before the handler observes cancellation.
                         await cancelled.Task.WaitAsync(token);
                     }
@@ -212,18 +213,6 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
                                 .WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false).SubscribeTo(topic).Build();
             }
 
-            async Task ObserveForcedStop(Task stopped)
-            {
-                try
-                {
-                    await stopped;
-                }
-                catch (TimeoutException error) when (error.Message ==
-                    $"Partition processor for {partition.Topic}:{partition.Partition} did not stop within {options.StopTimeout}.")
-                {
-                }
-            }
-
             static async Task Tolerate(Task drained)
             {
                 try
@@ -273,6 +262,21 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
         finally
         {
             await admin.DeleteTopicsAsync([topic], cancellationToken: token);
+        }
+    }
+}
+
+internal static class KafkaShutdownAssertions
+{
+    internal static async Task ObserveForcedStopAsync(Task stopped, TopicPartition partition, TimeSpan timeout)
+    {
+        try
+        {
+            await stopped;
+        }
+        catch (TimeoutException error) when (error.Message ==
+            $"Partition processor for {partition.Topic}:{partition.Partition} did not stop within {timeout}.")
+        {
         }
     }
 }
