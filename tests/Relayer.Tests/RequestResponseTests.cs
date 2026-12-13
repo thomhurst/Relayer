@@ -71,6 +71,42 @@ public class RequestResponseTests
     }
 
     [Test]
+    public async Task Request_rejects_null_arguments_and_preserves_previous_configuration()
+    {
+        var services = new ServiceCollection();
+        var options = new RequestOptions { MaxPendingRequests = 3 };
+        RequestOptions? retainedOptions = null;
+        ArgumentNullException? optionsError = null;
+        ArgumentNullException? sendError = null;
+        ArgumentNullException? repliesError = null;
+
+        services.AddRelayer(builder => builder.AddTransport<Options, Options>("sink", transport =>
+            transport.Request<RpcRequest, RpcResponse>("requests", "replies", request =>
+            {
+                request.Options = options;
+                request.Send(route => route.SendOptions = new() { Source = "/request-route" });
+                request.Replies(consumer => consumer.Options.NativeSetting = "reply-group");
+
+                optionsError = Assert.Throws<ArgumentNullException>(() => request.Options = null!);
+                sendError = Assert.Throws<ArgumentNullException>(() => request.Send(null!));
+                repliesError = Assert.Throws<ArgumentNullException>(() => request.Replies(null!));
+                retainedOptions = request.Options;
+            })));
+
+        await Assert.That(optionsError!.ParamName).IsEqualTo("value");
+        await Assert.That(sendError!.ParamName).IsEqualTo("configure");
+        await Assert.That(repliesError!.ParamName).IsEqualTo("configure");
+        await Assert.That(retainedOptions).IsSameReferenceAs(options);
+
+        await using var provider = services.BuildServiceProvider();
+        var transport = provider.GetRequiredService<RelayerConfiguration>().Transports[0];
+        var route = (RouteDefinition<RpcRequest>)transport.Routes[0];
+        var replies = (ConsumerDefinition<Options>)transport.Consumers[0];
+        await Assert.That(route.SendOptions.Source).IsEqualTo("/request-route");
+        await Assert.That(replies.Options.NativeSetting).IsEqualTo("reply-group");
+    }
+
+    [Test]
     public async Task Duplicate_default_request_clients_are_rejected()
     {
         var services = new ServiceCollection();
