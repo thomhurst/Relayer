@@ -424,9 +424,15 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
         private Exception Translate(Exception exception)
         {
-            return exception is OperationCanceledException cancellation && SendRouteTimeout.HasExpired(_callerToken, Timeout)
-                ? SendRouteTimeout.CreateException(cancellation)
-                : exception;
+            if (exception is not OperationCanceledException cancellation)
+            {
+                return exception;
+            }
+
+            var expired = Volatile.Read(ref _timerArmed) == 0
+                ? !_callerToken.IsCancellationRequested && Stopwatch.GetTimestamp() >= _deadline
+                : SendRouteTimeout.HasExpired(_callerToken, Timeout);
+            return expired ? SendRouteTimeout.CreateException(cancellation) : exception;
         }
 
         public void GetResult(short token)

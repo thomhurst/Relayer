@@ -396,6 +396,26 @@ public class SenderTests
     }
 
     [Test]
+    public async Task Middleware_cancellation_after_the_deadline_without_reading_the_token_is_a_timeout()
+    {
+        var transport = new RecordingTransport("events");
+        using var provider = CreateProvider(builder =>
+        {
+            builder.UseSendMiddleware<LateCancellationMiddleware>();
+            builder.DeclareRoute<OrderPlaced>("events", "orders", options: new()
+            {
+                Timeout = TimeSpan.FromMilliseconds(50)
+            });
+        }, transport);
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        await Assert.That(async () => await sender.SendAsync(new OrderPlaced(Guid.NewGuid())))
+            .Throws<TimeoutException>().WithMessageContaining("route timeout");
+        await Assert.That(transport.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Untraced_send_restores_the_ambient_activity_after_middleware_replaces_it()
     {
         var previous = Activity.Current;
@@ -1662,6 +1682,15 @@ public class SenderTests
             caller.Cancel();
             context.CancellationToken.ThrowIfCancellationRequested();
             return next(context);
+        }
+    }
+
+    public sealed class LateCancellationMiddleware : ISendMiddleware
+    {
+        public async ValueTask InvokeAsync(SendContext context, SendDelegate next)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(200));
+            throw new TaskCanceledException();
         }
     }
 
