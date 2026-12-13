@@ -42,6 +42,19 @@ public class SendTransportTests
     }
 
     [Test]
+    public async Task Native_extensions_reject_null_options_without_changing_the_message()
+    {
+        SendOptions options = null!;
+        var native = new NativeMessage { Value = 42 };
+
+        var query = await Assert.That(() => options.HasNativeConfigurators()).Throws<ArgumentNullException>();
+        await Assert.That(query!.ParamName).IsEqualTo("options");
+        var apply = await Assert.That(() => options.ApplyNative(native)).Throws<ArgumentNullException>();
+        await Assert.That(apply!.ParamName).IsEqualTo("options");
+        await Assert.That(native.Value).IsEqualTo(42);
+    }
+
+    [Test]
     public async Task Null_native_message_and_callback_are_rejected()
     {
         var options = new SendOptions();
