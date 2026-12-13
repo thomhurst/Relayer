@@ -14,6 +14,7 @@ public class MessageTypeGeneratorTests
     [Arguments("System.Obsolete(\"Use OrderV2.\")", "CS0618")]
     [Arguments("System.Obsolete(\"Use OrderV2.\", DiagnosticId = \"ORD001\")", "ORD001")]
     [Arguments("System.Obsolete(\"Use OrderV2.\", DiagnosticId = \"class\")", "class")]
+    [Arguments("System.Obsolete(\"Use OrderV2.\", false, DiagnosticId = \"ORD006\")", "ORD006")]
     public async Task Obsolete_messages_keep_registration_and_json_metadata(string attribute, string diagnosticId)
     {
         var compilation = CreateCompilation("LegacyOrderConsumer", $$"""

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "dotnet-mutato": {
+      "version": "0.9.3",
+      "commands": [
+        "mutato"
+      ],
+      "rollForward": false
+    }
+  }
+}
