@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using Dekaf;
 using Dekaf.Consumer;
 using Dekaf.Serialization;
+using Microsoft.Extensions.Options;
+using Relayer.Transports;
 
 namespace Relayer.Kafka.Tests;
 
@@ -71,6 +74,46 @@ public class KafkaBindingTests
         await Assert.That(default(KafkaDelivery).Headers.Count).IsEqualTo(0);
     }
 
+    [Test]
+    [Arguments(0, "0")]
+    [Arguments(255, "255")]
+    [Arguments(256, "256")]
+    [Arguments(1024, "1024")]
+    public async Task Processor_checks_durable_completion_before_returning(int partition, string expected)
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var pending = new TaskCompletionSource<Disposition>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = new ValueTask<Disposition>(Disposition.Complete);
+        string? observed = null;
+        await using var consumer = new KafkaConsumer(
+            () => new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers("localhost:9092").WithGroupId("unused").Build(),
+            (delivery, _) =>
+            {
+                observed = delivery.PartitionId;
+                return result;
+            }, tracing, new()
+            {
+                System = "kafka",
+                Destination = "orders"
+            }, KafkaProcessing.Defaults(1), 1);
+        var record = Record(false, false, partition).Result;
+        var completed = consumer.Processor(null!, record, default);
+        bool synchronous = completed.IsCompletedSuccessfully;
+        await completed;
+        await Assert.That(synchronous).IsTrue();
+        await Assert.That(observed).IsEqualTo(expected);
+
+        result = new(Disposition.Redeliver(TimeSpan.Zero));
+        await Assert.That(async () => await consumer.Processor(null!, record, default)).Throws<InvalidOperationException>();
+
+        result = new(pending.Task);
+        var processing = consumer.Processor(null!, record, default);
+        bool waiting = !processing.IsCompleted;
+        pending.SetResult(Disposition.SettledByHandler);
+        await processing;
+        await Assert.That(waiting).IsTrue();
+    }
+
     private static void Read(KafkaDelivery incoming)
     {
         _ = KafkaMessageBinding.GetBody(incoming);
@@ -78,10 +121,10 @@ public class KafkaBindingTests
         _ = KafkaMessageBinding.TryGetHeader(incoming, "ce_id", out _);
     }
 
-    private static KafkaDelivery Record(bool nullKey, bool tombstone)
+    private static KafkaDelivery Record(bool nullKey, bool tombstone, int partition = 0)
     {
         return new(new ConsumeResult<byte[], byte[]>(
-                "orders", 0, 42, "customer"u8.ToArray(), nullKey, "{}"u8.ToArray(), tombstone,
+                "orders", partition, 42, "customer"u8.ToArray(), nullKey, "{}"u8.ToArray(), tombstone,
                 new Headers().Add("ce_id", "id"), 0, TimestampType.CreateTime, null, Serializers.ByteArray, Serializers.ByteArray), "0");
     }
 }

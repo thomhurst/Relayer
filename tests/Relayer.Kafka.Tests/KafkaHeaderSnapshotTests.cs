@@ -12,7 +12,7 @@ public class KafkaHeaderSnapshotTests(KafkaHeaderSnapshotBroker broker)
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task Native_snapshot_is_shared_isolated_and_safe_after_fetch_release(bool tombstone)
+    public async Task Borrowed_lookups_allocate_nothing_and_owned_snapshots_survive_fetch_release(bool tombstone)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
@@ -42,14 +42,15 @@ public class KafkaHeaderSnapshotTests(KafkaHeaderSnapshotBroker broker)
                 .WithOffsetCommitMode(OffsetCommitMode.Manual).Build();
             consumer.Assign(new TopicPartition(topic, 0));
             await consumer.InitializeAsync(token);
-            var deliveries = new List<KafkaDelivery>();
+            var snapshots = new List<IReadOnlyList<Header>>();
 
             await using (var batches = consumer.ConsumeBatchAsync(token).GetAsyncEnumerator(token))
             {
-                while (deliveries.Count < 2 && await batches.MoveNextAsync())
+                while (snapshots.Count < 2 && await batches.MoveNextAsync())
                 {
                     foreach (var record in batches.Current)
                     {
+                        CheckAllocation(record);
                         var delivery = new KafkaDelivery(record, "0");
                         // A real pooled record creates a distinct view on each native access.
                         await Assert.That(ReferenceEquals(delivery.Headers, record.Headers)).IsFalse();
@@ -57,17 +58,17 @@ public class KafkaHeaderSnapshotTests(KafkaHeaderSnapshotBroker broker)
                         await Assert.That(ReferenceEquals(delivery.Headers, independentlyConstructed.Headers)).IsFalse();
                         await Assert.That(delivery).IsEqualTo(independentlyConstructed);
                         await Assert.That(delivery.GetHashCode()).IsEqualTo(independentlyConstructed.GetHashCode());
-                        await Check(delivery, deliveries.Count.ToString(), tombstone);
-                        deliveries.Add(delivery);
+                        await Check(delivery, snapshots.Count.ToString(), tombstone);
+                        var snapshot = delivery.Headers;
+                        await CheckSnapshot(snapshot, snapshots.Count.ToString());
+                        snapshots.Add(snapshot);
                     }
                 }
             }
 
-            await Assert.That(deliveries.Count).IsEqualTo(2);
-            await Assert.That(ReferenceEquals(deliveries[0].Headers, deliveries[1].Headers)).IsFalse();
-            // Both native views were materialized before the fetch was released. Copies
-            // retain the safe native snapshot, never another delivery's pooled storage.
-            await Task.WhenAll(Check(deliveries[0], "0", tombstone), Check(deliveries[1], "1", tombstone));
+            await Assert.That(snapshots.Count).IsEqualTo(2);
+            await Assert.That(ReferenceEquals(snapshots[0], snapshots[1])).IsFalse();
+            await Task.WhenAll(CheckSnapshot(snapshots[0], "0"), CheckSnapshot(snapshots[1], "1"));
         }
         finally
         {
@@ -82,16 +83,40 @@ public class KafkaHeaderSnapshotTests(KafkaHeaderSnapshotBroker broker)
             PartitionId = "copy"
         };
         await Task.Yield();
-        await Assert.That(ReferenceEquals(copy.Headers, delivery.Headers)).IsTrue();
+
         await Assert.That(KafkaMessageBinding.TryGetHeader(copy, "ce_id", out var value)).IsTrue();
         await Assert.That(value.ToString()).IsEqualTo(id);
         await Assert.That(KafkaMessageBinding.TryGetHeader(copy, "missing", out _)).IsFalse();
         await Assert.That(KafkaMessageBinding.TryGetHeader(copy, "duplicate", out value)).IsTrue();
         await Assert.That(value.IsEmpty).IsTrue();
-        await Assert.That(copy.Headers[1].IsValueNull).IsTrue();
-        await Assert.That(copy.Headers[2].Key).IsEqualTo("duplicate");
-        await Assert.That(System.Text.Encoding.UTF8.GetString(copy.Headers[2].Value.Span)).IsEqualTo("second");
         await Assert.That(KafkaMessageBinding.IsTombstone(copy)).IsEqualTo(tombstone);
+    }
+
+    private static async Task CheckSnapshot(IReadOnlyList<Header> headers, string id)
+    {
+        await Assert.That(System.Text.Encoding.UTF8.GetString(headers[0].Value.Span)).IsEqualTo(id);
+        await Assert.That(headers[1].IsValueNull).IsTrue();
+        await Assert.That(headers[2].Key).IsEqualTo("duplicate");
+        await Assert.That(System.Text.Encoding.UTF8.GetString(headers[2].Value.Span)).IsEqualTo("second");
+    }
+
+    private static void CheckAllocation(ConsumeResult<byte[], byte[]> record)
+    {
+        _ = Read(record);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var found = Read(record);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        if (!found || allocated != 0)
+        {
+            throw new InvalidOperationException($"Expected a borrowed ce_id lookup. Found {found}, allocated {allocated} B.");
+        }
+
+        static bool Read(ConsumeResult<byte[], byte[]> record)
+        {
+            var delivery = new KafkaDelivery(record, "0");
+            return KafkaMessageBinding.TryGetHeader(delivery, "ce_id", out _);
+        }
     }
 }
 

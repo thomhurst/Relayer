@@ -8,62 +8,12 @@ using Relayer.Transports;
 namespace Relayer.Kafka;
 
 /// <summary>A borrowed Kafka record, valid only while the receive callback runs.</summary>
-public readonly record struct KafkaDelivery
+/// <param name="Result">The untouched native record.</param>
+/// <param name="PartitionId">The native partition identifier.</param>
+public readonly record struct KafkaDelivery(ConsumeResult<byte[], byte[]> Result, string PartitionId)
 {
-    private readonly ConsumeResult<byte[], byte[]> _result;
-    private readonly IReadOnlyList<Header>? _headers;
-
-    /// <summary>Creates a borrowed delivery with one native header view shared by its copies.</summary>
-    public KafkaDelivery(ConsumeResult<byte[], byte[]> Result, string PartitionId)
-    {
-        _result = Result;
-        _headers = Result.Headers;
-        this.PartitionId = PartitionId;
-    }
-
-    /// <summary>The untouched native record.</summary>
-    public ConsumeResult<byte[], byte[]> Result
-    {
-        get
-        {
-            return _result;
-        }
-        init
-        {
-            _result = value;
-            // A with-expression replacing the record must also replace its header view.
-            _headers = value.Headers;
-        }
-    }
-
-    /// <summary>The native partition identifier.</summary>
-    public string PartitionId
-    {
-        get; init;
-    }
-
-    internal IReadOnlyList<Header> Headers => _headers ?? Array.Empty<Header>();
-
-    /// <summary>Deconstructs the native record and partition identifier.</summary>
-    public void Deconstruct(out ConsumeResult<byte[], byte[]> Result, out string PartitionId)
-    {
-        (Result, PartitionId) = (this.Result, this.PartitionId);
-    }
-
-    // The shared native view is an implementation detail, not part of delivery identity.
-    /// <inheritdoc />
-    public bool Equals(KafkaDelivery other)
-    {
-        return EqualityComparer<ConsumeResult<byte[], byte[]>>.Default.Equals(Result, other.Result)
-                    && EqualityComparer<string>.Default.Equals(PartitionId, other.PartitionId);
-    }
-
-    /// <inheritdoc />
-    public override int GetHashCode()
-    {
-        return unchecked(EqualityComparer<ConsumeResult<byte[], byte[]>>.Default.GetHashCode(Result) * -1521134295
-            + EqualityComparer<string>.Default.GetHashCode(PartitionId!));
-    }
+    // Only failure copies need an owned snapshot. Each native read can allocate a lazy view.
+    internal IReadOnlyList<Header> Headers => Result.Headers;
 }
 
 /// <summary>Reads the native Kafka binary CloudEvents binding through borrowed native header lookups and the borrowed body.</summary>
