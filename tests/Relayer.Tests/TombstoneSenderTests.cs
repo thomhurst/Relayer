@@ -6,20 +6,33 @@ namespace Relayer.Tests;
 public class TombstoneSenderTests
 {
     [Test]
+    public async Task Buffered_tombstone_copies_borrowed_utf8_key_before_send_returns()
+    {
+        var sink = new Sink();
+        await using var provider = CreateProvider(sink, new Outbox());
+        using var scope = provider.CreateScope();
+        var sender = (Sender)scope.ServiceProvider.GetRequiredService<ISender>();
+        sender.AttemptBuffer = new AttemptSendBuffer();
+        var source = "[café]"u8.ToArray();
+        var tombstone = Tombstone.For<Payload>(source.AsMemory(1, source.Length - 2));
+
+        await sender.SendWithoutOutboxAsync(tombstone);
+        Array.Clear(source);
+        await Assert.That(sink.Sends).IsEqualTo(0);
+
+        await sender.AttemptBuffer.FlushAsync(default);
+        sender.AttemptBuffer.Clear();
+        sender.AttemptBuffer = null;
+        await Assert.That(sink.Sends).IsEqualTo(1);
+        await Assert.That(sink.KeyBytes.AsSpan().SequenceEqual("café"u8)).IsTrue();
+    }
+
+    [Test]
     public async Task Tombstones_reuse_routes_preserve_keys_in_buffer_and_reject_outbox_enlistment()
     {
         var sink = new Sink();
         var outbox = new Outbox();
-        var services = new ServiceCollection();
-        services.AddSingleton<ITransport>(sink);
-        services.AddSingleton<IOutboxEnlistment>(outbox);
-        services.AddRelayer(r =>
-        {
-            r.Infrastructure().MessageTypes.Add<Payload>("tests.tombstone-send", 7);
-            r.AddTransport<Options, Options>("sink", t => t.Send<Payload>("orders"));
-            r.AddMessageTypesFromThisAssembly();
-        });
-        await using var provider = services.BuildServiceProvider();
+        await using var provider = CreateProvider(sink, outbox);
         using var scope = provider.CreateScope();
         var sender = (Sender)scope.ServiceProvider.GetRequiredService<ISender>();
         var tombstone = Tombstone.For<Payload>("customer-1");
@@ -78,6 +91,20 @@ public class TombstoneSenderTests
             .Throws<InvalidOperationException>().WithMessageContaining("No send route");
     }
 
+    private static ServiceProvider CreateProvider(Sink sink, Outbox outbox)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ITransport>(sink);
+        services.AddSingleton<IOutboxEnlistment>(outbox);
+        services.AddRelayer(r =>
+        {
+            r.Infrastructure().MessageTypes.Add<Payload>("tests.tombstone-send", 7);
+            r.AddTransport<Options, Options>("sink", t => t.Send<Payload>("orders"));
+            r.AddMessageTypesFromThisAssembly();
+        });
+        return services.BuildServiceProvider();
+    }
+
     [Message("tests.tombstone-send", Version = 7)]
     public sealed record Payload(int Id);
 
@@ -103,6 +130,7 @@ public class TombstoneSenderTests
         internal bool SupportsTombstones = true;
         internal int Sends;
         internal string? Key;
+        internal byte[] KeyBytes = [];
         internal string? WireType;
 
         public string Name => "sink";
@@ -125,6 +153,7 @@ public class TombstoneSenderTests
 
             Sends++;
             Key = message.OrderingKey.Value.ToString();
+            KeyBytes = message.OrderingKey.Value.Utf8.ToArray();
 
             foreach (var header in message.Headers.Span)
             {
