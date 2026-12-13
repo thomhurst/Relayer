@@ -73,8 +73,15 @@ public class InMemorySchedulingBenchmarks
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> FutureDeadlineRoundTrip()
     {
-        await _transport.SendAsync(new("orders", _body, deliverAt: _clock.GetUtcNow().AddMinutes(1)), default);
+        var due = _clock.GetUtcNow().AddMinutes(1);
+        await _transport.SendAsync(new("orders", _body, deliverAt: due), default);
         var deadline = await _clock.NextDeadline();
+
+        if (deadline.DueTicks != due.Ticks)
+        {
+            throw new InvalidOperationException("The scheduler armed a timer for the wrong deadline.");
+        }
+
         _clock.Fire(deadline);
         return await _received.Reader.ReadAsync();
     }

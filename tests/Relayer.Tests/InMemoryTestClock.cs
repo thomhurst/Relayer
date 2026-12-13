@@ -8,6 +8,7 @@ internal sealed class InMemoryTestClock : TimeProvider
     private readonly List<TestTimer> _timers = [];
     private readonly Channel<bool> _registered = Channel.CreateUnbounded<bool>();
     private Action? _beforeNextUtcRead;
+    private Action? _afterNextUtcRead;
     private Action? _beforeNextTimerArm;
     private int _created;
     private long _ticks = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).Ticks;
@@ -15,7 +16,9 @@ internal sealed class InMemoryTestClock : TimeProvider
     public override DateTimeOffset GetUtcNow()
     {
         Interlocked.Exchange(ref _beforeNextUtcRead, null)?.Invoke();
-        return new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+        var ticks = Interlocked.Read(ref _ticks);
+        Interlocked.Exchange(ref _afterNextUtcRead, null)?.Invoke();
+        return new(ticks, TimeSpan.Zero);
     }
 
     public override long GetTimestamp()
@@ -35,6 +38,11 @@ internal sealed class InMemoryTestClock : TimeProvider
     internal void BeforeNextUtcRead(Action action)
     {
         Volatile.Write(ref _beforeNextUtcRead, action);
+    }
+
+    internal void AfterNextUtcRead(Action action)
+    {
+        Volatile.Write(ref _afterNextUtcRead, action);
     }
 
     internal void BeforeNextTimerArm(Action action)
