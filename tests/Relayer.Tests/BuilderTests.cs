@@ -76,6 +76,59 @@ public class BuilderTests
     }
 
     [Test]
+    public async Task Null_send_settings_are_rejected_without_losing_defaults_or_route_overrides()
+    {
+        var services = new ServiceCollection();
+        string? defaultsParameter = null;
+        string? overrideParameter = null;
+        services.AddRelayer(relayer => relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", broker =>
+        {
+            broker.SendDefaults = new()
+            {
+                Source = "/defaults",
+                HeaderNames = new("cloudEvents:")
+            };
+            defaultsParameter = RejectedParameter(() => broker.SendDefaults = null!);
+
+            broker.Send<OrderPlaced>("orders");
+            broker.Send<OrderCancelled>("cancellations", route =>
+            {
+                route.SendOptions = new()
+                {
+                    Source = "/override",
+                    HeaderNames = new("custom:")
+                };
+                overrideParameter = RejectedParameter(() => route.SendOptions = null!);
+            });
+        }));
+
+        await Assert.That(defaultsParameter).IsEqualTo("value");
+        await Assert.That(overrideParameter).IsEqualTo("value");
+
+        await using var provider = services.BuildServiceProvider();
+        var routes = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Routes;
+        var orders = (RouteDefinition<OrderPlaced>)routes[0];
+        var cancellations = (RouteDefinition<OrderCancelled>)routes[1];
+        await Assert.That(orders.SendOptions.Source).IsEqualTo("/defaults");
+        await Assert.That(orders.SendOptions.HeaderNames.Id).IsEqualTo("cloudEvents:id");
+        await Assert.That(cancellations.SendOptions.Source).IsEqualTo("/override");
+        await Assert.That(cancellations.SendOptions.HeaderNames.Id).IsEqualTo("custom:id");
+
+        static string? RejectedParameter(Action assign)
+        {
+            try
+            {
+                assign();
+                return null;
+            }
+            catch (ArgumentNullException error)
+            {
+                return error.ParamName;
+            }
+        }
+    }
+
+    [Test]
     public async Task Configuration_call_site_preserves_native_types_and_typed_keys()
     {
         var services = new ServiceCollection();
