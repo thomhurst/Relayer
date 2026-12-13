@@ -107,6 +107,40 @@ public class AcceptedIdentityTests
     }
 
     [Test]
+    public async Task Consumer_preserves_declared_and_dispatched_identities_when_the_caller_reuses_the_array()
+    {
+        var original = new MessageType("rsvp.recorded", 1);
+        var replacement = new MessageType("rsvp.updated", 1);
+        var identities = new[] { original };
+        var observed = Channel.CreateUnbounded<(MessageType, RsvpChanged)>();
+        var services = new ServiceCollection();
+        services.AddSingleton(observed);
+        services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.InMemory("local", transport => transport.Consume("rsvps", consumer =>
+            {
+                consumer.Handler<Changes>().Accepts<RsvpChanged>(identities);
+                identities[0] = replacement;
+            }));
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        var definition = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0];
+        await Assert.That(definition.MessageAliases.Single().Identity).IsEqualTo(original);
+
+        var pipeline = Builder(provider).ConfigureConsumer(provider, definition).Handler(Handler(provider)).Build(1);
+        using var accepted = pipeline.RentContext(Message(provider, original));
+        await pipeline.ProcessAsync(accepted);
+        await Assert.That(observed.Reader.TryRead(out var received)).IsTrue();
+        await Assert.That(received).IsEqualTo((original, new RsvpChanged("guest")));
+
+        using var unknown = pipeline.RentContext(Message(provider, replacement));
+        var error = await Assert.That(async () => await pipeline.ProcessAsync(unknown)).Throws<UnknownMessageTypeException>();
+        await Assert.That(error?.MessageType).IsEqualTo(replacement);
+    }
+
+    [Test]
     public async Task One_host_publishes_two_types_that_one_handler_consumes_by_name()
     {
         var services = new ServiceCollection();
