@@ -74,13 +74,37 @@ public sealed class EndpointTelemetry
     /// <summary>Records process duration for process, or client operation duration for other operation names.</summary>
     public void RecordDuration(TimeSpan duration, bool failed = false)
     {
-        _duration.Record(duration.TotalSeconds, failed ? _failedTags : _tags);
+        if (!_duration.Enabled)
+        {
+            return;
+        }
+
+        if (failed)
+        {
+            _duration.Record(duration.TotalSeconds, in _failedTags);
+        }
+        else
+        {
+            _duration.Record(duration.TotalSeconds, in _tags);
+        }
     }
 
     /// <summary>Counts messages attempted at the broker, including failed send attempts.</summary>
     public void RecordSent(long count = 1, bool failed = false)
     {
-        _instruments.Sent.Add(count, failed ? _failedTags : _tags);
+        if (!_instruments.Sent.Enabled)
+        {
+            return;
+        }
+
+        if (failed)
+        {
+            _instruments.Sent.Add(count, in _failedTags);
+        }
+        else
+        {
+            _instruments.Sent.Add(count, in _tags);
+        }
     }
 
     /// <summary>Counts native deliveries once, independently of immediate retries.</summary>

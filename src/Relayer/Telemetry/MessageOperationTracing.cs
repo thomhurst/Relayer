@@ -351,8 +351,15 @@ public sealed class MessageOperationTracing
         return _states.TryRent() ?? new(_tags);
     }
 
+    internal const int MaxRetainedBatchSize = 256;
+
     private void Return(SamplingState state)
     {
+        if (state.Links.Capacity > MaxRetainedBatchSize)
+        {
+            return;
+        }
+
         state.Tags[^1] = default;
         state.Links.Clear();
         _states.TryReturn(state);

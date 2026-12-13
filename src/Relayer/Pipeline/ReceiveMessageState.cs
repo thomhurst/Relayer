@@ -17,6 +17,10 @@ internal abstract class ReceiveMessageState : MessageHeaders
         get;
     }
 
+    internal abstract string? GetLogMessageId();
+
+    internal abstract string? GetLogMessageType();
+
     internal abstract string MessageId
     {
         get;

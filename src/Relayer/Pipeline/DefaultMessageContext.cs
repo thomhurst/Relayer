@@ -177,7 +177,7 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
             return _message.MessageId;
         }
 
-        return _receive.TryGetValue(EnvelopeNames.Id, out var id) ? id.ToString() : null;
+        return _receive.GetLogMessageId();
     }
 
     internal string? GetLogMessageType()
@@ -187,7 +187,7 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
             return _owner.GetWireIdentityText(_message.MessageType);
         }
 
-        return _receive.TryGetValue(EnvelopeNames.Type, out var type) ? type.ToString() : null;
+        return _receive.GetLogMessageType();
     }
 
     internal void Initialize(in ConsumeMessage message, CancellationToken cancellationToken)
