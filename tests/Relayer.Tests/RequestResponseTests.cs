@@ -624,7 +624,7 @@ public class RequestResponseTests
     [Arguments(true)]
     public async Task Reply_preserves_an_explicit_cancellation_token(bool inactiveOutbox)
     {
-        await using var fixture = new Fixture(inactiveOutbox: inactiveOutbox);
+        await using var fixture = new Fixture(outbox: inactiveOutbox ? new InactiveOutbox() : null);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         using var context = fixture.ReplyContext(CancellationToken.None);
@@ -705,9 +705,35 @@ public class RequestResponseTests
     }
 
     [Test]
+    [Arguments("ce_")]
+    [Arguments("cloudEvents:")]
+    public async Task Reply_enlists_one_correlated_response_under_the_outgoing_binding(string prefix)
+    {
+        var outbox = new ActiveOutbox();
+        await using var fixture = new Fixture(prefix: prefix, outbox: outbox);
+        var headers = new Dictionary<string, WireString>();
+        var pipeline = fixture.Pipeline(new EchoDescriptor(headers, false), durable: true);
+        headers[pipeline.EnvelopeNames.ReplyTo] = new("replies");
+        headers[pipeline.EnvelopeNames.CorrelationId] = new("Request-AbC.42"u8.ToArray());
+
+        using (var context = pipeline.RentContext(fixture.Message(new RpcRequest(7), headers, "tests.rpc.request")))
+        {
+            await pipeline.ProcessAsync(context);
+            await Assert.That(context.ObservedDisposition.Kind).IsEqualTo(DispositionKind.Complete);
+        }
+
+        await Assert.That(outbox.Records.Count).IsEqualTo(1);
+        var response = outbox.Records[0];
+        await Assert.That(response.MessageType).IsEqualTo("tests.rpc.response;v=1");
+        await Assert.That(response.Destination).IsEqualTo("replies");
+        await Assert.That(response.Headers[prefix + "correlationid"]).IsEqualTo("Request-AbC.42");
+        await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+    }
+
+    [Test]
     public async Task Reply_with_an_inactive_outbox_fails_the_attempt_without_sending()
     {
-        await using var fixture = new Fixture(inactiveOutbox: true);
+        await using var fixture = new Fixture(outbox: new InactiveOutbox());
         var headers = new Dictionary<string, WireString>
         {
             [fixture.Names.ReplyTo] = new("replies"),
@@ -783,15 +809,15 @@ public class RequestResponseTests
             get;
         }
 
-        internal Fixture(TimeProvider? clock = null, string prefix = "ce_", bool inactiveOutbox = false)
+        internal Fixture(TimeProvider? clock = null, string prefix = "ce_", IOutboxEnlistment? outbox = null)
         {
             Names = new(prefix);
             var services = new ServiceCollection();
             services.AddSingleton<ITransport>(Transport);
 
-            if (inactiveOutbox)
+            if (outbox is not null)
             {
-                services.AddScoped<IOutboxEnlistment, InactiveOutbox>();
+                services.AddScoped(_ => outbox);
             }
 
             services.AddRelayer(builder =>
@@ -884,6 +910,29 @@ public class RequestResponseTests
         public ValueTask<RpcResponse> RequestAsync(RpcRequest request, TimeSpan timeout, CancellationToken cancellationToken)
         {
             throw new NotSupportedException();
+        }
+    }
+
+    private sealed class ActiveOutbox : IOutboxEnlistment
+    {
+        public bool IsActive => true;
+
+        internal List<(string MessageType, string Destination, Dictionary<string, string> Headers)> Records
+        {
+            get;
+        } = [];
+
+        public ValueTask EnlistAsync(OutboxRecord record, CancellationToken cancellationToken)
+        {
+            var headers = new Dictionary<string, string>();
+
+            foreach (var header in record.Message.Headers.Span)
+            {
+                headers.Add(header.Key, header.Value.ToString());
+            }
+
+            Records.Add((record.MessageType, record.Message.Destination, headers));
+            return default;
         }
     }
 
