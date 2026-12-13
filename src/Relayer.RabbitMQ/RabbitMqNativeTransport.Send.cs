@@ -1,6 +1,8 @@
 using System.Collections.Frozen;
 using System.Threading.Channels;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 using Relayer.Transports;
 
 namespace Relayer.RabbitMQ;
@@ -138,7 +140,44 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
     internal async ValueTask ReplacePublisherChannelAsync(RabbitMqPublisher publisher, IConnection connection, CancellationToken token)
     {
         await publisher.Channel.DisposeAsync().ConfigureAwait(false);
-        publisher.Channel = await connection.CreateChannelAsync(_publisherChannelOptions, token).ConfigureAwait(false);
+
+        try
+        {
+            publisher.Channel = await connection.CreateChannelAsync(_publisherChannelOptions, token).ConfigureAwait(false);
+        }
+        catch (OperationInterruptedException error) when (_factory.AutomaticRecoveryEnabled &&
+            error.ShutdownReason is { Initiator: ShutdownInitiator.Peer, ReplyCode: Constants.ChannelError, ClassId: 60, MethodId: 40 })
+        {
+            // A basic.publish serialized across channel.close-ok can close the entire connection
+            // (rabbitmq-dotnet-client#2102). Only channel creation is safe to repeat.
+            await WaitForPublisherRecoveryAsync(connection, token).ConfigureAwait(false);
+            publisher.Channel = await connection.CreateChannelAsync(_publisherChannelOptions, token).ConfigureAwait(false);
+        }
+    }
+
+    private async Task WaitForPublisherRecoveryAsync(IConnection connection, CancellationToken token)
+    {
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.RecoverySucceededAsync += OnRecovery;
+
+        try
+        {
+            // Recovery may have completed between the failed open and event registration.
+            if (!connection.IsOpen)
+            {
+                await recovered.Task.WaitAsync(_factory.NetworkRecoveryInterval + _factory.ContinuationTimeout, token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            connection.RecoverySucceededAsync -= OnRecovery;
+        }
+
+        Task OnRecovery(object sender, AsyncEventArgs args)
+        {
+            recovered.TrySetResult();
+            return Task.CompletedTask;
+        }
     }
 
     public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)

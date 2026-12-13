@@ -35,6 +35,7 @@
     "PooledBuilderCompletionTests",
     "RabbitMqConformanceTests",
     "RabbitMqReceiveTests",
+    "RabbitMqSendTests",
     "RabbitMqTopologyTests",
     "RequestResponseTests",
     "SenderAllocationTests",
