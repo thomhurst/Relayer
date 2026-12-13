@@ -1479,6 +1479,31 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Wait_for_consumed_skips_the_history_predicate_when_already_canceled()
+    {
+        await using var fixture = await Fixture.Start();
+        var probe = new Probe(1);
+        await fixture.Send(probe);
+        await fixture.Idle();
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        int calls = 0;
+        var wait = fixture.Harness.WaitForConsumedAsync<Probe>(_ =>
+        {
+            calls++;
+            return true;
+        }, cancellation.Token);
+
+        var error = await Assert.That(async () => await wait.WaitAsync(s_limit)).Throws<OperationCanceledException>();
+        await Assert.That(error!.CancellationToken).IsEqualTo(cancellation.Token);
+        await Assert.That(calls).IsZero();
+
+        var recorded = await fixture.Harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit);
+        await Assert.That(recorded).IsEqualTo(probe);
+    }
+
+    [Test]
     [Arguments(true, false)]
     [Arguments(false, false)]
     [Arguments(false, true)]
