@@ -168,6 +168,22 @@ public class DatabaseSchemaTests
             await Assert.That((string)(await command.ExecuteScalarAsync())!).IsEqualTo(string.Join(',', columns.Order(StringComparer.Ordinal)));
         }
 
+        foreach (var (table, index, keys) in new[]
+        {
+            ("outbox_dead", "dead_retention_idx", "(failed_at, id)"),
+            ("inbox", "inbox_processed_idx", "(processed_at, consumer, message_id)")
+        })
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT indexdef FROM pg_indexes
+                WHERE schemaname = @schema AND tablename = @table AND indexname = @index
+                """, connection);
+            command.Parameters.AddWithValue("schema", options.Schema ?? "public");
+            command.Parameters.AddWithValue("table", options.TablePrefix + table);
+            command.Parameters.AddWithValue("index", options.TablePrefix + index);
+            await Assert.That((string?)await command.ExecuteScalarAsync()).EndsWith(keys);
+        }
+
         await using var indexes = new NpgsqlCommand("SELECT indexdef FROM pg_indexes WHERE schemaname = @schema AND tablename = @table", connection);
         indexes.Parameters.AddWithValue("schema", options.Schema ?? "public");
         indexes.Parameters.AddWithValue("table", options.TablePrefix + "outbox");

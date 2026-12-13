@@ -31,6 +31,11 @@ so ODBC `sqlcmd` can apply it with default settings.
 
 If a deployment stops before creating all indexes, rerun the script to create the missing indexes on outbox
 tables that already have the insert sequence. Existing column and index definitions stay as deployed.
+The filtered `outbox_parked_idx` includes `ordering_key` for the parked-key check. The filtered
+`outbox_pending_idx` includes `deliver_at`, `claim_expires_at` and `created_at` so the recovery sweep
+can check eligibility before reading message bodies. To update existing indexes, recreate them in your
+migration using the definitions from the generated script and your configured prefix.
+
 Use the explicit upgrade below for pre-sequence tables. Your application owns schema evolution and rollback.
 
 ```csharp

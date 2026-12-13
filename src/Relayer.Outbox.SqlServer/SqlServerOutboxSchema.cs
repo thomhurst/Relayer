@@ -108,7 +108,7 @@ public static class SqlServerOutboxSchema
             EXEC sys.sp_executesql @restart;
             EXEC(N'ALTER TABLE {Literal(table)} ALTER COLUMN seq bigint NOT NULL; ALTER TABLE {Literal(table)} ADD DEFAULT (NEXT VALUE FOR {Literal(sequence)}) FOR seq;');
             EXEC(N'CREATE UNIQUE INDEX {Literal(QuoteIdentifier(options.TablePrefix + "outbox_seq_idx"))} ON {Literal(table)} (seq); CREATE INDEX {Literal(QuoteIdentifier(options.TablePrefix + "outbox_lane_seq_idx"))} ON {Literal(table)} (lane, seq) INCLUDE (deliver_at, claim_expires_at) WHERE status = ''pending'';');
-            EXEC(N'CREATE INDEX {Literal(QuoteIdentifier(options.TablePrefix + "outbox_parked_idx"))} ON {Literal(table)} (lane, seq) WHERE status = ''parked'';');
+            EXEC(N'CREATE INDEX {Literal(QuoteIdentifier(options.TablePrefix + "outbox_parked_idx"))} ON {Literal(table)} (lane, seq) INCLUDE (ordering_key) WHERE status = ''parked'';');
             {CreateLeaseScript(options)}
             """;
     }
@@ -133,14 +133,14 @@ public static class SqlServerOutboxSchema
             DECLARE @outboxObjectId int = OBJECT_ID(N'{Literal(table)}', N'U');
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @outboxObjectId AND name = N'{Literal(pending)}')
                 CREATE INDEX {QuoteIdentifier(pending)} ON {table} (lane, id)
-                    INCLUDE (deliver_at, claim_expires_at) WHERE status = 'pending';
+                    INCLUDE (deliver_at, claim_expires_at, created_at) WHERE status = 'pending';
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @outboxObjectId AND name = N'{Literal(sequence)}')
                 CREATE UNIQUE INDEX {QuoteIdentifier(sequence)} ON {table} (seq);
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @outboxObjectId AND name = N'{Literal(laneSequence)}')
                 CREATE INDEX {QuoteIdentifier(laneSequence)} ON {table} (lane, seq)
                     INCLUDE (deliver_at, claim_expires_at) WHERE status = 'pending';
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @outboxObjectId AND name = N'{Literal(parked)}')
-                CREATE INDEX {QuoteIdentifier(parked)} ON {table} (lane, seq) WHERE status = 'parked';
+                CREATE INDEX {QuoteIdentifier(parked)} ON {table} (lane, seq) INCLUDE (ordering_key) WHERE status = 'parked';
             """;
     }
 
