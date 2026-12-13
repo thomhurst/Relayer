@@ -110,6 +110,41 @@ public class AttemptSendBufferTests
         await Assert.That(sink.Bodies.All(body => body.Capacity <= 64 * 1024)).IsTrue();
     }
 
+    [Test]
+    public async Task Native_transform_survives_options_reset_and_runs_only_on_the_first_flush()
+    {
+        var buffer = new AttemptSendBuffer();
+        var sink = new Sink();
+        int calls = 0;
+        var options = new SendOptions().TransformNative<NativeRecord>(record =>
+        {
+            calls++;
+            return record with
+            {
+                Partition = 7
+            };
+        });
+
+        buffer.Add(sink, new("orders", new byte[1], options: options), s_sendTimeout);
+        options.Reset();
+        await Assert.That(calls).IsEqualTo(0);
+
+        await buffer.FlushAsync(default);
+        await Assert.That(calls).IsEqualTo(1);
+        await Assert.That(sink.Records.Single()).IsEqualTo(new NativeRecord(7));
+
+        buffer.Clear();
+        buffer.Add(sink, new("orders", new byte[1]), s_sendTimeout);
+        await buffer.FlushAsync(default);
+        buffer.Clear();
+
+        await Assert.That(sink.Records).Count().IsEqualTo(2);
+        await Assert.That(sink.Records[1]).IsNull();
+        await Assert.That(calls).IsEqualTo(1);
+    }
+
+    private sealed record NativeRecord(int Partition);
+
     private sealed class Sink : ITransport
     {
         public string Name => "sink";
@@ -120,6 +155,11 @@ public class AttemptSendBufferTests
         } = [];
 
         internal List<int> HeaderCapacities
+        {
+            get;
+        } = [];
+
+        internal List<NativeRecord?> Records
         {
             get;
         } = [];
@@ -135,6 +175,18 @@ public class AttemptSendBufferTests
                 !MemoryMarshal.TryGetArray(message.Headers, out var headers))
             {
                 throw new InvalidOperationException("Expected array-backed send storage.");
+            }
+
+            var headersForSend = new Dictionary<string, string>();
+
+            if (message.HasNativeTransforms)
+            {
+                Records.Add(message.ApplyNative(headersForSend, new NativeRecord(0)));
+            }
+            else
+            {
+                message.ApplyNative(headersForSend);
+                Records.Add(null);
             }
 
             Bodies.Add((body.Count, body.Array!.Length, new(body.Array)));
