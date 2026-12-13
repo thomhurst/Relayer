@@ -77,10 +77,22 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     {
         // Take moves unordered rows out of the source, so read ordered lanes first.
         _ordered?.Committed(rows, count);
-        var batch = RentBatch();
         // The database decides when stored schedules are due during its fenced claim.
-        batch.Take(rows, count);
-        Enqueue(batch);
+        OutboxDispatchBatch? batch = null;
+
+        for (var i = 0; i < count; i++)
+        {
+            if (OutboxDispatchBatch.Eligible(rows[i]))
+            {
+                batch ??= RentBatch();
+                batch.TakeRow(rows, i);
+            }
+        }
+
+        if (batch is not null)
+        {
+            Enqueue(batch);
+        }
     }
 
     protected override void LogFailure(Exception error)

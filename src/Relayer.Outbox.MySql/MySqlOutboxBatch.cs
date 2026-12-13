@@ -88,6 +88,7 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
 
         _count = 0;
         _batch.BatchCommands.Clear();
+        OutboxBufferRetention.Trim(_rows);
         _batch.Transaction = null;
         _batch.Connection = null;
     }

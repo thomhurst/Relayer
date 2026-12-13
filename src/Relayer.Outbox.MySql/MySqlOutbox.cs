@@ -179,6 +179,11 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
 
     internal void Committed()
     {
+        if (_count == 0)
+        {
+            return;
+        }
+
         _instrumentation?.AddOutboxPending(_count);
         _dispatcher?.Committed(_rows, _count);
     }
@@ -195,6 +200,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
             _rows[i].Clear();
         }
 
+        OutboxBufferRetention.Trim(_rows);
         _count = 0;
         _transaction = null;
     }

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -22,10 +23,49 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
         get;
     } = configuration;
 
-    public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+    private DbContext? _validatedWriter;
+
+    private OutboxContext? Saving(DbContext context)
     {
         Configuration.TenantBinding?.Validate();
-        var state = Outbox.Get(eventData.Context!, Configuration);
+        var state = Outbox.Find(context);
+
+        // A plain save needs writer validation but no transaction or row storage.
+        if (state is null && !ReferenceEquals(_validatedWriter, context))
+        {
+            Configuration.ValidateWriter(context);
+            _validatedWriter = context;
+        }
+
+        return state;
+    }
+
+    private static bool NeedsTransaction(OutboxContext state, InterceptionResult<int> result)
+    {
+        state.CheckTransaction();
+        state.EnsureTransactionAvailable();
+
+        if (result.HasResult)
+        {
+            state.DiscardUnsaved();
+            return false;
+        }
+
+        if (state.Count > 0 && state.Context.Database.CurrentTransaction is null)
+        {
+            return true;
+        }
+
+        state.BeginSave();
+        return false;
+    }
+
+    public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+    {
+        if (Saving(eventData.Context!) is not { } state)
+        {
+            return result;
+        }
 
         // EF can throw during change detection before it reports save failures.
         if (state.OwnedTransaction is { } unfinished)
@@ -33,21 +73,13 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
             state.DisposeOwnedTransaction(unfinished);
         }
 
-        state.CheckTransaction();
-        state.EnsureTransactionAvailable();
-
-        if (result.HasResult)
-        {
-            state.DiscardUnsaved();
-            return result;
-        }
-
-        if (state.Count > 0 && state.Context.Database.CurrentTransaction is null)
+        if (NeedsTransaction(state, result))
         {
             try
             {
                 ValidateExecutionStrategy(state.Context);
                 state.OwnedTransaction = state.Context.Database.BeginTransaction();
+                state.BeginSave();
             }
             catch
             {
@@ -56,48 +88,55 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
             }
         }
 
-        state.BeginSave();
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+        InterceptionResult<int> result, CancellationToken cancellationToken = default)
+    {
+        if (Saving(eventData.Context!) is { } state)
+        {
+            if (state.OwnedTransaction is { } unfinished)
+            {
+                return RestartAsync(state, unfinished, result);
+            }
+
+            if (NeedsTransaction(state, result))
+            {
+                return BeginAsync(state, result, cancellationToken);
+            }
+        }
+
+        return new(result);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<InterceptionResult<int>> RestartAsync(OutboxContext state, IDbContextTransaction unfinished,
+        InterceptionResult<int> result)
+    {
+        await state.DisposeOwnedTransactionAsync(unfinished).ConfigureAwait(false);
+        NeedsTransaction(state, result);
         return result;
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
-        InterceptionResult<int> result, CancellationToken cancellationToken = default)
+    private static async ValueTask<InterceptionResult<int>> BeginAsync(OutboxContext state, InterceptionResult<int> result,
+        CancellationToken cancellationToken)
     {
-        Configuration.TenantBinding?.Validate();
-        var state = Outbox.Get(eventData.Context!, Configuration);
-
-        if (state.OwnedTransaction is { } unfinished)
+        try
         {
-            await state.DisposeOwnedTransactionAsync(unfinished).ConfigureAwait(false);
-        }
-
-        state.CheckTransaction();
-        state.EnsureTransactionAvailable();
-
-        if (result.HasResult)
-        {
-            state.DiscardUnsaved();
+            ValidateExecutionStrategy(state.Context);
+            state.OwnedTransaction = await state.Context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            state.BeginSave();
             return result;
         }
-
-        if (state.Count > 0 && state.Context.Database.CurrentTransaction is null)
+        catch
         {
-            try
-            {
-                ValidateExecutionStrategy(state.Context);
-                state.OwnedTransaction = await state.Context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                state.Clear();
-                throw;
-            }
+            state.Clear();
+            throw;
         }
-
-        state.BeginSave();
-        return result;
     }
 
     private static void ValidateExecutionStrategy(DbContext context)
@@ -112,9 +151,7 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        var state = Outbox.Get(eventData.Context!, Configuration);
-
-        if (!state.Saving)
+        if (Outbox.Find(eventData.Context!) is not { Saving: true } state)
         {
             return result;
         }
@@ -129,42 +166,43 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
             }
             finally
             {
-                transaction.Dispose();
-                state.Clear();
+                state.DisposeOwnedTransaction(transaction);
             }
         }
 
         return result;
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData,
+    public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData,
         int result, CancellationToken cancellationToken = default)
     {
-        var state = Outbox.Get(eventData.Context!, Configuration);
-
-        if (!state.Saving)
+        if (Outbox.Find(eventData.Context!) is { Saving: true } state)
         {
+            state.Saved();
+
+            if (state.OwnedTransaction is { } transaction)
+            {
+                return CommitAsync(state, transaction, result, cancellationToken);
+            }
+        }
+
+        return new(result);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<int> CommitAsync(OutboxContext state, IDbContextTransaction transaction, int result,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
-
-        state.Saved();
-
-        if (state.OwnedTransaction is { } transaction)
+        finally
         {
-            try
-            {
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                await transaction.DisposeAsync().ConfigureAwait(false);
-                state.Clear();
-            }
+            await state.DisposeOwnedTransactionAsync(transaction).ConfigureAwait(false);
         }
-
-        return result;
     }
 
     public override void SaveChangesFailed(DbContextErrorEventData eventData)
@@ -189,7 +227,10 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
 
     private void Failed(DbContext context)
     {
-        var state = Outbox.Get(context, Configuration);
+        if (Outbox.Find(context) is not { } state)
+        {
+            return;
+        }
 
         if (state.OwnedTransaction is { } transaction)
         {
@@ -210,7 +251,10 @@ internal sealed class OutboxSaveChangesInterceptor(EntityFrameworkCoreOutbox out
 
     private async Task FailedAsync(DbContext context)
     {
-        var state = Outbox.Get(context, Configuration);
+        if (Outbox.Find(context) is not { } state)
+        {
+            return;
+        }
 
         if (state.OwnedTransaction is { } transaction)
         {

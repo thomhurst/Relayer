@@ -60,26 +60,38 @@ internal sealed class OutboxTransactionInterceptor(EntityFrameworkCoreOutbox out
         return result;
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction, TransactionEventData eventData,
+    public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction, TransactionEventData eventData,
         InterceptionResult result, CancellationToken cancellationToken = default)
     {
         try
         {
-            if (outbox.Prepare(transaction, result.IsSuppressed) is { } batch)
-            {
-                await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
-                outbox.ObserveCommit(transaction);
-            }
+            return outbox.Prepare(transaction, result.IsSuppressed) is { } batch
+                ? ExecuteAsync(batch, transaction, result, cancellationToken)
+                : new(result);
         }
         catch
         {
             outbox.Invalidate(transaction);
             throw;
         }
+    }
 
-        return result;
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<InterceptionResult> ExecuteAsync(IOutboxBatch batch, DbTransaction transaction, InterceptionResult result,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
+            outbox.ObserveCommit(transaction);
+            return result;
+        }
+        catch
+        {
+            outbox.Invalidate(transaction);
+            throw;
+        }
     }
 
     public override void TransactionCommitted(DbTransaction transaction, TransactionEndEventData eventData)

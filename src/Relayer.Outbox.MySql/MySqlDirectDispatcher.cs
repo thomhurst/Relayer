@@ -90,9 +90,22 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
     {
         // Take moves unordered rows out of the source, so read ordered lanes first.
         _ordered?.Committed(rows, count);
-        var batch = RentBatch();
-        batch.Take(rows, count, DateTimeOffset.UtcNow);
-        Enqueue(batch);
+        var now = DateTimeOffset.UtcNow;
+        OutboxDispatchBatch? batch = null;
+
+        for (var i = 0; i < count; i++)
+        {
+            if (OutboxDispatchBatch.Eligible(rows[i], now))
+            {
+                batch ??= RentBatch();
+                batch.TakeRow(rows, i);
+            }
+        }
+
+        if (batch is not null)
+        {
+            Enqueue(batch);
+        }
     }
 
     protected override void LogFailure(Exception error)

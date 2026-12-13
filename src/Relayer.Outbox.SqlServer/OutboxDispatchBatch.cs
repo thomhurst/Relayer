@@ -17,25 +17,32 @@ internal sealed class OutboxDispatchBatch
         get; private set;
     }
 
+    internal static bool Eligible(SqlServerBufferedMessage row)
+    {
+        return row.Lane is null;
+    }
+
     internal void Take(List<SqlServerBufferedMessage> source, int count)
     {
         for (var i = 0; i < count; i++)
         {
-            var row = source[i];
-
-            if (row.Lane is not null)
+            if (Eligible(source[i]))
             {
-                continue;
+                TakeRow(source, i);
             }
-
-            if (Count == Rows.Count)
-            {
-                Rows.Add(new());
-            }
-
-            source[i] = Rows[Count];
-            Rows[Count++] = row;
         }
+    }
+
+    internal void TakeRow(List<SqlServerBufferedMessage> source, int index)
+    {
+        if (Count == Rows.Count)
+        {
+            Rows.Add(new());
+        }
+
+        var row = source[index];
+        source[index] = Rows[Count];
+        Rows[Count++] = row;
     }
 
     // Both batches already own only unordered rows. Swap their reusable buffers;
@@ -70,6 +77,7 @@ internal sealed class OutboxDispatchBatch
             Rows[i].Clear();
         }
 
+        OutboxBufferRetention.Trim(Rows);
         Count = 0;
     }
 

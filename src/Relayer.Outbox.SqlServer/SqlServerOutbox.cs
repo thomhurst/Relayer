@@ -152,6 +152,11 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
 
     internal void Committed()
     {
+        if (_count == 0)
+        {
+            return;
+        }
+
         _instrumentation?.AddOutboxPending(_count);
         _dispatcher?.Committed(_rows, _count);
     }
@@ -168,6 +173,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
             _rows[i].Clear();
         }
 
+        OutboxBufferRetention.Trim(_rows);
         _count = 0;
         _ordered = false;
         _transaction = null;

@@ -131,19 +131,25 @@ internal sealed class PostgreSqlOutboxBatch : IOutboxBatch
 
     private void Clear()
     {
-        _ids.Clear();
-        _lanes.Clear();
-        _keys.Clear();
-        _transports.Clear();
-        _destinations.Clear();
-        _types.Clear();
-        _headers.Clear();
-        _bodies.Clear();
-        _created.Clear();
-        _delivery.Clear();
-        _tenants.Clear();
+        ClearColumn(_ids);
+        ClearColumn(_lanes);
+        ClearColumn(_keys);
+        ClearColumn(_transports);
+        ClearColumn(_destinations);
+        ClearColumn(_types);
+        ClearColumn(_headers);
+        ClearColumn(_bodies);
+        ClearColumn(_created);
+        ClearColumn(_delivery);
+        ClearColumn(_tenants);
         _command.Transaction = null;
         _command.Connection = null;
+    }
+
+    private static void ClearColumn<T>(List<T> column)
+    {
+        column.Clear();
+        OutboxBufferRetention.Trim(column);
     }
 
     public void Dispose()

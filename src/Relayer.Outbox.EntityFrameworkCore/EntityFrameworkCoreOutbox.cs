@@ -43,7 +43,7 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
         return ValueTask.CompletedTask;
     }
 
-    internal OutboxContext Get(DbContext context, OutboxConfiguration configuration)
+    internal OutboxContext? Find(DbContext context)
     {
         foreach (var state in _contexts)
         {
@@ -51,6 +51,16 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
             {
                 return state;
             }
+        }
+
+        return null;
+    }
+
+    internal OutboxContext Get(DbContext context, OutboxConfiguration configuration)
+    {
+        if (Find(context) is { } existing)
+        {
+            return existing;
         }
 
         configuration.ValidateWriter(context);
@@ -163,8 +173,12 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
             try
             {
                 instrumentation?.FinishOutboxCommit(state, committed: true);
-                instrumentation?.AddOutboxPending(state.Count);
-                state.Configuration.Committed(state.Rows, state.Count);
+
+                if (state.Count != 0)
+                {
+                    instrumentation?.AddOutboxPending(state.Count);
+                    state.Configuration.Committed(state.Rows, state.Count);
+                }
             }
             finally
             {
@@ -270,6 +284,7 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
             finally
             {
                 _sharedRows.Clear();
+                OutboxBufferRetention.Trim(_sharedRows);
             }
         }
 
@@ -691,6 +706,7 @@ internal sealed class OutboxContext(DbContext context, OutboxConfiguration confi
             Rows[i].Clear();
         }
 
+        OutboxBufferRetention.Trim(Rows);
         Count = 0;
         _savedCount = 0;
         _scheduled = default;
