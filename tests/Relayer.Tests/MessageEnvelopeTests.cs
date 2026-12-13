@@ -210,6 +210,18 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task Raw_mode_requires_explicit_mapping_even_when_CloudEvents_type_is_present()
+    {
+        var names = new HeaderNames();
+        var message = new NativeMessage(false);
+        message.Values[names.Type] = new WireString("orders;v=1");
+        var headers = new MessageHeaders<NativeMessage, NativeBinding>(message, names);
+
+        await Assert.That(() => headers.GetMessageType(MessageEnvelopeMode.Raw)).Throws<InvalidOperationException>().WithMessageContaining("mapping");
+        await Assert.That(message.ReadCount).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Missing_wire_type_requires_explicit_raw_mapping()
     {
         var headers = new MessageHeaders<NativeMessage, NativeBinding>(new NativeMessage(false), new HeaderNames());
