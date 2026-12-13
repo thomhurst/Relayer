@@ -1312,6 +1312,24 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Test_context_header_lookup_is_case_sensitive_even_with_case_insensitive_input()
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Tenant"] = "one" };
+        await Assert.That(headers["Tenant"]).IsEqualTo("one");
+        await Assert.That(headers["tenant"]).IsEqualTo("one");
+
+        var context = new TestMessageContext(new("harness.probe", 1), headers: headers);
+        await Assert.That(context.Headers.TryGetValue("Tenant", out var tenant)).IsTrue();
+        await Assert.That(tenant.ToString()).IsEqualTo("one");
+        await Assert.That(context.Headers.TryGetValue("tenant", out var missing)).IsFalse();
+        await Assert.That(missing).IsEqualTo(default(WireString));
+
+        var withoutHeaders = new TestMessageContext(new("harness.probe", 1));
+        await Assert.That(withoutHeaders.Headers.TryGetValue("tenant", out var absent)).IsFalse();
+        await Assert.That(absent).IsEqualTo(default(WireString));
+    }
+
+    [Test]
     public async Task Test_context_supports_headers_services_features_and_handler_invocation()
     {
         var headers = new Dictionary<string, string> { ["tenant"] = "one" };
