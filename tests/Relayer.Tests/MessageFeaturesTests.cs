@@ -34,6 +34,41 @@ public class MessageFeaturesTests
     }
 
     [Test]
+    public async Task Replacing_an_interface_feature_preserves_the_concrete_registration()
+    {
+        var features = new MessageFeatures();
+        var original = new FeatureA();
+        var replacement = new FeatureB();
+
+        features.Set<IFeature>(original);
+
+        await Assert.That(features.GetRequired<IFeature>()).IsSameReferenceAs(original);
+        await Assert.That(features.Get<FeatureA>()).IsNull();
+
+        features.Set(original);
+        features.Set<IFeature>(replacement);
+
+        await Assert.That(features.GetRequired<IFeature>()).IsSameReferenceAs(replacement);
+        await Assert.That(features.GetRequired<FeatureA>()).IsSameReferenceAs(original);
+    }
+
+    [Test]
+    public async Task Reusing_after_Clear_keeps_the_old_concrete_registration_absent()
+    {
+        var features = new MessageFeatures();
+        var original = new FeatureA();
+        var replacement = new FeatureB();
+        features.Set<IFeature>(original);
+        features.Set(original);
+
+        features.Clear();
+        features.Set<IFeature>(replacement);
+
+        await Assert.That(features.GetRequired<IFeature>()).IsSameReferenceAs(replacement);
+        await Assert.That(features.Get<FeatureA>()).IsNull();
+    }
+
+    [Test]
     public async Task Grows_beyond_initial_capacity()
     {
         var features = new MessageFeatures();
@@ -70,9 +105,13 @@ public class MessageFeaturesTests
         await Assert.That(features.Get<FeatureA>()).IsNull();
     }
 
-    private sealed class FeatureA;
+    private interface IFeature
+    {
+    }
 
-    private sealed class FeatureB;
+    private sealed class FeatureA : IFeature;
+
+    private sealed class FeatureB : IFeature;
 
     private sealed class FeatureC;
 
