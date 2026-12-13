@@ -112,11 +112,7 @@ public class HarnessTests
         var headers = new KeyValuePair<string, WireString>[] { new("ce_type", new("harness.probe;v=1")), new("ce_id", new("deletion")) };
         await sender.SendAsync(new Probe(42));
         await transport.SendAsync(new("probes", default, headers, orderingKey: new WireString(key), isTombstone: true), default);
-        var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<MessageTypeRegistry>(), serializer, static (_, _, _) => default)
-            .Handler(provider.GetRequiredService<HandlerRegistry>().Descriptors.Single(item => item.HandlerType == typeof(ProbeHandler)))
-            .Build(1);
-        var receive = new ReceivePipeline<OutgoingMessage, TombstoneBinding>(pipeline, new(), 1);
+        var receive = CreateTombstoneReceiver(provider, serializer);
         var body = new ArrayBufferWriter<byte>();
         serializer.Serialize(new Probe(7), body);
         await receive.ProcessAsync(new("probes", body.WrittenMemory, headers));
@@ -134,6 +130,43 @@ public class HarnessTests
         harness.Reset();
         await Assert.That(harness.Read<Tombstone<Probe>>(consumed).Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
         await Assert.That(dispatched.Read<Tombstone<Probe>>(serializer).Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
+    }
+
+    [Test]
+    public async Task Typed_serialized_reads_preserve_text_tombstone_keys_after_reset()
+    {
+        const string ExpectedKey = "tenant/東京";
+        await using var provider = CreateTombstoneProvider();
+        var harness = provider.GetRequiredService<RelayerHarness>();
+        var serializer = provider.GetRequiredService<IMessageSerializer>();
+        var receive = CreateTombstoneReceiver(provider, serializer);
+        var headers = new KeyValuePair<string, WireString>[] { new("ce_type", new("harness.probe;v=1")), new("ce_id", new("deletion")) };
+        var deletion = new OutgoingMessage("probes", default, headers, orderingKey: new WireString(ExpectedKey), isTombstone: true);
+
+        await provider.GetRequiredService<ITransport>().SendAsync(deletion, default);
+        await receive.ProcessAsync(deletion);
+        await harness.WaitForIdleAsync().WaitAsync(s_limit);
+
+        var dispatched = harness.Dispatched.Single();
+        var consumed = harness.Consumed.Single();
+        await Assert.That(dispatched.TombstoneKey?.Text).IsEqualTo(ExpectedKey);
+        await Assert.That(consumed.TombstoneKey?.Text).IsEqualTo(ExpectedKey);
+        await Assert.That(harness.GetDispatched<Tombstone<Probe>>().Single().Key.Text).IsEqualTo(ExpectedKey);
+        await Assert.That(harness.GetConsumed<Tombstone<Probe>>().Single().Key.Text).IsEqualTo(ExpectedKey);
+
+        harness.Reset();
+        await Assert.That(dispatched.Read<Tombstone<Probe>>(serializer).Key.Text).IsEqualTo(ExpectedKey);
+        await Assert.That(harness.Read<Tombstone<Probe>>(consumed).Key.Text).IsEqualTo(ExpectedKey);
+    }
+
+    private static ReceivePipeline<OutgoingMessage, TombstoneBinding> CreateTombstoneReceiver(
+        ServiceProvider provider, IMessageSerializer serializer)
+    {
+        var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<MessageTypeRegistry>(), serializer, static (_, _, _) => default)
+            .Handler(provider.GetRequiredService<HandlerRegistry>().Descriptors.Single(item => item.HandlerType == typeof(ProbeHandler)))
+            .Build(1);
+        return new ReceivePipeline<OutgoingMessage, TombstoneBinding>(pipeline, new(), 1);
     }
 
     private static ServiceProvider CreateTombstoneProvider(bool logicalOnly = false)
