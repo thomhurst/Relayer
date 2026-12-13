@@ -143,6 +143,33 @@ public class SendTransportTests
     }
 
     [Test]
+    public async Task Null_record_transform_is_rejected_without_registering_a_callback()
+    {
+        var options = new SendOptions();
+
+        var exception = await Assert.That(() => options.TransformNative<NativeRecord>(null!))
+            .Throws<ArgumentNullException>();
+
+        await Assert.That(exception!.ParamName).IsEqualTo("configure");
+        await Assert.That(options.HasNativeConfigurators()).IsFalse();
+    }
+
+    [Test]
+    public async Task Null_record_transform_result_stops_the_next_native_callback()
+    {
+        var options = new SendOptions()
+            .TransformNative<NativeRecord>(static _ => null!)
+            .ConfigureNative<NativeMessage>(static message => message.Value = 42);
+        var outgoing = new OutgoingMessage("orders", ReadOnlyMemory<byte>.Empty, options: options);
+        var native = new NativeMessage { Value = 7 };
+
+        await Assert.That(() => outgoing.ApplyNative(native, new NativeRecord("original", 0)))
+            .Throws<InvalidOperationException>()
+            .WithMessageContaining("returned null");
+        await Assert.That(native.Value).IsEqualTo(7);
+    }
+
+    [Test]
     public async Task Mismatched_record_transform_fails_before_the_next_native_callback()
     {
         var options = new SendOptions()
