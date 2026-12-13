@@ -107,34 +107,58 @@ public class AcceptedIdentityTests
     }
 
     [Test]
+    public async Task Consumer_rejects_invalid_alias_lists_without_registering_the_valid_prefix()
+    {
+        var alias = new MessageType("rsvp.updated", 1);
+        ArgumentException? blankName = null;
+        ArgumentException? invalidVersion = null;
+        ArgumentException? nullNames = null;
+        ArgumentException? nullIdentities = null;
+
+        await using var provider = ConsumerProvider(consumer =>
+        {
+            blankName = Capture(() => consumer.Accepts<RsvpChanged>(alias.Name, " "));
+            invalidVersion = Capture(() => consumer.Accepts<RsvpChanged>(alias, new MessageType("rsvp.withdrawn", 0)));
+            nullNames = Capture(() => consumer.Accepts<RsvpChanged>((string[])null!));
+            nullIdentities = Capture(() => consumer.Accepts<RsvpChanged>((MessageType[])null!));
+            consumer.Accepts<RsvpChanged>(alias);
+        });
+
+        await Assert.That(blankName).IsTypeOf<ArgumentException>();
+        await Assert.That(invalidVersion).IsTypeOf<ArgumentOutOfRangeException>();
+        await Assert.That(nullNames).IsTypeOf<ArgumentNullException>();
+        await Assert.That(nullNames?.ParamName).IsEqualTo("names");
+        await Assert.That(nullIdentities).IsTypeOf<ArgumentNullException>();
+        await Assert.That(nullIdentities?.ParamName).IsEqualTo("identities");
+        await AssertSingleDispatch(provider, alias);
+
+        static ArgumentException? Capture(Action register)
+        {
+            try
+            {
+                register();
+                return null;
+            }
+            catch (ArgumentException error)
+            {
+                return error;
+            }
+        }
+    }
+
+    [Test]
     public async Task Consumer_preserves_declared_and_dispatched_identities_when_the_caller_reuses_the_array()
     {
         var original = new MessageType("rsvp.recorded", 1);
         var replacement = new MessageType("rsvp.updated", 1);
         var identities = new[] { original };
-        var observed = Channel.CreateUnbounded<(MessageType, RsvpChanged)>();
-        var services = new ServiceCollection();
-        services.AddSingleton(observed);
-        services.AddRelayer(relayer =>
+        await using var provider = ConsumerProvider(consumer =>
         {
-            relayer.AddMessageTypesFromThisAssembly();
-            relayer.InMemory("local", transport => transport.Consume("rsvps", consumer =>
-            {
-                consumer.Handler<Changes>().Accepts<RsvpChanged>(identities);
-                identities[0] = replacement;
-            }));
+            consumer.Accepts<RsvpChanged>(identities);
+            identities[0] = replacement;
         });
 
-        await using var provider = services.BuildServiceProvider();
-        var definition = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0];
-        await Assert.That(definition.MessageAliases.Single().Identity).IsEqualTo(original);
-
-        var pipeline = Builder(provider).ConfigureConsumer(provider, definition).Handler(Handler(provider)).Build(1);
-        using var accepted = pipeline.RentContext(Message(provider, original));
-        await pipeline.ProcessAsync(accepted);
-        await Assert.That(observed.Reader.TryRead(out var received)).IsTrue();
-        await Assert.That(received).IsEqualTo((original, new RsvpChanged("guest")));
-
+        var pipeline = await AssertSingleDispatch(provider, original);
         using var unknown = pipeline.RentContext(Message(provider, replacement));
         var error = await Assert.That(async () => await pipeline.ProcessAsync(unknown)).Throws<UnknownMessageTypeException>();
         await Assert.That(error?.MessageType).IsEqualTo(replacement);
@@ -195,6 +219,36 @@ public class AcceptedIdentityTests
                 await service.StopAsync(default);
             }
         }
+    }
+
+    private static ServiceProvider ConsumerProvider(Action<IConsumerBuilder> configure)
+    {
+        var observed = Channel.CreateUnbounded<(MessageType, RsvpChanged)>();
+        var services = new ServiceCollection();
+        services.AddSingleton(observed);
+        services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.InMemory("local", transport =>
+                transport.Consume("rsvps", consumer => configure(consumer.Handler<Changes>())));
+        });
+
+        return services.BuildServiceProvider();
+    }
+
+    private static async Task<ConsumePipeline> AssertSingleDispatch(ServiceProvider provider, MessageType original)
+    {
+        var observed = provider.GetRequiredService<Channel<(MessageType, RsvpChanged)>>();
+        var definition = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0];
+        await Assert.That(definition.MessageAliases.Single().Identity).IsEqualTo(original);
+
+        var pipeline = Builder(provider).ConfigureConsumer(provider, definition).Handler(Handler(provider)).Build(1);
+        using var accepted = pipeline.RentContext(Message(provider, original));
+        await pipeline.ProcessAsync(accepted);
+        await Assert.That(observed.Reader.TryRead(out var received)).IsTrue();
+        await Assert.That(received).IsEqualTo((original, new RsvpChanged("guest")));
+        await Assert.That(observed.Reader.Count).IsEqualTo(0);
+        return pipeline;
     }
 
     private static ServiceProvider Provider()
