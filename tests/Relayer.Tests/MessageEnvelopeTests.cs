@@ -237,6 +237,17 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task WireString_constructor_rejects_null_text_but_accepts_empty_text()
+    {
+        var error = await Assert.That(() => new WireString((string)null!)).Throws<ArgumentNullException>();
+        await Assert.That(error!.ParamName).IsEqualTo("text");
+
+        var value = new WireString(string.Empty);
+        await Assert.That(value.IsEmpty).IsTrue();
+        await Assert.That(value.Text).IsEqualTo(string.Empty);
+    }
+
+    [Test]
     public async Task Native_header_lookup_is_lazy_and_preserves_original_storage()
     {
         var message = new NativeMessage(true);
