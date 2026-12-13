@@ -11,6 +11,20 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class PostgreSqlOutboxStoreTests
 {
     [Test]
+    public async Task Reads_reuse_distinct_bounded_row_buffers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await CreateSchema(source);
+        await Insert(source, new(), Guid.CreateVersion7(), now);
+        await Insert(source, new(), Guid.CreateVersion7(), now);
+        var store = new PostgreSqlOutboxStore(source);
+        await Relayer.TestFixtures.OutboxRowBufferAssertions.VerifyAsync(source, store, now);
+    }
+
+    [Test]
     public async Task Reads_are_bounded_ordered_due_and_lossless_with_custom_identifiers()
     {
         await using var fixture = new PostgreSqlFixture();

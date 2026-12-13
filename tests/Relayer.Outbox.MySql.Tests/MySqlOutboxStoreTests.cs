@@ -9,6 +9,19 @@ namespace Relayer.Outbox.MySql.Tests;
 public sealed class MySqlOutboxStoreTests
 {
     [Test]
+    public async Task Reads_reuse_distinct_bounded_row_buffers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var fixture = new MySqlFixture();
+        await fixture.StartAsync();
+        await fixture.Insert(Guid.CreateVersion7(), now);
+        await fixture.Insert(Guid.CreateVersion7(), now);
+        var source = fixture.Source;
+        using var store = new MySqlOutboxStore(source);
+        await Relayer.TestFixtures.OutboxRowBufferAssertions.VerifyAsync(source, store, now);
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(1)]
     [Arguments(2)]

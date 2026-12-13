@@ -28,7 +28,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
     private readonly MySqlStoreParameters _boundedCount;
     private readonly MySqlDispatchMutations _claimBatch;
     private readonly MySqlDispatchMutations _completeBatch;
-    private readonly List<HeaderSlot> _headers = [];
+    private readonly List<DurableOutboxRowBuffer> _rows = [];
     private readonly byte[] _readId = new byte[16];
     private bool _disposed;
 
@@ -172,18 +172,13 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
 
             try
             {
-                if (_headers.Count == count)
+                if (_rows.Count == count)
                 {
-                    _headers.Add(new());
+                    _rows.Add(new());
                 }
 
-                var slot = _headers[count];
-                var headers = DurableOutboxHeaderCodec.Read(reader.GetFieldValue<byte[]>(5), ref slot.Entries);
-
-                if (includeOrderedSequence)
-                {
-                    headers = OrderedSequenceHeader.Add(headers.Span, ref slot.OrderedEntries, slot.Sequence, reader.GetInt64(13));
-                }
+                var slot = _rows[count];
+                var headers = slot.ReadHeaders(reader, includeOrderedSequence ? reader.GetInt64(13) : null);
 
                 var transport = reader.GetString(1);
                 var type = reader.GetString(2);
@@ -194,7 +189,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
                     throw new InvalidDataException("Transport, message type and destination must be nonempty.");
                 }
 
-                var message = new OutgoingMessage(target, reader.GetFieldValue<byte[]>(4), headers,
+                var message = new OutgoingMessage(target, slot.ReadBody(reader), headers,
                     reader.IsDBNull(6) ? null : new WireString(reader.GetString(6)),
                     reader.IsDBNull(7) ? null : Utc(reader.GetDateTime(7)));
                 destination.Span[count++] = new(id, transport, type, message, Utc(reader.GetDateTime(8)),
@@ -578,17 +573,6 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         _boundedCount.Command.Dispose();
         _claimBatch.Dispose();
         _completeBatch.Dispose();
-        _headers.Clear();
-    }
-
-    private sealed class HeaderSlot
-    {
-        internal KeyValuePair<string, WireString>[] Entries = [];
-        internal KeyValuePair<string, WireString>[] OrderedEntries = [];
-
-        internal byte[] Sequence
-        {
-            get;
-        } = new byte[20];
+        _rows.Clear();
     }
 }
