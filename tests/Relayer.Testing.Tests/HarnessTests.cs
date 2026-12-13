@@ -1323,6 +1323,26 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task ReplyAsync_rejects_a_standalone_context_before_resolving_services()
+    {
+        var names = new HeaderNames();
+        var headers = new Dictionary<string, string>
+        {
+            [names.ReplyTo] = "replies",
+            [names.CorrelationId] = "request-1"
+        };
+        var services = new RecordingServiceProvider();
+        var context = new TestMessageContext(new("harness.probe", 1), services, headers);
+        var response = new Probe(1);
+
+        await Assert.That(async () => await context.ReplyAsync(response))
+            .Throws<InvalidOperationException>().WithMessageContaining("consume pipeline");
+        await Assert.That(async () => await context.ReplyAsync(response, CancellationToken.None))
+            .Throws<InvalidOperationException>().WithMessageContaining("consume pipeline");
+        await Assert.That(services.Lookups).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Test_context_header_lookup_is_case_sensitive_even_with_case_insensitive_input()
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Tenant"] = "one" };
@@ -1447,6 +1467,20 @@ public class HarnessTests
         });
         services.AddRelayerHarness();
         await Assert.That(() => services.AddRelayerHarness()).Throws<InvalidOperationException>();
+    }
+
+    private sealed class RecordingServiceProvider : IServiceProvider
+    {
+        public int Lookups
+        {
+            get; private set;
+        }
+
+        public object? GetService(Type serviceType)
+        {
+            Lookups++;
+            return null;
+        }
     }
 
     private sealed record Marker(int Value);
