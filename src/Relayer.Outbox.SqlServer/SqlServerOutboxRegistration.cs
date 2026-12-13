@@ -29,12 +29,13 @@ public static class SqlServerOutboxRegistration
             SqlServerOutbox.ValidateOptions(options);
         }
 
+        services.TryAddSingleton<SqlServerOutboxBatch.CompletedReads>();
         services.TryAddScoped<SqlServerOutbox>(provider =>
         {
             var snapshot = provider.GetRequiredService<IOptionsSnapshot<SqlServerOutboxOptions>>();
             var dispatcher = snapshot.Value.DispatchStoreName is { } name
                 ? provider.GetRequiredKeyedService<SqlServerDirectDispatcher>(name) : null;
-            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher);
+            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher, provider.GetRequiredService<SqlServerOutboxBatch.CompletedReads>());
         });
         services.TryAddScoped<IOutboxEnlistment>(static provider => provider.GetRequiredService<SqlServerOutbox>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<SqlServerOutboxOptions>, Validator>());

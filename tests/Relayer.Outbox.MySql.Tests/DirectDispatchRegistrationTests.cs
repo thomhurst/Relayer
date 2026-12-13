@@ -11,6 +11,25 @@ public sealed class DirectDispatchRegistrationTests
     private const string ConnectionString = "Server=localhost;Database=orders";
 
     [Test]
+    public async Task Validated_writer_cache_rechecks_changed_connection_settings()
+    {
+        using var source = new MySqlConnector.MySqlDataSource(ConnectionString);
+        await using var provider = new ServiceCollection().AddLogging()
+            .AddRelayerMySqlDirectDispatch("store", source).BuildServiceProvider();
+        var dispatcher = provider.GetRequiredKeyedService<MySqlDirectDispatcher>("store");
+        using var writer = new MySqlConnector.MySqlConnection(ConnectionString + ";User ID=writer");
+        dispatcher.ValidateConnection(writer);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        dispatcher.ValidateConnection(writer);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        await Assert.That(allocated).IsEqualTo(0L);
+        writer.ConnectionString = "Server=other;Database=orders";
+        await Assert.That(() => dispatcher.ValidateConnection(writer)).Throws<InvalidOperationException>();
+        writer.ConnectionString = "Server=localhost;Database=other";
+        await Assert.That(() => dispatcher.ValidateConnection(writer)).Throws<InvalidOperationException>();
+    }
+
+    [Test]
     [Arguments(false, 1L)]
     [Arguments(true, 1L)]
     [Arguments(false, TimeSpan.TicksPerMicrosecond - 1)]

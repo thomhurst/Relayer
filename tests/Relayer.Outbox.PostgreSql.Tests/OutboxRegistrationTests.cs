@@ -15,6 +15,27 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class OutboxRegistrationTests
 {
     [Test]
+    public async Task Scopes_share_SQL_only_for_matching_identifiers()
+    {
+        using var provider = new ServiceCollection().AddRelayerEntityFrameworkCoreOutbox().BuildServiceProvider();
+
+        PostgreSqlOutboxConfiguration Configure(string prefix)
+        {
+            using var scope = provider.CreateScope();
+            var options = new EntityFrameworkCoreOutboxOptions { TablePrefix = prefix };
+            return new DbContextOptionsBuilder().AddRelayerOutbox(scope.ServiceProvider, options)
+                .Options.FindExtension<PostgreSqlOutboxConfiguration>()!;
+        }
+
+        var first = Configure("orders_");
+        var second = Configure("orders_");
+        await Assert.That(ReferenceEquals(first.InsertSql, second.InsertSql)).IsTrue();
+        await Assert.That(ReferenceEquals(first.InboxInsertSql, second.InboxInsertSql)).IsTrue();
+        await Assert.That(Configure("other_").InsertSql).Contains("other_outbox");
+        await Assert.That(() => Configure(new string('�', 22))).Throws<ArgumentException>();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Keyed_enlistment_coexists_with_the_default_outbox(bool useEntityFrameworkCore)

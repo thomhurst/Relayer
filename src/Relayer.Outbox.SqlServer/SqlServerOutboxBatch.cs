@@ -22,9 +22,9 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
     private readonly PayloadTextReader _text;
     private readonly PayloadStream _stream;
 
-    internal SqlServerOutboxBatch()
+    internal SqlServerOutboxBatch(CompletedReads? reads = null)
     {
-        var reads = new CompletedReads();
+        reads ??= new CompletedReads();
         _text = new(reads);
         _stream = new(reads);
     }
@@ -295,20 +295,30 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
         throw new NotSupportedException();
     }
 
-    // SqlClient 7.1.1 streams in 4096-byte/character chunks through Task-returning methods.
-    // Cache completed results after warmup instead of allocating a Task per column/chunk.
-    private sealed class CompletedReads
+    // SqlClient streams 4096 bytes or characters through Task-returning methods.
+    // Share completed tasks across scopes without keeping process-wide mutable state.
+    internal sealed class CompletedReads
     {
-        private Task<int>?[] _results = new Task<int>?[4097];
+        private Task<int>?[]? _results;
 
         internal Task<int> Get(int count)
         {
-            if (count >= _results.Length)
+            if (count > 4096)
             {
-                Array.Resize(ref _results, count + 1);
+                return Task.FromResult(count);
             }
 
-            return _results[count] ??= Task.FromResult(count);
+            var results = LazyInitializer.EnsureInitialized(ref _results, static () => new Task<int>?[4097]);
+            ref var slot = ref results[count];
+            var cached = Volatile.Read(ref slot);
+
+            if (cached is not null)
+            {
+                return cached;
+            }
+
+            var task = Task.FromResult(count);
+            return Interlocked.CompareExchange(ref slot, task, null) ?? task;
         }
     }
 

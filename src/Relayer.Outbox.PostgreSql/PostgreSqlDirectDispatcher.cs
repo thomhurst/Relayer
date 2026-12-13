@@ -23,6 +23,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
     private bool _deferSettlement;
     private readonly NpgsqlDataSource _source;
     private readonly PostgreSqlDatabaseTarget _target;
+    private string? _validatedWriterConnectionString;
     private readonly bool _retainSentMessages;
     private readonly int _maxDispatchAttempts;
     private bool _schemaValidated;
@@ -118,12 +119,21 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
             throw new InvalidOperationException("Set Database in the PostgreSQL outbox writer and direct dispatcher connection settings when the database cannot be inferred from Username.");
         }
 
+        var connectionString = writer.ConnectionString;
+
+        if (database == _target.Database && connectionString == Volatile.Read(ref _validatedWriterConnectionString))
+        {
+            return;
+        }
+
         PostgreSqlDatabaseTarget? writerTarget = null;
 
         if (!_target.MatchesWriter(_source.ConnectionString, writer, ref writerTarget))
         {
             throw new InvalidOperationException("The outbox transaction and its direct dispatcher must use the same PostgreSQL host, port and database.");
         }
+
+        Volatile.Write(ref _validatedWriterConnectionString, connectionString);
     }
 
     internal void ValidateLocal(PostgreSqlLocalTransport local)

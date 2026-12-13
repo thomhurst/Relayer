@@ -70,13 +70,25 @@ public static class PostgreSqlOutboxSchema
         return result.ToString();
     }
 
-    internal static string QuoteIdentifier(string identifier)
+    internal static void ValidateIdentifiers(string? schema, string tablePrefix)
     {
-        if (identifier.Length == 0 || identifier.Contains('\0') || Encoding.UTF8.GetByteCount(identifier) > 63)
+        ValidateIdentifier(schema ?? "public", 0);
+        ArgumentNullException.ThrowIfNull(tablePrefix);
+        // Longest suffix in the schema, measured in ASCII bytes or UTF-16 code units.
+        ValidateIdentifier(tablePrefix, "outbox_unordered_idx".Length);
+    }
+
+    private static void ValidateIdentifier(string identifier, int suffixLength)
+    {
+        if ((identifier.Length == 0 && suffixLength == 0) || identifier.Contains('\0') || Encoding.UTF8.GetByteCount(identifier) > 63 - suffixLength)
         {
             throw new ArgumentException("PostgreSQL identifiers must be nonempty, contain no NUL, and fit in 63 UTF-8 bytes.", nameof(identifier));
         }
+    }
 
+    internal static string QuoteIdentifier(string identifier)
+    {
+        ValidateIdentifier(identifier, 0);
         return "\"" + identifier.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
     }
 }

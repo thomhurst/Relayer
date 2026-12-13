@@ -230,7 +230,7 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDis
 
     internal static void ValidateOptions(PostgreSqlOutboxOptions options)
     {
-        _ = PostgreSqlOutboxSchema.CreateScript(options);
+        PostgreSqlOutboxSchema.ValidateIdentifiers(options.Schema, options.TablePrefix);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxDispatchAttempts);
 
         if (options.Lanes <= 0)
