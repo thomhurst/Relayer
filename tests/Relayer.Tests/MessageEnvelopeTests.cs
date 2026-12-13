@@ -8,6 +8,19 @@ namespace Relayer.Tests;
 public class MessageEnvelopeTests
 {
     [Test]
+    public async Task Constructor_accepts_relative_source_and_rejects_malformed_uri()
+    {
+        var type = new MessageType("orders", 1);
+        var names = new HeaderNames();
+
+        _ = new MessageEnvelope(type, "orders", names);
+        var error = await Assert.That(() => new MessageEnvelope(type, "http://[", names))
+            .Throws<ArgumentException>();
+
+        await Assert.That(error?.ParamName).IsEqualTo("source");
+    }
+
+    [Test]
     public async Task Constructor_rejects_invalid_route_settings()
     {
         var type = new MessageType("orders", 1);
