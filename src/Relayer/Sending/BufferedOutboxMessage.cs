@@ -6,8 +6,10 @@ namespace Relayer;
 
 internal sealed class BufferedOutboxMessage
 {
-    private readonly ArrayBufferWriter<byte> _buffer = new();
+    private ArrayBufferWriter<byte> _buffer = new();
     private KeyValuePair<string, WireString>[] _decodedHeaders = [];
+
+    internal int RetainedBytes => _buffer.Capacity;
 
     internal string Transport
     {
@@ -166,12 +168,7 @@ internal sealed class BufferedOutboxMessage
         Lane = null;
         Body = Headers = default;
         OrderingKey = null;
-        // Retain decoded names for the codec's next use, but release all borrowed payload slices.
-        for (var i = 0; i < _decodedHeaders.Length; i++)
-        {
-            _decodedHeaders[i] = new(_decodedHeaders[i].Key, default);
-        }
-
-        _buffer.Clear();
+        OutboxBufferRetention.ReleaseHeaders(ref _decodedHeaders);
+        OutboxBufferRetention.Reset(ref _buffer);
     }
 }

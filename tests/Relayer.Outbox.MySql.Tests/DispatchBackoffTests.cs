@@ -68,9 +68,10 @@ public sealed class DispatchBackoffTests
             await Assert.That(reader.GetInt32(0)).IsEqualTo(attempt + 1);
             await Assert.That(reader.GetString(1)).IsEqualTo("pending");
             var due = reader.GetDateTime(2);
-            var after = reader.GetDateTime(3);
+            var after = mode == "direct" ? DateTime.UtcNow : reader.GetDateTime(3);
             var delay = Math.Min(300, Math.Pow(2, Math.Min(attempt, 9)));
-            await Assert.That(due >= before.AddSeconds(delay) && due <= after.AddSeconds(delay)).IsTrue();
+            await Assert.That(due >= before.AddSeconds(delay) && due <= after.AddSeconds(delay)).IsTrue()
+                .Because($"{mode} attempt {attempt + 1}, due {due:O}, delay {delay}s, clock range {before:O} to {after:O}");
             await Assert.That(reader.GetBoolean(4)).IsTrue();
             await Assert.That(reader.GetInt64(5)).IsEqualTo(0L);
             await Assert.That(poison).IsEqualTo(0L);
@@ -92,11 +93,18 @@ public sealed class DispatchBackoffTests
 
         Task MakeReady()
         {
-            return database.Execute("UPDATE relayer_outbox SET deliver_at=UTC_TIMESTAMP(6); UPDATE relayer_leases SET expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(6))");
+            return database.Execute("UPDATE relayer_outbox SET deliver_at=NULL; UPDATE relayer_leases SET expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(6))");
         }
 
         async Task<DateTime> Clock()
         {
+            // Direct retries bind host UTC truncated to microseconds. Recovery and ordered SQL use server UTC.
+            if (mode == "direct")
+            {
+                var now = DateTime.UtcNow;
+                return now.AddTicks(-(now.Ticks % TimeSpan.TicksPerMicrosecond));
+            }
+
             await using var command = database.Source.CreateCommand("SELECT UTC_TIMESTAMP(6)");
             return (DateTime)(await command.ExecuteScalarAsync())!;
         }

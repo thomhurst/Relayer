@@ -6,6 +6,21 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class OutboxHeaderCodecTests
 {
     [Test]
+    public async Task Cached_names_follow_exact_bytes_across_ascii_and_unicode_changes()
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        KeyValuePair<string, WireString>[] entries = [];
+
+        foreach (var name in new[] { "aa", "aA", "é", "é", "zz", "a", "ø", "é" })
+        {
+            buffer.ResetWrittenCount();
+            OutboxHeaderCodec.Write(buffer, [new(name, new("value"))]);
+            var decoded = OutboxHeaderCodec.Read(buffer.WrittenMemory, ref entries);
+            await Assert.That(decoded.Span[0].Key).IsEqualTo(name);
+        }
+    }
+
+    [Test]
     public async Task Warm_codec_preserves_names_and_bytes_without_allocating()
     {
         KeyValuePair<string, WireString>[] headers = [new("type", new("order.v1")), new(new string('é', 300), new(new byte[] { 255, 0, 254 })), new("empty", new(""))];

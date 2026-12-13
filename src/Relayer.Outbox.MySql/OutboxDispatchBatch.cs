@@ -17,25 +17,32 @@ internal sealed class OutboxDispatchBatch
         get; private set;
     }
 
+    internal static bool Eligible(BufferedOutboxMessage row, DateTimeOffset now)
+    {
+        return row.Lane is null && (row.DeliverAt is not { } due || due <= now);
+    }
+
     internal void Take(List<BufferedOutboxMessage> source, int count, DateTimeOffset now, bool recovered = false)
     {
         for (var i = 0; i < count; i++)
         {
-            var row = source[i];
-
-            if (!recovered && (row.Lane is not null || row.DeliverAt > now))
+            if (recovered || Eligible(source[i], now))
             {
-                continue;
+                TakeRow(source, i);
             }
-
-            if (Count == Rows.Count)
-            {
-                Rows.Add(new());
-            }
-
-            source[i] = Rows[Count];
-            Rows[Count++] = row;
         }
+    }
+
+    internal void TakeRow(List<BufferedOutboxMessage> source, int index)
+    {
+        if (Count == Rows.Count)
+        {
+            Rows.Add(new());
+        }
+
+        var row = source[index];
+        source[index] = Rows[Count];
+        Rows[Count++] = row;
     }
 
     // Both batches already own only eligible unordered rows. Swap their reusable buffers;
@@ -70,6 +77,7 @@ internal sealed class OutboxDispatchBatch
             Rows[i].Clear();
         }
 
+        OutboxBufferRetention.Trim(Rows);
         Count = 0;
     }
 

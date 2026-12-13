@@ -113,6 +113,8 @@ internal sealed class MySqlServer : IAsyncDisposable
     {
         _started = true;
         await _docker.RunAsync(["run", "--detach", "--rm", "--name", _name, "--publish", "127.0.0.1::3306",
+            // Parallel schema creation shares the Docker disk with other test sessions. This server lives only for this session.
+            "--tmpfs", "/var/lib/mysql",
             "--env", "MYSQL_ROOT_PASSWORD=relayer-test", "--env", "MYSQL_ROOT_HOST=%", "mysql:8.4",
             // Every test shares this server: allow their combined sessions.
             "--max-connections=1000"]);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Data;
 using BenchmarkDotNet.Attributes;
 using Microsoft.Data.SqlClient;
@@ -34,7 +35,7 @@ public class SqlServerOutboxBufferBenchmarks
     public int CopyAndRelease()
     {
         _row.Copy(_record, 32);
-        var size = ((MemoryStream)_row.Values[6]).Length + ((MemoryStream)_row.Values[7]).Length;
+        var size = ((ArrayBufferWriter<byte>)_row.GetValue(6)).WrittenCount + ((ArrayBufferWriter<byte>)_row.GetValue(7)).WrittenCount;
         _row.Clear();
         return checked((int)size);
     }

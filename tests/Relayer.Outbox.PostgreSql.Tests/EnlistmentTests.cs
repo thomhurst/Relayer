@@ -20,6 +20,47 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class EnlistmentTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Ordinary_saves_defer_state_until_a_transaction_can_enlist(bool synchronous)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<OrdersContext>();
+        var outbox = scope.ServiceProvider.GetRequiredService<EntityFrameworkCoreOutbox>();
+
+        for (var i = 1; i <= 2; i++)
+        {
+            db.Add(new Order { Id = i });
+
+            if (synchronous)
+            {
+                db.SaveChanges();
+            }
+            else
+            {
+                await db.SaveChangesAsync();
+            }
+
+            await Assert.That(outbox.Find(db)).IsNull();
+        }
+
+        await using (var empty = await db.Database.BeginTransactionAsync())
+        {
+            await empty.CommitAsync();
+        }
+
+        await Assert.That(outbox.IsActive).IsFalse();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        await scope.ServiceProvider.GetRequiredService<ISender>().SendViaOutboxAsync(new Probe(3));
+        await transaction.CommitAsync();
+        await Assert.That(await database.Count()).IsEqualTo(1);
+        await Assert.That(outbox.IsActive).IsFalse();
+    }
+
+    [Test]
     public async Task Orders_model_has_relational_metadata_before_first_save()
     {
         var options = new DbContextOptionsBuilder<OrdersContext>()
@@ -1063,6 +1104,19 @@ public class EnlistmentTests
         await transaction.CommitAsync();
         await Assert.That(await database.Count()).IsEqualTo(7000L);
         await Assert.That(await database.Scalar("SELECT count(*) FROM batch_log")).IsEqualTo(1L);
+
+        var state = scope.ServiceProvider.GetRequiredService<EntityFrameworkCoreOutbox>().Find(db)!;
+        await Assert.That(state.Rows.Capacity).IsLessThanOrEqualTo(1024);
+        await using var next = await db.Database.BeginTransactionAsync();
+        await outbox.EnlistAsync(
+            record with
+            {
+                Id = Guid.CreateVersion7()
+            },
+            default
+        );
+        await next.CommitAsync();
+        await Assert.That(await database.Count()).IsEqualTo(7001L);
     }
 
     [Test]

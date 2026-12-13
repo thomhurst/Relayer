@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections;
 using System.Data;
 using System.Data.Common;
@@ -165,8 +166,7 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
 
     public override Stream GetStream(int ordinal)
     {
-        var stream = (MemoryStream)GetValue(ordinal);
-        _stream.Reset(stream.GetBuffer().AsMemory(0, checked((int)stream.Length)));
+        _stream.Reset(((ArrayBufferWriter<byte>)GetValue(ordinal)).WrittenMemory);
         return _stream;
     }
 

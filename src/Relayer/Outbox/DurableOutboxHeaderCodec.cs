@@ -88,6 +88,12 @@ internal static class DurableOutboxHeaderCodec
 
     private static bool Matches(string text, ReadOnlySpan<byte> utf8)
     {
+        // Equal UTF-16 and UTF-8 lengths can only match for ASCII.
+        if (text.Length == utf8.Length)
+        {
+            return Ascii.Equals(text, utf8);
+        }
+
         if (Encoding.UTF8.GetByteCount(text) != utf8.Length)
         {
             return false;
