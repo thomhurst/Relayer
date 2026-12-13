@@ -19,6 +19,7 @@ public class ConsumerMiddlewareTests
             services.AddRelayer(relayer =>
             {
                 relayer.AddMessageTypesFromThisAssembly();
+                relayer.UseConsumeMiddleware<GlobalMiddlewareA>();
                 relayer.InMemory("local", transport =>
                 {
                     transport.Send<MiddlewareMessage>("first");
@@ -30,8 +31,7 @@ public class ConsumerMiddlewareTests
                     });
                     transport.Consume("second", consumer => consumer.Handler<OtherMiddlewareHandler>());
                 });
-                // Applies even when registered after the transport declarations.
-                relayer.UseConsumeMiddleware<GlobalMiddleware>();
+                relayer.UseConsumeMiddleware<GlobalMiddlewareB>();
             });
         }).Build();
         await host.StartAsync();
@@ -40,13 +40,18 @@ public class ConsumerMiddlewareTests
         {
             using var scope = host.Services.CreateScope();
             var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
             await sender.SendAsync(new MiddlewareMessage());
             await calls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await Assert.That(string.Join(",", calls.Events)).IsEqualTo("local-before,global-before,handler,global-after,local-after");
+            await Assert.That(string.Join(",", calls.Events)).IsEqualTo(
+                "local-before,a-before,b-before,handler,b-after,a-after,local-after");
             await Assert.That(calls.Scopes.Distinct().Count()).IsEqualTo(1);
+
+            calls.Events.Clear();
             await sender.SendAsync(new OtherMiddlewareMessage());
             await calls.OtherCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await Assert.That(string.Join(",", calls.Events)).IsEqualTo("local-before,global-before,handler,global-after,local-after,global-before,other-handler,global-after");
+            await Assert.That(string.Join(",", calls.Events)).IsEqualTo(
+                "a-before,b-before,other-handler,b-after,a-after");
             await Assert.That(calls.Scopes.Distinct().Count()).IsEqualTo(2);
             await Assert.That(host.Services.GetRequiredService<LocalMiddleware>().Invocations).IsEqualTo(1);
         }
@@ -70,7 +75,7 @@ public class ConsumerMiddlewareTests
                 c.Handler<MiddlewareHandler>();
             }));
         });
-        await Assert.That(() => saved!.UseConsumeMiddleware<GlobalMiddleware>()).Throws<InvalidOperationException>();
+        await Assert.That(() => saved!.UseConsumeMiddleware<GlobalMiddlewareA>()).Throws<InvalidOperationException>();
         await Assert.That(() => consumer!.Use<LocalMiddleware>()).Throws<InvalidOperationException>();
         await Assert.That(() => consumer!.ConfigurePipeline(_ =>
         {
@@ -149,18 +154,28 @@ public class ConsumerMiddlewareTests
         }
     }
 
-    public sealed class GlobalMiddleware(Calls calls) : IConsumeMiddleware
+    public sealed class GlobalMiddlewareA(Calls calls) : IConsumeMiddleware
     {
         public async ValueTask InvokeAsync(MessageContext context, ConsumeDelegate next)
         {
-            calls.Add("global-before", context);
+            calls.Add("a-before", context);
             await next(context);
-            calls.Add("global-after", context);
+            calls.Add("a-after", context);
 
             if (context.MessageType.Name == "tests.consumer-other")
             {
                 calls.OtherCompleted.TrySetResult();
             }
+        }
+    }
+
+    public sealed class GlobalMiddlewareB(Calls calls) : IConsumeMiddleware
+    {
+        public async ValueTask InvokeAsync(MessageContext context, ConsumeDelegate next)
+        {
+            calls.Add("b-before", context);
+            await next(context);
+            calls.Add("b-after", context);
         }
     }
 
