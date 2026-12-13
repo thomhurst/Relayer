@@ -73,8 +73,76 @@ public class UpcasterTests
 
         var observed = provider.GetRequiredService<Observed>();
         await Assert.That(observed.Messages).IsEquivalentTo(new[] { new V3(42, "GBP"), new V3(42, "GBP"), new V3(42, "GBP") });
-        await Assert.That(observed.Versions).IsEquivalentTo(new[] { 1, 2, 3 });
+        await Assert.That(observed.Types.Select(type => type.Version)).IsEquivalentTo(new[] { 1, 2, 3 });
         await Assert.That(observed.DisposedScopes).IsEqualTo(3);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public async Task Direct_upcasts_to_one_handler_preserve_wire_identity_and_order(bool reverse, bool batch)
+    {
+        var first = new DirectUpgrade<V1>(message => new V3(message.Value, "USD"));
+        var second = new DirectUpgrade<V2>(message => new V3(message.Value, "EUR"));
+        await using var provider = Provider(configure: upcasters =>
+        {
+            if (reverse)
+            {
+                upcasters.Add(second).Add(first);
+            }
+            else
+            {
+                upcasters.Add(first).Add(second);
+            }
+        });
+        var handlers = provider.GetRequiredService<HandlerRegistry>();
+        var builder = Builder(provider);
+
+        if (batch)
+        {
+            var definition = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0];
+            var pipeline = builder.BuildBatch(handlers.GetBatchHandler<V3, BatchHandler>(), definition);
+            using var v2 = pipeline.RentContext(Message(provider, 2));
+            using var v3 = pipeline.RentContext(Message(provider, 3));
+            using var v1 = pipeline.RentContext(Message(provider, 1));
+            await pipeline.ProcessBatchAsync(new[] { v2, v3, v1 });
+        }
+        else
+        {
+            var pipeline = builder.Handler(handlers.GetHandler<V3, Handler>()).Build(1);
+
+            foreach (int version in new[] { 2, 3, 1 })
+            {
+                using var context = pipeline.RentContext(Message(provider, version));
+                await pipeline.ProcessAsync(context);
+                await Assert.That(first.Calls).IsEqualTo(version == 1 ? 1 : 0);
+                await Assert.That(second.Calls).IsEqualTo(1);
+            }
+        }
+
+        var observed = provider.GetRequiredService<Observed>();
+        MessageType[] types = [new("upgrade", 2), new("upgrade", 3), new("upgrade", 1)];
+        V3[] messages = [new(42, "EUR"), new(42, "GBP"), new(42, "USD")];
+        await Assert.That(first.Calls).IsEqualTo(1);
+        await Assert.That(second.Calls).IsEqualTo(1);
+        await Assert.That(observed.Messages.SequenceEqual(messages)).IsTrue();
+        await Assert.That(observed.Types.SequenceEqual(types)).IsTrue();
+    }
+
+    private sealed class DirectUpgrade<T>(Func<T, V3> convert) : IUpcaster<T, V3>
+    {
+        public int Calls
+        {
+            get; private set;
+        }
+
+        public V3 Upcast(T message)
+        {
+            Calls++;
+            return convert(message);
+        }
     }
 
     [Test]
@@ -285,7 +353,7 @@ public class UpcasterTests
         await Assert.That(failures.Single()).IsEqualTo(FailureAction.DeadLetter);
     }
 
-    internal static ServiceProvider Provider(IUpcaster<V1, V2>? first = null)
+    internal static ServiceProvider Provider(IUpcaster<V1, V2>? first = null, Action<UpcasterRegistry>? configure = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton<Observed>();
@@ -297,9 +365,19 @@ public class UpcasterTests
         services.AddRelayer(r =>
         {
             r.AddMessageTypesFromThisAssembly();
-            // Register in reverse order to prove composition follows types, not insertion order.
-            r.Infrastructure().Upcasters.Add(new SecondUpgrade()).Add(first ?? new FirstUpgrade());
-            new ConsumerBuilder<object>(r.Services, r.Infrastructure().Handlers, "manual").Handler<Handler>().Handler<OldHandler>();
+            var consumer = new ConsumerBuilder<object>(r.Services, r.Infrastructure().Handlers, "manual").Handler<Handler>();
+
+            if (configure is null)
+            {
+                // Register in reverse order to prove composition follows types, not insertion order.
+                r.Infrastructure().Upcasters.Add(new SecondUpgrade()).Add(first ?? new FirstUpgrade());
+                consumer.Handler<OldHandler>();
+            }
+            else
+            {
+                configure(r.Infrastructure().Upcasters);
+            }
+
             r.AddTransport<Options, Options>("test", t => t.Consume("versions", c => c.Handler<BatchHandler>().Batch(5, TimeSpan.FromSeconds(1))));
         });
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
@@ -399,7 +477,7 @@ public class UpcasterTests
             get;
         } = [];
 
-        public List<int> Versions
+        public List<MessageType> Types
         {
             get;
         } = [];
@@ -428,7 +506,7 @@ public class UpcasterTests
             }
 
             observed.Messages.Add(message);
-            observed.Versions.Add(context.MessageType.Version);
+            observed.Types.Add(context.MessageType);
             return default;
         }
     }
@@ -448,6 +526,7 @@ public class UpcasterTests
             for (var i = 0; i < batch.Count; i++)
             {
                 observed.Messages.Add(batch.Items[i].Message);
+                observed.Types.Add(batch.Items[i].Context.MessageType);
             }
 
             return new(BatchResult.Success);
