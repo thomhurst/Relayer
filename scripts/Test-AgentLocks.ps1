@@ -160,6 +160,12 @@ try {
     if ($deferred.Output -ne "$deferA=fp-a") { throw "batch deferred lookup returned '$($deferred.Output)'" }
     $missing = Invoke-AgentLocks $repo @('defer', '-LockName', $deferB)
     if ($missing.ExitCode -ne 2) { throw "defer without a fingerprint exited $($missing.ExitCode)" }
+    # Progress drops the record, and dropping an absent record still succeeds.
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('undefer', '-LockName', $deferA)) -Operation 'undefer A'
+    $deferred = Invoke-AgentLocks $repo @('deferred', '-LockName', $deferA)
+    Assert-ExitZero -Result $deferred -Operation 'deferred lookup after undefer'
+    if ($deferred.Output) { throw "undefer left '$($deferred.Output)'" }
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('undefer', '-LockName', $deferA)) -Operation 'undefer absent record'
 
     Write-Host 'OK AgentLocks worktree marker tests passed.'
 }
