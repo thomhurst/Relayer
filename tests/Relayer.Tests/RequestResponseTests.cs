@@ -625,6 +625,50 @@ public class RequestResponseTests
     }
 
     [Test]
+    [Arguments(null, "first-request")]
+    [Arguments("", "first-request")]
+    [Arguments("replies", null)]
+    [Arguments("replies", "")]
+    public async Task Reply_rejects_missing_or_empty_metadata_then_accepts_a_valid_request(
+        string? replyTo, string? correlationId)
+    {
+        await using var fixture = new Fixture();
+        var headers = new Dictionary<string, WireString>();
+
+        if (replyTo is not null)
+        {
+            headers[fixture.Names.ReplyTo] = new(replyTo);
+        }
+
+        if (correlationId is not null)
+        {
+            headers[fixture.Names.CorrelationId] = new(correlationId);
+        }
+
+        var pipeline = fixture.Pipeline(new EchoDescriptor(headers, false));
+
+        using (var rejected = pipeline.RentContext(fixture.Message(new RpcRequest(1), headers, "tests.rpc.request")))
+        {
+            var error = await Assert.That(async () => await pipeline.ProcessAsync(rejected))
+                .Throws<InvalidOperationException>();
+            await Assert.That(error!.Message).Contains("no replyto or correlationid");
+        }
+
+        await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+        headers[fixture.Names.ReplyTo] = new("replies");
+        headers[fixture.Names.CorrelationId] = new("second-request");
+
+        using (var valid = pipeline.RentContext(fixture.Message(new RpcRequest(2), headers, "tests.rpc.request")))
+        {
+            await pipeline.ProcessAsync(valid);
+        }
+
+        var response = await fixture.Next();
+        await Assert.That(response.Headers[fixture.Names.CorrelationId].ToString()).IsEqualTo("second-request");
+        await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+    }
+
+    [Test]
     public async Task Reply_with_an_inactive_outbox_fails_the_attempt_without_sending()
     {
         await using var fixture = new Fixture(inactiveOutbox: true);
