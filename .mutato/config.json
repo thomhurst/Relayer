@@ -44,6 +44,8 @@
     "ServiceBusDeadLetterEmulatorTests",
     "ServiceBusDeadLetterTests",
     "ServiceBusImpliedTopologyEmulatorTests",
+    // The partial class includes ServiceBusMessageBindingEmulatorTests.cs.
+    "ServiceBusMessageBindingTests",
     "ServiceBusReceiveEmulatorTests",
     "ServiceBusReceiveTopologyTests",
     "ServiceBusSendAllocationTests",
