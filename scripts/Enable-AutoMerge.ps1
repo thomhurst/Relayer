@@ -68,7 +68,7 @@ catch { Fail $_.Exception.Message }
 if ($null -ne $pinnedExit) { exit $pinnedExit }
 
 if ($MarkReady) {
-    $before = gh pr view $Pr @repoArgs --json isDraft,headRefOid 2>$null | ConvertFrom-Json
+    $before = gh pr view $Pr @repoArgs --json isDraft,headRefOid,statusCheckRollup 2>$null | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $before) { Fail "could not read PR state (exit $LASTEXITCODE)" }
     if ($before.isDraft) {
         gh pr ready $Pr @repoArgs
@@ -80,11 +80,20 @@ if ($MarkReady) {
         gh pr ready $Pr @repoArgs --undo
         Fail "head moved from $($before.headRefOid) to $($after.headRefOid) during promotion; restored the draft, review the new head"
     }
-    # Wait for the ready run's first CI job to register on the head; that takes seconds. Draft
-    # runs skip it, so a skipped execution does not count.
-    $readyRun = '[.statusCheckRollup[] | select(.workflowName == "CI" and .name == "Detect Changes" and (.status != "COMPLETED" or .conclusion == "SUCCESS"))] | length'
+    # An earlier ready run on the same head can still have a successful Detect Changes.
+    # Only a fresh promotion needs to wait for a newer run.
+    $previousRun = if ($before.isDraft) { (Get-LatestWorkflowRunIds $before.statusCheckRollup)['CI'] }
     $deadline = [DateTimeOffset]::UtcNow.AddMinutes(3)
-    while ([int](gh pr view $Pr @repoArgs --json statusCheckRollup --jq $readyRun 2>$null) -eq 0) {
+    while ($true) {
+        $view = gh pr view $Pr @repoArgs --json statusCheckRollup 2>$null | ConvertFrom-Json
+        if ($LASTEXITCODE -eq 0 -and $view) {
+            $ready = Select-CurrentCheck $view.statusCheckRollup | Where-Object {
+                $_.workflowName -ceq 'CI' -and $_.name -ceq 'Detect Changes' -and
+                ($_.status -ne 'COMPLETED' -or $_.conclusion -eq 'SUCCESS') -and
+                (-not $previousRun -or (Get-WorkflowRunId $_) -gt $previousRun)
+            }
+            if ($ready) { break }
+        }
         if ([DateTimeOffset]::UtcNow -ge $deadline) { Fail 'CI did not start on the ready head within 3 minutes; re-run this script without -MarkReady once it does' }
         Start-Sleep -Seconds 10
     }

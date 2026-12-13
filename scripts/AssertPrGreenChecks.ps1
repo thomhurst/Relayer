@@ -19,18 +19,54 @@ function Get-CheckLabel($Check) {
     return [string]$Check.context
 }
 
-# The rollup keeps every execution of a check on the head: a draft run's skipped jobs, a run
-# cancelled by `converted_to_draft` or a newer event, and the run that replaced it. Keep the most
-# recently started execution per workflow and check name, as GitHub does for required checks.
+function Get-WorkflowRunId($Check) {
+    [long]$id = 0
+    if ($Check.PSObject.Properties['detailsUrl'] -and
+        $Check.detailsUrl -match '/actions/runs/([0-9]+)/job/[0-9]+(?:[?#].*)?$' -and
+        [long]::TryParse($Matches[1], [ref]$id)) {
+        return $id
+    }
+    return 0
+}
+
+function Get-LatestWorkflowRunIds([object[]]$Checks, [hashtable]$DraftRuns = @{}) {
+    $latest = @{}
+    foreach ($check in $Checks) {
+        if (-not $check -or -not (Test-IsCheckRun $check) -or -not $check.workflowName) { continue }
+        $id = Get-WorkflowRunId $check
+        if ($DraftRuns[$id]) { continue }
+        if ($id -gt $latest[$check.workflowName]) { $latest[$check.workflowName] = $id }
+    }
+    return $latest
+}
+
+# A replacement run supersedes even jobs it has not registered yet, such as CI Passed.
+# Within a run (including retries), or without a run ID, use the latest start per job.
 # A check that has not started yet is the newest.
 function Select-CurrentCheck {
     [CmdletBinding()]
     param([AllowNull()][object[]]$Checks)
 
+    # Ordinary draft events run in a separate concurrency group. Their skipped jobs
+    # must not replace ready validation, even when the draft event arrives later.
+    $draftRuns = @{}
+    foreach ($check in $Checks) {
+        if ($check -and (Test-IsCheckRun $check) -and $check.workflowName -ceq 'CI' -and
+            $check.name -ceq 'Detect Changes' -and (Get-CheckState $check) -eq 'SKIPPED') {
+            $id = Get-WorkflowRunId $check
+            if ($id) { $draftRuns[$id] = $true }
+        }
+    }
+
+    $runs = Get-LatestWorkflowRunIds $Checks $draftRuns
     $latest = [ordered]@{}
     $statuses = [Collections.Generic.List[object]]::new()
     foreach ($check in @($Checks | Where-Object { $null -ne $_ })) {
         if (-not (Test-IsCheckRun $check)) { $statuses.Add($check); continue }
+        $id = Get-WorkflowRunId $check
+        # Keep independent work such as a failed Disarm auto-merge job visible.
+        if ($draftRuns[$id] -and (Get-CheckState $check) -eq 'SKIPPED') { continue }
+        if ($id -and $check.workflowName -and $id -lt $runs[$check.workflowName]) { continue }
         $key = '{0}|{1}' -f $check.workflowName, $check.name
         # ConvertFrom-Json already turns ISO timestamps into DateTime values.
         $value = if ($check.PSObject.Properties['startedAt']) { $check.startedAt } else { $null }
