@@ -596,16 +596,22 @@ public class ChangeCaptureTests
                 await kill.ExecuteScalarAsync(timeout.Token);
             }
 
-            var position = await Insert(source, Id(1));
-            await Acknowledged(source, position, timeout.Token);
-            await Assert.That(transport.Ids.SequenceEqual([Id(1)])).IsTrue();
+            // Wait for the replacement stream so startup recovery cannot dispatch the new row.
+            await Assert.That(await clock.ReconnectDelay.Task.WaitAsync(timeout.Token)).IsEqualTo(expectedPeriod);
+            await Streaming(source, timeout.Token);
             await using var current = source.CreateCommand($"SELECT active_pid FROM pg_replication_slots WHERE slot_name = '{Slot}'");
             await Assert.That((int)(await current.ExecuteScalarAsync(timeout.Token))!).IsNotEqualTo(previous);
-            await Assert.That(await clock.ReconnectDelay.Task.WaitAsync(timeout.Token)).IsEqualTo(expectedPeriod);
+
+            await Insert(source, Id(1));
+            // Insert returns a pre-commit LSN that an idle checkpoint can already have acknowledged.
+            await using var marker = source.CreateCommand("SELECT pg_logical_emit_message(true, 'reconnect-test', '')");
+            var position = (NpgsqlLogSequenceNumber)(await marker.ExecuteScalarAsync(timeout.Token))!;
+            await Acknowledged(source, position, timeout.Token);
+            await Assert.That(transport.Ids.SequenceEqual([Id(1)])).IsTrue();
         }
         finally
         {
-            await worker.StopAsync(timeout.Token);
+            await StopAndWaitForSlotReleaseAsync(worker, source);
         }
     }
 
