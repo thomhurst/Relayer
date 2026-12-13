@@ -14,6 +14,35 @@ namespace Relayer.Outbox.SqlServer.Tests;
 public sealed class OrderedDispatchTests(SqlServerFixture database)
 {
     [Test]
+    public async Task Probe_returns_only_assigned_due_heads_and_tracks_assignment_changes()
+    {
+        var data = new StoreData(database);
+        await data.Create();
+        using var lane = new SqlServerOrderedLane(database.ConnectionString, data.Options, TimeSpan.FromSeconds(30), 2);
+        var now = DateTimeOffset.UtcNow;
+        await data.Insert(Id(1), now, 0);
+        await data.Insert(Id(2), now, 1, deliverAt: now.AddHours(1));
+        await data.Insert(Id(3), now, 1);
+        await data.Insert(Id(4), now, 2, expires: now.AddHours(1));
+        await data.Insert(Id(5), now, 4);
+        await data.Insert(Id(6), now, 5);
+        bool[] assigned = [true, true, true, true, false, true];
+        var ready = new bool[assigned.Length];
+
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.SequenceEqual([true, false, false, false, false, true])).IsTrue();
+
+        assigned[0] = false;
+        assigned[4] = true;
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.SequenceEqual([false, false, false, false, true, true])).IsTrue();
+
+        Array.Clear(assigned);
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.Contains(true)).IsFalse();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Hosted_worker_leaves_due_row_pending_until_startup(bool stopBeforeStartup)
@@ -240,8 +269,8 @@ public sealed class OrderedDispatchTests(SqlServerFixture database)
         var data = new StoreData(database);
         await data.Create();
         var options = Options(data);
-        var first = new SqlServerLaneCoordinator(database.ConnectionString, options);
-        var second = new SqlServerLaneCoordinator(database.ConnectionString, options);
+        using var first = new SqlServerLaneCoordinator(database.ConnectionString, options);
+        using var second = new SqlServerLaneCoordinator(database.ConnectionString, options);
         await using var connection = await Open();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         await Assert.That(await first.AcquireAsync(connection, transaction, 0, default)).IsTrue();
@@ -328,8 +357,8 @@ public sealed class OrderedDispatchTests(SqlServerFixture database)
         var data = new StoreData(database);
         await data.Create();
         var options = new SqlServerOrderedDispatchOptions { TablePrefix = data.Options.TablePrefix, Lanes = 8 };
-        var first = new SqlServerLaneCoordinator(database.ConnectionString, options);
-        var second = new SqlServerLaneCoordinator(database.ConnectionString, options);
+        using var first = new SqlServerLaneCoordinator(database.ConnectionString, options);
+        using var second = new SqlServerLaneCoordinator(database.ConnectionString, options);
         await first.RebalanceAsync(default);
         await second.RebalanceAsync(default);
         await first.RebalanceAsync(default);

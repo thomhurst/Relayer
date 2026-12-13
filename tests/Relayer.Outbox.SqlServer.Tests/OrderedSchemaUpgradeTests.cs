@@ -79,7 +79,7 @@ public sealed class OrderedSchemaUpgradeTests(SqlServerFixture database)
         }
 
         await data.Create();
-        var coordinator = new SqlServerLaneCoordinator(database.ConnectionString, new()
+        using var coordinator = new SqlServerLaneCoordinator(database.ConnectionString, new()
         {
             TablePrefix = data.Options.TablePrefix,
             Lanes = 1

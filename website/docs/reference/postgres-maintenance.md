@@ -66,7 +66,8 @@ By then, hosted transports have finished starting, regardless of registration or
 Only one instance holds the `sweeper` lease for these tables. A separate `cleanup` lease permits only one
 retention job. Both use `relayer_leases` (with your configured prefix), the database clock, unique owner
 identities and transaction locks. A connected job holds its lease row lock until its recovery pass or individual retention batch finishes; even
-an expired lease cannot let another connected owner overlap that unit. Leadership expiry restarts at completion.
+an expired lease cannot let another connected owner overlap that unit. Each pass refreshes its leadership lease on acquisition.
+An empty pass taking less than a quarter of `LeaseDuration` keeps that deadline. Other passes renew at completion.
 An idle leader renews on its next pass; another instance can take over after expiry or explicit release.
 
 Each recovery pass reads at most `BatchSize` pending unordered rows in ID order, with no live claim and a

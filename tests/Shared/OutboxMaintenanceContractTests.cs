@@ -705,3 +705,16 @@ public abstract class OutboxMaintenanceContractTests
         }
     }
 }
+
+// Advance by a fixed amount between acquisition and the renewal decision, independent of database latency.
+internal sealed class MaintenancePassClock(int milliseconds) : TimeProvider
+{
+    private long _timestamp;
+
+    public override long TimestampFrequency => 1000;
+
+    public override long GetTimestamp()
+    {
+        return Interlocked.Add(ref _timestamp, milliseconds);
+    }
+}

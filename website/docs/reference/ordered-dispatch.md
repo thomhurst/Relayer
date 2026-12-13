@@ -68,7 +68,7 @@ or the broker's ordering and send semantics.
 ## Ownership and order
 
 The writer hashes each UTF-8 ordering key with FNV-1a modulo the lane count. Worker membership uses
-`member:<unique instance ID>` rows in `relayer_leases`. Members heartbeat using the database clock. Sorted
+`member:<unique instance ID>` rows in `relayer_leases`. Each heartbeat uses the database clock and reads live members in the same round trip. Sorted
 live members divide the lanes by rank, differing by at most one lane. Members stop renewing lanes outside
 their share; a new owner waits for expiry. Graceful shutdown releases membership and owned lanes. A crash
 leaves leases to expire. Expired membership rows are removed during heartbeats.

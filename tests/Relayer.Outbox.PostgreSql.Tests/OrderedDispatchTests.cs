@@ -228,20 +228,20 @@ public class OrderedDispatchTests
         await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
         var options = new PostgreSqlOrderedDispatchOptions { Lanes = 8 };
         await PostgreSqlOutboxStoreTests.CreateSchema(source);
-        var workers = new[] { new PostgreSqlLaneCoordinator(source, options), new(source, options), new(source, options) };
+        using var first = new PostgreSqlLaneCoordinator(source, options);
+        using var second = new PostgreSqlLaneCoordinator(source, options);
+        using var third = new PostgreSqlLaneCoordinator(source, options);
+        var workers = new[] { first, second, third };
 
-        foreach (var worker in workers)
-        {
-            await worker.HeartbeatAsync(default);
-        }
+        // Each heartbeat must be visible to its own membership read, including the first.
+        await first.RebalanceAsync(default);
+        await Assert.That(first.Assigned.All(static assigned => assigned)).IsTrue();
+        await second.RebalanceAsync(default);
+        await third.RebalanceAsync(default);
 
         foreach (var worker in workers)
         {
             await worker.RebalanceAsync(default);
-        }
-
-        foreach (var worker in workers)
-        {
             await Assert.That(worker.Assigned.Count(static assigned => assigned) is 2 or 3).IsTrue();
         }
 

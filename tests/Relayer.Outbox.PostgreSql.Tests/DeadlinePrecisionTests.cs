@@ -18,7 +18,7 @@ public class DeadlinePrecisionTests
         await using var source = FrozenClockSource(fixture);
         await InitializeAsync(source);
         var duration = TimeSpan.FromTicks(ticks);
-        var coordinator = new PostgreSqlLaneCoordinator(source, new()
+        using var coordinator = new PostgreSqlLaneCoordinator(source, new()
         {
             Lanes = 1,
             LeaseDuration = duration
@@ -26,7 +26,7 @@ public class DeadlinePrecisionTests
         using var lane = new PostgreSqlOrderedLane(source, new(), duration);
         var id = Guid.CreateVersion7();
         await InsertAsync(source, id, 0);
-        await coordinator.HeartbeatAsync(default);
+        await coordinator.RebalanceAsync(default);
 
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -46,9 +46,11 @@ public class DeadlinePrecisionTests
     }
 
     [Test]
-    [Arguments(10_000_000L, 10_000_000L)]
-    [Arguments(10_000_009L, 10_000_010L)]
-    public async Task Maintenance_acquisition_and_renewal_use_rounded_deadlines(long ticks, long expectedTicks)
+    [Arguments(10_000_000L, 10_000_000L, 0, false)]
+    [Arguments(10_000_000L, 10_000_000L, 300, true)]
+    [Arguments(10_000_009L, 10_000_010L, 0, false)]
+    [Arguments(10_000_009L, 10_000_010L, 300, true)]
+    public async Task Maintenance_acquisition_and_renewal_use_rounded_deadlines(long ticks, long expectedTicks, int elapsed, bool renew)
     {
         await using var fixture = new PostgreSqlFixture();
         await fixture.StartAsync();
@@ -75,7 +77,7 @@ public class DeadlinePrecisionTests
             LeaseDuration = TimeSpan.FromTicks(ticks),
             DeadRetention = TimeSpan.FromDays(1),
             InboxRetention = null
-        }, [], NullLogger<PostgreSqlMaintenanceWorker>.Instance);
+        }, [], NullLogger<PostgreSqlMaintenanceWorker>.Instance, idleTimeProvider: new TestFixtures.MaintenancePassClock(elapsed));
         await worker.SweepAsync(default);
         await worker.CleanupAsync(default);
 
@@ -85,7 +87,7 @@ public class DeadlinePrecisionTests
 
         foreach (var name in new[] { "cleanup", "sweeper" })
         {
-            foreach (var operation in new[] { "INSERT", "UPDATE" })
+            foreach (var operation in renew ? new[] { "INSERT", "UPDATE" } : new[] { "INSERT" })
             {
                 await AssertNextDurationAsync(reader, expected);
                 await Assert.That(reader.GetString(1)).IsEqualTo(name);

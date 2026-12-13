@@ -243,6 +243,8 @@ internal sealed partial class PostgreSqlMaintenanceWorker : OutboxMaintenanceWor
             lease.Parameters.AddWithValue("owner", _owner);
             lease.Parameters.AddWithValue("duration", _databaseLeaseDuration);
 
+            var leaseStarted = MaintenanceClock.GetTimestamp();
+
             if (await lease.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             {
                 return cleanup ? -1 : 0;
@@ -251,12 +253,16 @@ internal sealed partial class PostgreSqlMaintenanceWorker : OutboxMaintenanceWor
             var count = cleanup
                 ? await DeleteExpiredAsync(connection, transaction, cleanupTable, cancellationToken).ConfigureAwait(false)
                 : await DispatchAsync(connection, transaction, cancellationToken, turnBudget - (turnBudget.HasValue ? Stopwatch.GetElapsedTime(started) : TimeSpan.Zero)).ConfigureAwait(false);
-            // Start the idle lease at completion, not at the start of a potentially slow broker call.
-            await using var renew = new NpgsqlCommand(_renew, connection, transaction);
-            renew.Parameters.AddWithValue("name", name);
-            renew.Parameters.AddWithValue("owner", _owner);
-            renew.Parameters.AddWithValue("duration", _databaseLeaseDuration);
-            await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            if (ShouldRenew(count, MaintenanceClock.GetElapsedTime(leaseStarted), _options.LeaseDuration))
+            {
+                await using var renew = new NpgsqlCommand(_renew, connection, transaction);
+                renew.Parameters.AddWithValue("name", name);
+                renew.Parameters.AddWithValue("owner", _owner);
+                renew.Parameters.AddWithValue("duration", _databaseLeaseDuration);
+                await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             committed = true;
             return count;

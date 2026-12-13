@@ -5,13 +5,12 @@ using Microsoft.Data.SqlClient;
 namespace Relayer.Outbox.SqlServer;
 
 // Membership is scoped to the explicitly deployed lease table. The server clock is authoritative.
-internal sealed class SqlServerLaneCoordinator
+internal sealed class SqlServerLaneCoordinator : IDisposable
 {
     private readonly string _connectionString;
     private readonly int _duration;
     private readonly string _member = "member:" + Guid.NewGuid().ToString("N");
-    private readonly string _heartbeat;
-    private readonly string _members;
+    private readonly SqlCommand _rebalance;
     private readonly string _acquire;
     private readonly string _release;
     private readonly string[] _names;
@@ -28,8 +27,13 @@ internal sealed class SqlServerLaneCoordinator
         _connectionString = connectionString;
         _duration = checked((int)Math.Ceiling(options.LeaseDuration.TotalMilliseconds));
         var table = SqlServerOutboxSchema.OrderedLeaseTable(options.Validate());
-        _heartbeat = $"UPDATE {table} SET expires_at = DATEADD(millisecond, @duration, SYSUTCDATETIME()) WHERE name = @member; IF @@ROWCOUNT = 0 INSERT INTO {table} (name, owner, expires_at) VALUES (@member, @member, DATEADD(millisecond, @duration, SYSUTCDATETIME()));";
-        _members = $"DELETE FROM {table} WITH (READPAST, READCOMMITTEDLOCK) WHERE name LIKE 'member:%' AND expires_at <= SYSUTCDATETIME(); SELECT name FROM {table} WHERE name LIKE 'member:%' AND expires_at > SYSUTCDATETIME() ORDER BY name COLLATE Latin1_General_100_BIN2;";
+        _rebalance = new($"""
+            UPDATE {table} SET expires_at = DATEADD(millisecond, @duration, SYSUTCDATETIME()) WHERE name = @member; IF @@ROWCOUNT = 0 INSERT INTO {table} (name, owner, expires_at) VALUES (@member, @member, DATEADD(millisecond, @duration, SYSUTCDATETIME()));
+            DELETE FROM {table} WITH (READPAST, READCOMMITTEDLOCK) WHERE name LIKE 'member:%' AND expires_at <= SYSUTCDATETIME();
+            SELECT name FROM {table} WHERE name LIKE 'member:%' AND expires_at > SYSUTCDATETIME() ORDER BY name COLLATE Latin1_General_100_BIN2;
+            """);
+        _rebalance.Parameters.Add("@member", SqlDbType.VarChar, 100).Value = _member;
+        _rebalance.Parameters.Add("@duration", SqlDbType.Int).Value = _duration;
         // HOLDLOCK also protects an absent key. A rival waits for the native send transaction to end;
         // expiry never revokes a row lock from a still-running native send.
         _acquire = $"""
@@ -52,27 +56,28 @@ internal sealed class SqlServerLaneCoordinator
         }
     }
 
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask RebalanceAsync(CancellationToken cancellationToken)
     {
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        using (var heartbeat = new SqlCommand(_heartbeat, connection))
-        {
-            heartbeat.Parameters.Add("@member", SqlDbType.VarChar, 100).Value = _member;
-            heartbeat.Parameters.Add("@duration", SqlDbType.Int).Value = _duration;
-            await heartbeat.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
+        _rebalance.Connection = connection;
 
-        _live.Clear();
-
-        using (var command = new SqlCommand(_members, connection))
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        try
         {
+            _live.Clear();
+            await using var reader = await _rebalance.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 _live.Add(reader.GetString(0));
             }
+        }
+        finally
+        {
+            _rebalance.Connection = null;
         }
 
         var rank = _live.IndexOf(_member);
@@ -102,5 +107,10 @@ internal sealed class SqlServerLaneCoordinator
         command.Parameters.Add("@prefix", SqlDbType.VarChar, 100).Value = _member + "/%";
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        _rebalance.Dispose();
     }
 }

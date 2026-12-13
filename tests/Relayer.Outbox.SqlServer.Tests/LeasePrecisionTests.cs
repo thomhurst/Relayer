@@ -26,7 +26,7 @@ public sealed class LeasePrecisionTests(SqlServerFixture database)
             LeaseDuration = TimeSpan.FromTicks(ticks),
             PollInterval = TimeSpan.FromMilliseconds(10)
         };
-        var coordinator = new SqlServerLaneCoordinator(database.ConnectionString, options);
+        using var coordinator = new SqlServerLaneCoordinator(database.ConnectionString, options);
         using var lane = new SqlServerOrderedLane(database.ConnectionString, data.Options, options.LeaseDuration, 10);
         using var clock = FixClock(data.Options.TablePrefix);
         var leases = SqlServerOutboxSchema.OrderedLeaseTable(data.Options);
@@ -49,9 +49,11 @@ public sealed class LeasePrecisionTests(SqlServerFixture database)
     }
 
     [Test]
-    [Arguments(10_000_000L, 1_000)]
-    [Arguments(10_009_999L, 1_001)]
-    public async Task Maintenance_persists_acquisition_and_renewal_deadlines(long ticks, int milliseconds)
+    [Arguments(10_000_000L, 1_000, 0, false)]
+    [Arguments(10_000_000L, 1_000, 300, true)]
+    [Arguments(10_009_999L, 1_001, 0, false)]
+    [Arguments(10_009_999L, 1_001, 300, true)]
+    public async Task Maintenance_persists_acquisition_and_renewal_deadlines(long ticks, int milliseconds, int elapsed, bool renew)
     {
         var data = new StoreData(database);
         await data.Create();
@@ -72,12 +74,12 @@ public sealed class LeasePrecisionTests(SqlServerFixture database)
         };
         var connectionString = new SqlConnectionStringBuilder(database.ConnectionString) { InitialCatalog = "master" };
         using var worker = new SqlServerMaintenanceWorker(connectionString.ConnectionString, options, [],
-            NullLogger<SqlServerMaintenanceWorker>.Instance);
+            NullLogger<SqlServerMaintenanceWorker>.Instance, idleTimeProvider: new TestFixtures.MaintenancePassClock(elapsed));
         using var clock = FixClock(data.Options.TablePrefix);
 
         await Assert.That(await worker.SweepAsync()).IsEqualTo(0);
 
-        await AssertDeadlinesAsync($"SELECT expires_at FROM {audit}", milliseconds, 2);
+        await AssertDeadlinesAsync($"SELECT expires_at FROM {audit}", milliseconds, renew ? 2 : 1);
     }
 
     private async Task AssertDeadlinesAsync(string sql, int milliseconds, int count)

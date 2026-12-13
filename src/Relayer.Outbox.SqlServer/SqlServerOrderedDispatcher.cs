@@ -154,6 +154,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
     public override void Dispose()
     {
         base.Dispose();
+        _coordinator.Dispose();
         _lane.Dispose();
     }
 

@@ -304,6 +304,9 @@ of `relayer.outbox.sequence` with the database sequence in decimal. Compare it o
 key, source table and tenant. Gaps are normal; never reset the sequence. Ordinary store read
 cursors remain UUID-based.
 
+The worker sends its heartbeat and reads live members in one round trip. A single read-only query
+checks the first unblocked row in each assigned lane. A delayed or claimed head keeps later rows waiting.
+
 Database-time membership shares lanes fairly. Conditional InnoDB updates renew ownership;
 the native lease-row lock remains held through sequential broker sends and database completion.
 Membership, lane and message-claim deadlines round `LeaseDuration` up to a whole microsecond.
@@ -392,6 +395,9 @@ releases its session lock; rivals recover after leadership and row claims expire
 shutdown releases this worker's leases. The lease release timeout uses `LeaseDuration` rounded up
 to a whole millisecond. Use one writable MySQL primary: named locks are local to that server and
 are unsuitable for independent multi-primary writers.
+
+Each pass refreshes its leadership lease on acquisition. An empty pass that takes less than a quarter
+of `LeaseDuration` keeps that deadline. All other passes renew at completion.
 
 Nonempty recovery passes continue immediately, releasing named-lock admission between bounded batches
 (default `BatchSize`: 100). `SweepInterval` (five seconds by default) is the idle delay after exhausting
