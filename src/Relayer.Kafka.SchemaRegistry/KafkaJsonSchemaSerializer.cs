@@ -156,6 +156,12 @@ public sealed class KafkaJsonSchemaSerializer(ISchemaRegistryClient client) : IM
 
         public void Serialize(TMessage message, IBufferWriter<byte> destination)
         {
+            if (destination is ArrayBufferWriter<byte> buffer)
+            {
+                _writer.Serialize(message, ref buffer, _context);
+                return;
+            }
+
             _writer.Serialize(message, ref destination, _context);
         }
 

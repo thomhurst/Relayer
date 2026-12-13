@@ -81,6 +81,23 @@ public class ProtobufSerializerTests
     }
 
     [Test]
+    public async Task Bound_codecs_reuse_registered_delegates_and_preserve_parser_settings()
+    {
+        var serializer = new ProtobufMessageSerializer(types => types.Add(StringValue.Parser.WithDiscardUnknownFields(true)));
+        var read = serializer.BindReader<StringValue>();
+        var write = serializer.BindWriter<StringValue>();
+        await Assert.That(read).IsSameReferenceAs(serializer.BindReader<StringValue>());
+        await Assert.That(write).IsSameReferenceAs(serializer.BindWriter<StringValue>());
+
+        var destination = new ArrayBufferWriter<byte>();
+        write(read(new ReadOnlySequence<byte>(new byte[] { 10, 1, 65, 16, 42 })), destination);
+        await Assert.That(destination.WrittenSpan.SequenceEqual(new byte[] { 10, 1, 65 })).IsTrue();
+
+        var missing = serializer.BindReader<Int32Value>();
+        await Assert.That(() => missing(ReadOnlySequence<byte>.Empty)).Throws<InvalidOperationException>();
+    }
+
+    [Test]
     public async Task Missing_duplicate_and_null_registrations_fail_actionably()
     {
         var serializer = new ProtobufMessageSerializer(_ =>

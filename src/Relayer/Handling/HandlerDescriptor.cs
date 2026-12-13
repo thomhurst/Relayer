@@ -59,8 +59,7 @@ public abstract class HandlerDescriptor<TMessage>(Type handlerType)
 
     internal override ConsumeDelegate CreateConsumeDelegate(IMessageSerializer serializer)
     {
-        return new Dispatch(serializer is JsonMessageSerializer json
-                    ? json.CreateDeserializer<TMessage>() : serializer.Deserialize<TMessage>, this).InvokeAsync;
+        return new Dispatch(serializer.BindReader<TMessage>(), this).InvokeAsync;
     }
 
     internal sealed override ConsumeDelegate CreateUpcastDelegate(UpcastReader reader)

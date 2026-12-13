@@ -20,6 +20,7 @@ public class JsonSerializerBenchmarks
     private ServiceProvider _provider = null!;
     private IMessageSerializer _serializer = null!;
     private Utf8JsonWriter _writer = null!;
+    private Action<JsonOrder, IBufferWriter<byte>> _write = null!;
     private ReadOnlySequence<byte> _source;
     private Func<ReadOnlySequence<byte>, JsonOrder> _read = null!;
     private JsonTypeInfo<JsonOrder> _typeInfo = null!;
@@ -48,7 +49,8 @@ public class JsonSerializerBenchmarks
             builder.UseJsonSerializer(context);
         }).BuildServiceProvider();
         _serializer = _provider.GetRequiredService<IMessageSerializer>();
-        _read = ((JsonMessageSerializer)_serializer).CreateDeserializer<JsonOrder>();
+        _write = _serializer.BindWriter<JsonOrder>();
+        _read = _serializer.BindReader<JsonOrder>();
         _typeInfo = (JsonTypeInfo<JsonOrder>)context.GetTypeInfo(typeof(JsonOrder))!;
         _serializer.Serialize(_message, _buffer);
         _source = new ReadOnlySequence<byte>(_buffer.WrittenMemory.ToArray());
@@ -73,6 +75,14 @@ public class JsonSerializerBenchmarks
     {
         _buffer.Clear();
         _serializer.Serialize(_message, _buffer);
+        return _buffer.WrittenCount;
+    }
+
+    [Benchmark, BenchmarkCategory("Write")]
+    public int ComposedSerialize()
+    {
+        _buffer.Clear();
+        _write(_message, _buffer);
         return _buffer.WrittenCount;
     }
 

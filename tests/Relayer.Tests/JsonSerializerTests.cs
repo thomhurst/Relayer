@@ -25,6 +25,21 @@ internal partial class CustomJsonContext : JsonSerializerContext;
 public class JsonSerializerTests
 {
     [Test]
+    public async Task Composed_writers_reuse_their_own_context_options()
+    {
+        using var camel = CreateProvider(new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        using var original = CreateProvider();
+        var writeCamel = camel.GetRequiredService<IMessageSerializer>().BindWriter<JsonValue>();
+        var writeOriginal = original.GetRequiredService<IMessageSerializer>().BindWriter<JsonValue>();
+        var buffer = new ArrayBufferWriter<byte>();
+
+        writeCamel(new JsonValue(1), buffer);
+        writeOriginal(new JsonValue(2), buffer);
+        writeCamel(new JsonValue(3), buffer);
+        await Assert.That(Encoding.UTF8.GetString(buffer.WrittenSpan)).IsEqualTo("""{"count":1}{"Count":2}{"count":3}""");
+    }
+
+    [Test]
     public async Task Composed_reader_preserves_options_segmented_input_and_invalid_body_checks()
     {
         using var provider = CreateProvider(new JsonSerializerOptions

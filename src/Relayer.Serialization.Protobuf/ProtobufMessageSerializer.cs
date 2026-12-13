@@ -5,7 +5,7 @@ namespace Relayer.Serialization.Protobuf;
 
 /// <summary>Serializes raw Protobuf bodies using explicitly registered generated contracts.</summary>
 /// <remarks>Instances are immutable and thread-safe. No schema registry framing or reflection fallback is used.</remarks>
-public sealed class ProtobufMessageSerializer : IMessageSerializer
+public sealed class ProtobufMessageSerializer : IMessageSerializer, IMessageCodecProvider
 {
     private readonly FrozenDictionary<object, object> _codecs;
 
@@ -35,11 +35,24 @@ public sealed class ProtobufMessageSerializer : IMessageSerializer
         return GetCodec<TMessage>().Read(source);
     }
 
+    Action<TMessage, IBufferWriter<byte>> IMessageCodecProvider.CreateSerializer<TMessage>()
+    {
+        return FindCodec<TMessage>()?.Write ?? Serialize<TMessage>;
+    }
+
+    Func<ReadOnlySequence<byte>, TMessage> IMessageCodecProvider.CreateDeserializer<TMessage>()
+    {
+        return FindCodec<TMessage>()?.Read ?? Deserialize<TMessage>;
+    }
+
+    private ProtobufCodec<TMessage>? FindCodec<TMessage>()
+    {
+        return _codecs.TryGetValue(ProtobufCodec<TMessage>.Key, out var codec) ? (ProtobufCodec<TMessage>)codec : null;
+    }
+
     private ProtobufCodec<TMessage> GetCodec<TMessage>()
     {
-        return _codecs.TryGetValue(ProtobufCodec<TMessage>.Key, out var codec)
-                    ? (ProtobufCodec<TMessage>)codec
-                    : throw new InvalidOperationException("No Protobuf parser is registered for this message. Call ProtobufSerializerBuilder.Add with its generated Parser.");
+        return FindCodec<TMessage>() ?? throw new InvalidOperationException("No Protobuf parser is registered for this message. Call ProtobufSerializerBuilder.Add with its generated Parser.");
     }
 }
 

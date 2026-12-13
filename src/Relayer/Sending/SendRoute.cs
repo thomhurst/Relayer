@@ -157,7 +157,7 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
         _orderingKey = orderingKey;
         _serializer = serializer;
         // Bind once so calling the serializer does not depend on the runtime's shared generic dispatch cache.
-        _serialize = isTombstone ? null : serializer.Serialize<TMessage>;
+        _serialize = isTombstone ? null : serializer.BindWriter<TMessage>();
         _pipeline = pipeline;
         _capabilities = capabilities;
         _deliveryClock = (ITransportWrapper.Unwrap(transport) as InMemoryTransport)?.Clock ?? TimeProvider.System;
