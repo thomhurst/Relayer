@@ -193,13 +193,49 @@ public class RequestResponseTests
         await fixture.Reply(correlation, 42);
         await Assert.That((await request).Value).IsEqualTo(42);
         await fixture.Reply(correlation, 99);
-        await fixture.Reply(new("not-a-correlation"), 99);
-        await fixture.Reply(default, 99);
+
         // A reply removes its reservation; a new request can use the same bounded capacity.
         var next = fixture.Client.RequestAsync(new(43), s_limit).AsTask();
         var nextSent = await fixture.Next();
         await fixture.Reply(nextSent.Headers[fixture.Names.CorrelationId], 43);
         await Assert.That((await next).Value).IsEqualTo(43);
+    }
+
+    [Test]
+    [Arguments("ce_")]
+    [Arguments("cloudEvents:")]
+    public async Task Malformed_replies_leave_the_request_pending_until_the_exact_id_arrives(string prefix)
+    {
+        await using var fixture = new Fixture(prefix: prefix);
+        var request = fixture.Client.RequestAsync(new(42), s_limit).AsTask();
+        var sent = await fixture.Next();
+        var correlation = sent.Headers[fixture.Names.CorrelationId];
+        var id = correlation.ToString();
+        var suffix = id[id.IndexOf(':')..];
+
+        await Reject(default, 1);
+        await Reject(new(id.Replace(":", "")), 2);
+        await Reject(new("x" + suffix), 3);
+        await Reject(new("2147483648" + suffix), 4);
+        await Reject(new("1" + suffix), 5); // Fixture capacity is one.
+        await Reject(new(id.PadRight(49, '0')), 6);
+
+        // A generated GUID can contain only digits.
+        var upper = id.ToUpperInvariant();
+
+        if (upper != id)
+        {
+            await Reject(new(upper), 7);
+        }
+
+        await fixture.Reply(correlation, 42);
+        await Assert.That((await request).Value).IsEqualTo(42);
+
+        async Task Reject(WireString candidate, int value)
+        {
+            await fixture.Reply(candidate, value);
+            await Assert.That(request.IsCompleted).IsFalse();
+        }
     }
 
     [Test]
