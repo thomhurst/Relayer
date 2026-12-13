@@ -6,6 +6,9 @@ namespace Relayer.InMemory;
 /// <summary>Owned native message storage. Do not retain it beyond the receive callback or native configurator.</summary>
 public sealed class InMemoryMessage
 {
+    private const int MaxRetainedBytes = 64 * 1024;
+    private const int MaxRetainedHeaders = 256;
+
     internal InMemoryMessage(bool isWakeup = false)
     {
         IsWakeup = isWakeup;
@@ -73,12 +76,16 @@ public sealed class InMemoryMessage
 
         if (_buffer.Length < length)
         {
-            _buffer = new byte[Math.Max(length, 256)];
+            _buffer = length > MaxRetainedBytes
+                ? ArrayPool<byte>.Shared.Rent(length)
+                : new byte[Math.Max(length, 256)];
         }
 
         if (_headers.Length < outgoing.Headers.Length)
         {
-            _headers = new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
+            _headers = outgoing.Headers.Length > MaxRetainedHeaders
+                ? ArrayPool<KeyValuePair<string, WireString>>.Shared.Rent(outgoing.Headers.Length)
+                : new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
         }
 
         outgoing.Body.Span.CopyTo(_buffer);
@@ -116,19 +123,18 @@ public sealed class InMemoryMessage
 
     internal void Clear()
     {
-        // Keep rare large deliveries out of every idle message slot.
-        if (_buffer.Length > 64 * 1024)
+        if (_buffer.Length > MaxRetainedBytes)
         {
+            ArrayPool<byte>.Shared.Return(_buffer);
             _buffer = [];
         }
 
-        if (_headers.Length > 256)
+        Array.Clear(_headers, 0, _headerCount);
+
+        if (_headers.Length > MaxRetainedHeaders)
         {
+            ArrayPool<KeyValuePair<string, WireString>>.Shared.Return(_headers);
             _headers = [];
-        }
-        else
-        {
-            Array.Clear(_headers, 0, _headerCount);
         }
 
         RedeliveryHeaders = default;

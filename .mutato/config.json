@@ -27,6 +27,7 @@
   "exclude-test-classes": [
     "AmazonSendCancellationFlociTests",
     "BatchPipelineAllocationTests",
+    "InMemoryMessageAllocationTests",
     "ConcurrentReceiveAllocationTests",
     "FailureHistorySqsTests",
     "OutboxDispatchShutdownTests(SqlServerFixture)",
