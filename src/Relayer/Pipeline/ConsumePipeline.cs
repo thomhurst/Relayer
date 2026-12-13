@@ -200,30 +200,43 @@ public sealed partial class ConsumePipeline
         return context;
     }
 
-    internal MessageType ResolveWireIdentity(WireString wire, out ConsumeDelegate? dispatch)
+    internal string? ResolveKnownIdentity(WireString wire, out MessageType identity, out ConsumeDelegate? dispatch)
+    {
+        if (TryGetWireIdentity(wire, out var index))
+        {
+            ref readonly var match = ref _wireIdentities[index];
+            identity = match.Identity;
+            dispatch = match.Dispatch;
+            return match.Text;
+        }
+
+        identity = default;
+        dispatch = null;
+        return null;
+    }
+
+    private bool TryGetWireIdentity(WireString wire, out int index)
     {
         if (_wireIndex is not null)
         {
-            if (_wireIndex.TryGetValue(wire, out var index))
-            {
-                ref readonly var match = ref _wireIdentities[index];
-                dispatch = match.Dispatch;
-                return match.Identity;
-            }
+            return _wireIndex.TryGetValue(wire, out index);
         }
-        else
+
+        for (index = 0; index < _wireIdentities.Length; index++)
         {
-            foreach (var identity in _wireIdentities)
+            ref readonly var identity = ref _wireIdentities[index];
+
+            if (wire.Text is { } text ? text == identity.Text : wire.Utf8.Span.SequenceEqual(identity.Utf8))
             {
-                if (wire.Text is { } text ? text == identity.Text : wire.Utf8.Span.SequenceEqual(identity.Utf8))
-                {
-                    dispatch = identity.Dispatch;
-                    return identity.Identity;
-                }
+                return true;
             }
         }
 
-        dispatch = null;
+        return false;
+    }
+
+    internal static MessageType ParseUnknownIdentity(WireString wire)
+    {
         // Unknown identities are an error path. Preserve them for the consume failure classifier.
         var unknown = wire.ToString();
         var separator = unknown.LastIndexOf(";v=", StringComparison.Ordinal);

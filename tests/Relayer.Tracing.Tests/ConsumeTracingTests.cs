@@ -414,6 +414,27 @@ public class ConsumeTracingTests
     }
 
     [Test]
+    public async Task Recorded_utf8_deliveries_share_identity_text_and_the_handler_message_id()
+    {
+        using var capture = new Capture();
+        await using var provider = Provider();
+        string? handlerId = null;
+        provider.GetRequiredService<Control>().Handle = context =>
+        {
+            handlerId = context.MessageId;
+            return default;
+        };
+        var receive = new ReceivePipeline<Incoming, Binding>(Builder(provider).Tracing(capture.Tracing, s_endpoint).Build(1), new("cloudEvents:"), 1);
+
+        await receive.ProcessAsync(new());
+        await receive.ProcessAsync(new());
+
+        await Assert.That(capture.Stopped[1].GetTagItem("messaging.message.id")).IsSameReferenceAs(handlerId);
+        await Assert.That(capture.Stopped[1].GetTagItem("cloudevents.event_type"))
+            .IsSameReferenceAs(capture.Stopped[0].GetTagItem("cloudevents.event_type"));
+    }
+
+    [Test]
     public async Task Malformed_envelope_still_reaches_durable_failure_handling_with_tracing_enabled()
     {
         using var capture = new Capture();
@@ -969,6 +990,8 @@ public class ConsumeTracingTests
 
     private sealed class Incoming
     {
+        internal readonly byte[] Id = "native"u8.ToArray();
+        internal readonly byte[] Type = "number;v=1"u8.ToArray();
         internal bool MissingType;
         internal bool FailRecordedReads;
         internal bool FailTracingReads;
@@ -1018,8 +1041,8 @@ public class ConsumeTracingTests
 
             value = name switch
             {
-                "cloudEvents:id" => new("native"),
-                "cloudEvents:type" => new("number;v=1"),
+                "cloudEvents:id" => new(message.Id),
+                "cloudEvents:type" => new(message.Type),
                 "cloudEvents:source" => new("/shop"),
                 "cloudEvents:correlationid" => new("conversation"),
                 "traceparent" => new("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"),

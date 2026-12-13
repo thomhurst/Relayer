@@ -28,6 +28,18 @@ public class SendTracingBenchmarks
     private readonly SendOrder _message = new(42);
     private readonly OutgoingMessage _serialized = new("orders", new byte[] { 1 },
         new KeyValuePair<string, WireString>[] { new("x-route", new("east")), new("x-route", new("west")) });
+    private readonly OutgoingMessage _withContext = new("orders", new byte[] { 1 },
+        new KeyValuePair<string, WireString>[]
+        {
+            new("ce_id", new("42")),
+            new("ce_type", new("order;v=1")),
+            new("ce_source", new("/shop")),
+            new("ce_correlationid", new("cart")),
+            new("x-route", new("east")),
+            new("x-route", new("west")),
+            new("traceparent", new("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")),
+            new("tracestate", new("vendor=value")),
+        });
     private readonly RegionalSendOrder _rawMessage = new(42, "west");
     private readonly ArrayBufferWriter<byte> _body = new();
     private readonly OutgoingMessage[] _batch = [new("orders", new byte[] { 1 }), new("orders", new byte[] { 2 })];
@@ -125,6 +137,12 @@ public class SendTracingBenchmarks
     public ValueTask SerializedSendWithRepeatedHeaders()
     {
         return _sink.SendAsync(_serialized, default);
+    }
+
+    [Benchmark, BenchmarkCategory("Single")]
+    public ValueTask SerializedSendWithCreationContext()
+    {
+        return _sink.SendAsync(_withContext, default);
     }
 
     [Benchmark, BenchmarkCategory("Single")]

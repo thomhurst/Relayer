@@ -19,6 +19,36 @@ public class TracingTests
     };
 
     [Test]
+    public async Task Oversized_sampling_link_storage_is_not_reused_for_small_batches()
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var capacity = 0;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
+            {
+                capacity = ((List<ActivityLink>)options.Links!).Capacity;
+                return ActivitySamplingResult.None;
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        var operation = new MessageOperationTracing(tracing, s_endpoint, MessagingOperation.Send);
+        var links = Enumerable.Repeat(new ActivityLink(RemoteContext()), 257).ToArray();
+        using var large = operation.Start(new()
+        {
+            Links = links
+        });
+        await Assert.That(capacity).IsGreaterThan(256);
+
+        using var small = operation.Start(new()
+        {
+            Links = links.AsMemory(0, 1)
+        });
+        await Assert.That(capacity).IsLessThanOrEqualTo(256);
+    }
+
+    [Test]
     public async Task Source_is_provider_owned_and_publishes_pinned_schema()
     {
         var services = new ServiceCollection();

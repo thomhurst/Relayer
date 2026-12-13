@@ -452,6 +452,45 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             ArgumentOutOfRangeException.ThrowIfLessThan(_attempt, 1);
         }
 
+        internal override string? GetLogMessageId()
+        {
+            if (_messageId is not null)
+            {
+                return _messageId;
+            }
+
+            if (_id.IsEmpty && !TryGetValue(_names.Id, out _id))
+            {
+                return null;
+            }
+
+            if (_id.IsEmpty)
+            {
+                return string.Empty;
+            }
+
+            return _messageId = _id.ToString();
+        }
+
+        internal override string? GetLogMessageType()
+        {
+            if (!TryGetValue(_names.Type, out var type))
+            {
+                return null;
+            }
+
+            var text = _consumer.ResolveKnownIdentity(type, out var identity, out var dispatch);
+
+            // Only cache a fully validated envelope. Malformed deliveries still go through the failure policy.
+            if (text is not null && !_id.IsEmpty)
+            {
+                _messageType = identity;
+                _dispatch = dispatch;
+            }
+
+            return text ?? type.ToString();
+        }
+
         internal override string MessageId
         {
             get
@@ -484,9 +523,12 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
                     throw new MessageEnvelopeException($"The incoming message has no '{_names.Type}' header.");
                 }
 
-                var resolved = _consumer.ResolveWireIdentity(type, out _dispatch);
+                if (_consumer.ResolveKnownIdentity(type, out var resolved, out _dispatch) is null)
+                {
+                    resolved = ConsumePipeline.ParseUnknownIdentity(type);
+                }
 
-                if (!TryGetValue(_names.Id, out _id) || _id.IsEmpty)
+                if (_id.IsEmpty && (!TryGetValue(_names.Id, out _id) || _id.IsEmpty))
                 {
                     throw new MessageEnvelopeException($"The incoming message has no '{_names.Id}' header.");
                 }

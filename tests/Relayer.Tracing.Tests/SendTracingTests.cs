@@ -13,6 +13,51 @@ namespace Relayer.Tests;
 public class SendTracingTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task First_identity_and_invalid_parent_win_over_later_duplicates(bool batch)
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var stopped = new List<Activity>();
+        using var listener = Listen(tracing, stopped);
+        var headers = new KeyValuePair<string, WireString>[]
+        {
+            new("custom:id", new("first")),
+            new("traceparent", default),
+            new("custom:id", new("second")),
+            new("traceparent", new("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")),
+        };
+        var message = new OutgoingMessage("orders", new byte[] { 1 }, headers);
+        ReadOnlyMemory<KeyValuePair<string, WireString>> sent = default;
+        var send = new SendTracing(tracing, new()
+        {
+            System = "test.native",
+            Destination = "orders"
+        }, (single, _) =>
+        {
+            sent = single.Headers;
+            return default;
+        }, (messages, _) =>
+        {
+            sent = messages.Span[0].Headers;
+            return default;
+        }, headerNames: new("custom:"));
+
+        if (batch)
+        {
+            await send.SendBatchAsync(new[] { message });
+        }
+        else
+        {
+            await send.SendAsync(message);
+            await Assert.That(stopped.Single().GetTagItem("messaging.message.id")).IsEqualTo("first");
+        }
+
+        await Assert.That(sent.Equals(message.Headers)).IsTrue();
+        await Assert.That(stopped.Single().Links).IsEmpty();
+    }
+
+    [Test]
     public async Task Direct_send_captures_producer_before_serialization_and_restores_ambient()
     {
         using var fixture = new Fixture(new()

@@ -106,7 +106,11 @@ public sealed class SendTracing
     internal void Fail(Activity? activity, Exception exception)
     {
         MessageOperationTracing.Fail(activity, "_OTHER");
-        SendLog.Failed(_logger, exception, activity?.TraceId.ToString(), activity?.SpanId.ToString());
+
+        if (_logger.IsEnabled(LogLevel.Error))
+        {
+            SendLog.Failed(_logger, exception, activity?.TraceId.ToString(), activity?.SpanId.ToString());
+        }
     }
 
     /// <summary>Sends one serialized message, preserving existing creation headers byte for byte.</summary>
@@ -220,10 +224,11 @@ public sealed class SendTracing
 
     private OutgoingMessage PrepareSingle(State state, OutgoingMessage message)
     {
-        state.Activity = _send.Start(Data(message), enrich: true, client: message.PreserveCreationContext);
-        EnrichMessage(state.Activity, message);
+        var headers = new TraceHeaders(message, _names);
+        state.Activity = _send.Start(headers.Data(_names), enrich: true, client: message.PreserveCreationContext);
+        EnrichMessage(state.Activity, headers, message.Body.Length);
         return message.PreserveCreationContext ? message.WithSendActivity(state.Activity) :
-            Prepare(state, 0, message, state.Activity?.Context ?? Activity.Current?.Context ?? default);
+            Prepare(state, 0, message, headers.HasParent, state.Activity?.Context ?? Activity.Current?.Context ?? default);
     }
 
     /// <summary>Creates per-message producer spans and one native batch span, or one producer span when creation spans are disabled.</summary>
@@ -247,17 +252,18 @@ public sealed class SendTracing
         {
             cancellationToken.ThrowIfCancellationRequested();
             var message = messages.Span[i];
-            var data = Data(message);
+            var headers = new TraceHeaders(message, _names);
+            var data = headers.Data(_names);
             var context = data.CreationContext;
 
-            if (!message.PreserveCreationContext && _tracing.Options.CreateSpansForBatches && !HasCreationHeader(message))
+            if (!message.PreserveCreationContext && _tracing.Options.CreateSpansForBatches && !headers.HasParent)
             {
                 using var create = _create.Start(data);
-                EnrichMessage(create, message);
+                EnrichMessage(create, headers, message.Body.Length);
                 context = create?.Context ?? Activity.Current?.Context ?? default;
             }
 
-            state.Contexts[i] = context;
+            state.Contexts[i] = (context, headers.HasParent);
 
             if (context != default)
             {
@@ -276,8 +282,9 @@ public sealed class SendTracing
         for (var i = 0; i < messages.Length; i++)
         {
             var message = messages.Span[i];
+            var (context, hasParent) = state.Contexts[i];
             state.Messages[i] = message.PreserveCreationContext ? message.WithSendActivity(state.Activity) :
-                Prepare(state, i, message, state.Contexts[i] != default ? state.Contexts[i] : fallback);
+                Prepare(state, i, message, hasParent, context != default ? context : fallback);
         }
 
         return state.Messages.AsMemory(0, messages.Length);
@@ -311,53 +318,46 @@ public sealed class SendTracing
 
     private bool NeedsAmbientContext(OutgoingMessage message)
     {
-        return !message.PreserveCreationContext && !HasCreationHeader(message);
-    }
-
-    private bool HasCreationHeader(OutgoingMessage message)
-    {
-        return OutgoingHeaders.TryGetHeader(message, _names.TraceParent, out _);
-    }
-
-    private MessageTraceData Data(OutgoingMessage message)
-    {
-        return new()
+        if (message.PreserveCreationContext)
         {
-            CreationContext = MessageCreationContext.Read<OutgoingMessage, OutgoingHeaders>(message, _names),
-        };
+            return false;
+        }
+
+        foreach (ref readonly var header in message.Headers.Span)
+        {
+            if (header.Key == _names.TraceParent)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
-    private void EnrichMessage(Activity? activity, OutgoingMessage message)
+    private void EnrichMessage(Activity? activity, in TraceHeaders headers, int bodyLength)
     {
         if (activity is not { IsAllDataRequested: true })
         {
             return;
         }
 
-        SetIdentityTags(activity, message, _names);
-        activity.SetTag("messaging.message.conversation_id", Read(message, _names.CorrelationId));
+        headers.SetIdentityTags(activity);
+        activity.SetTag("messaging.message.conversation_id", headers.CorrelationId);
 
         if (_tracing.Options.IncludeBodySize)
         {
-            activity.SetTag("messaging.message.body.size", message.Body.Length);
+            activity.SetTag("messaging.message.body.size", bodyLength);
         }
     }
 
     internal static void SetIdentityTags(Activity activity, OutgoingMessage message, HeaderNames names)
     {
-        activity.SetTag("messaging.message.id", Read(message, names.Id));
-        activity.SetTag("cloudevents.event_type", Read(message, names.Type));
-        activity.SetTag("cloudevents.event_source", Read(message, names.Source));
+        new TraceHeaders(message, names).SetIdentityTags(activity);
     }
 
-    private static string? Read(OutgoingMessage message, string name)
+    private OutgoingMessage Prepare(State state, int index, OutgoingMessage message, bool hasParent, ActivityContext context)
     {
-        return OutgoingHeaders.TryGetHeader(message, name, out var value) ? value.ToString() : null;
-    }
-
-    private OutgoingMessage Prepare(State state, int index, OutgoingMessage message, ActivityContext context)
-    {
-        if (HasCreationHeader(message) || context == default)
+        if (hasParent || context == default)
         {
             return message.WithTracingStarted(state.Activity);
         }
@@ -370,14 +370,14 @@ public sealed class SendTracing
     {
         foreach (var header in message.Headers.Span)
         {
-            // WriteIfAbsent supplies the tracestate for the new parent. Keep every application entry in order.
+            // WriteCreationContext supplies the tracestate for the new parent. Keep every application entry in order.
             if (header.Key != _names.TraceState)
             {
                 headers.Append(header);
             }
         }
 
-        MessageCreationContext.WriteIfAbsent<SendHeaders, SendHeaders>(headers, _names, context);
+        MessageEnvelope.WriteCreationContext<SendHeaders, SendHeaders>(headers, _names, context, stackalloc char[55]);
         return message.WithTracingStarted(headers.Written, sendActivity);
     }
 
@@ -585,7 +585,7 @@ public sealed class SendTracing
 
         internal int InUse;
         internal OutgoingMessage[] Messages = [];
-        internal ActivityContext[] Contexts = [];
+        internal (ActivityContext Context, bool HasParent)[] Contexts = [];
         internal ActivityLink[] Links = [];
         internal SendHeaders[] Headers = [];
         private int _count;
@@ -611,30 +611,116 @@ public sealed class SendTracing
 
         internal void Clear()
         {
+            if (Messages.Length > MessageOperationTracing.MaxRetainedBatchSize)
+            {
+                Messages = [];
+                Contexts = [];
+                Links = [];
+                Headers = [];
+                _count = 0;
+                return;
+            }
+
             Array.Clear(Messages, 0, _count);
             Array.Clear(Contexts, 0, _count);
             Array.Clear(Links, 0, _count);
 
             for (var i = 0; i < _count; i++)
             {
-                Headers[i].Clear();
+                if (Headers[i].CanRetain)
+                {
+                    Headers[i].Clear();
+                }
+                else
+                {
+                    Headers[i] = new();
+                }
             }
 
             _count = 0;
         }
     }
 
-    private readonly struct OutgoingHeaders : IMessageHeaderReader<OutgoingMessage>
+    private readonly struct TraceHeaders : IMessageHeaderReader<TraceHeaders>
     {
-        public static bool TryGetHeader(OutgoingMessage message, string name, out WireString value)
+        private readonly ReadOnlyMemory<KeyValuePair<string, WireString>> _headers;
+        private readonly int _parent = -1;
+        private readonly int _state = -1;
+        private readonly int _id = -1;
+        private readonly int _type = -1;
+        private readonly int _source = -1;
+        private readonly int _correlation = -1;
+
+        internal TraceHeaders(OutgoingMessage message, HeaderNames names)
         {
-            foreach (var header in message.Headers.Span)
+            _headers = message.Headers;
+            var headers = _headers.Span;
+
+            // Walk backwards so the first occurrence wins, including empty and invalid values.
+            for (var i = headers.Length - 1; i >= 0; i--)
             {
-                if (header.Key == name)
+                var key = headers[i].Key;
+
+                if (key == names.TraceParent)
                 {
-                    value = header.Value;
-                    return true;
+                    _parent = i;
                 }
+                else if (key == names.TraceState)
+                {
+                    _state = i;
+                }
+                else if (key == names.Id)
+                {
+                    _id = i;
+                }
+                else if (key == names.Type)
+                {
+                    _type = i;
+                }
+                else if (key == names.Source)
+                {
+                    _source = i;
+                }
+                else if (key == names.CorrelationId)
+                {
+                    _correlation = i;
+                }
+            }
+        }
+
+        internal bool HasParent => _parent >= 0;
+
+        internal string? CorrelationId => Read(_correlation);
+
+        internal MessageTraceData Data(HeaderNames names)
+        {
+            return new()
+            {
+                CreationContext = HasParent ? MessageCreationContext.Read<TraceHeaders, TraceHeaders>(this, names) : default,
+            };
+        }
+
+        internal void SetIdentityTags(Activity activity)
+        {
+            activity.SetTag("messaging.message.id", Read(_id));
+            activity.SetTag("cloudevents.event_type", Read(_type));
+            activity.SetTag("cloudevents.event_source", Read(_source));
+        }
+
+        private string? Read(int index)
+        {
+            return index < 0 ? null : _headers.Span[index].Value.ToString();
+        }
+
+        public static bool TryGetHeader(TraceHeaders message, string name, out WireString value)
+        {
+            var headers = message._headers.Span;
+            var index = message.HasParent && headers[message._parent].Key == name ? message._parent : message._state;
+
+            if (index >= 0 && headers[index].Key == name)
+            {
+                value = headers[index].Value;
+                return true;
             }
 
             value = default;
@@ -645,6 +731,6 @@ public sealed class SendTracing
 
 internal static partial class SendLog
 {
-    [LoggerMessage(2, LogLevel.Error, "Message send failed. TraceId={TraceId} SpanId={SpanId}.")]
+    [LoggerMessage(2, LogLevel.Error, "Message send failed. TraceId={TraceId} SpanId={SpanId}.", SkipEnabledCheck = true)]
     internal static partial void Failed(ILogger logger, Exception exception, string? traceId, string? spanId);
 }

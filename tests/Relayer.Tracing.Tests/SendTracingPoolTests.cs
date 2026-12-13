@@ -9,6 +9,37 @@ namespace Relayer.Tests;
 public class SendTracingPoolTests
 {
     [Test]
+    public async Task Oversized_batch_and_header_arrays_are_released_on_completion()
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        using var ambient = new Activity("request").Start();
+        var capacity = 0;
+        var headerCapacity = 0;
+        var send = new SendTracing(tracing, new()
+        {
+            System = "test.native",
+            Destination = "orders"
+        },
+            static (_, _) => default, (messages, _) =>
+            {
+                MemoryMarshal.TryGetArray(messages, out var batch);
+                MemoryMarshal.TryGetArray(messages.Span[0].Headers, out var headers);
+                capacity = batch.Array!.Length;
+                headerCapacity = headers.Array!.Length;
+                return default;
+            });
+        var small = new OutgoingMessage("orders", new byte[] { 1 });
+        var large = Enumerable.Repeat(small, 257).ToArray();
+        await send.SendBatchAsync(large);
+        var many = Enumerable.Repeat(new KeyValuePair<string, WireString>("x", new("value")), 65).ToArray();
+        await send.SendBatchAsync(new[] { new OutgoingMessage("orders", new byte[] { 1 }, many) });
+        await Assert.That(capacity).IsLessThanOrEqualTo(256);
+
+        await send.SendBatchAsync(new[] { small });
+        await Assert.That(headerCapacity).IsLessThanOrEqualTo(64);
+    }
+
+    [Test]
     [Arguments(false, false, false)]
     [Arguments(false, false, true)]
     [Arguments(false, true, false)]
