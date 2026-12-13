@@ -44,6 +44,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Tests" />
+    <InternalsVisibleTo Include="Relayer.Serialization.Protobuf" />
+    <InternalsVisibleTo Include="Relayer.Serialization.Protobuf.Tests" />
     <InternalsVisibleTo Include="Relayer.Kafka" />
     <InternalsVisibleTo Include="Relayer.AmazonSqs" />
     <InternalsVisibleTo Include="Relayer.GooglePubSub" />

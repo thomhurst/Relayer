@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Frozen;
 using Dekaf.SchemaRegistry;
 using Dekaf.SchemaRegistry.Avro;
@@ -162,22 +163,36 @@ public sealed class AvroMessageSerializer(ISchemaRegistryClient client) : IMessa
 
         public override void Write(TMessage message, IBufferWriter<byte> destination)
         {
+            if (destination is ArrayBufferWriter<byte> buffer)
+            {
+                _writer.Serialize(message, ref buffer, _context);
+                return;
+            }
+
             _writer.Serialize(message, ref destination, _context);
         }
 
         public override TMessage Read(ReadOnlySequence<byte> source)
         {
+            if (source.IsSingleSegment)
+            {
+                var span = source.FirstSpan;
+
+                if (span.Length < 5 || span[0] != 0 || BinaryPrimitives.ReadInt32BigEndian(span[1..]) != _schemaId)
+                {
+                    throw InvalidSchema();
+                }
+
+                return Read(source.First);
+            }
+
             var prefix = new SequenceReader<byte>(source);
 
             if (!prefix.TryRead(out var magic) || magic != 0 || !prefix.TryReadBigEndian(out int schemaId) || schemaId != _schemaId)
             {
-                throw new InvalidDataException("The record does not use the prepared Avro writer schema for this message.");
+                throw InvalidSchema();
             }
 
-            if (source.IsSingleSegment)
-            {
-                return Read(source.First);
-            }
             // Dekaf accepts contiguous memory. Keep its codec and use a pooled copy only for segmented input.
             var length = checked((int)source.Length);
             var buffer = ArrayPool<byte>.Shared.Rent(length);
@@ -189,8 +204,14 @@ public sealed class AvroMessageSerializer(ISchemaRegistryClient client) : IMessa
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                buffer.AsSpan(0, length).Clear();
+                ArrayPool<byte>.Shared.Return(buffer);
             }
+        }
+
+        private static InvalidDataException InvalidSchema()
+        {
+            return new InvalidDataException("The record does not use the prepared Avro writer schema for this message.");
         }
 
         private TMessage Read(ReadOnlyMemory<byte> source)

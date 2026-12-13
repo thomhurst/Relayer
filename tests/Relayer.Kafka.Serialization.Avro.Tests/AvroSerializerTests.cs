@@ -73,6 +73,10 @@ public class AvroSerializerTests
         await serializer.InitializeAsync(default);
         var requests = responses.Requests;
         await Assert.That(() => serializer.Deserialize<AvroOrder>(new(bytes))).Throws<InvalidDataException>();
+        var first = new Segment(bytes.AsMemory(0, bytes.Length / 2));
+        var last = first.Append(bytes.AsMemory(bytes.Length / 2));
+        var segmented = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+        await Assert.That(() => serializer.Deserialize<AvroOrder>(segmented)).Throws<InvalidDataException>();
         await Assert.That(responses.Requests).IsEqualTo(requests);
     }
 

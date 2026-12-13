@@ -1,3 +1,4 @@
+using System.Buffers;
 using Relayer.Serialization;
 
 namespace Relayer.Pipeline;
@@ -142,11 +143,13 @@ internal abstract class UpcastReader<TMessage> : UpcastReader
 
 internal sealed class SerializedReader<TMessage>(IMessageSerializer serializer) : UpcastReader<TMessage>
 {
+    private readonly Func<ReadOnlySequence<byte>, TMessage> _deserialize = serializer.BindReader<TMessage>();
+
     internal override TMessage Read(DefaultMessageContext context)
     {
         try
         {
-            return serializer.Deserialize<TMessage>(context.Body);
+            return _deserialize(context.Body);
         }
         catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
         {

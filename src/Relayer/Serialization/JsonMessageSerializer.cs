@@ -6,7 +6,7 @@ using Relayer.Pipeline;
 
 namespace Relayer.Serialization;
 
-internal sealed class JsonMessageSerializer : IMessageSerializer
+internal sealed class JsonMessageSerializer : IMessageSerializer, IMessageCodecProvider
 {
     private readonly FrozenDictionary<object, Entry> _messageTypes;
     private readonly IReadOnlySet<Type>? _missingMetadata;
@@ -50,7 +50,19 @@ internal sealed class JsonMessageSerializer : IMessageSerializer
         ArgumentNullException.ThrowIfNull(destination);
         var entry = GetEntry<TMessage>();
         var typeInfo = (JsonTypeInfo<TMessage>)entry.TypeInfo;
-        var pool = entry.Pool;
+        Serialize(message, destination, typeInfo, entry.Pool);
+    }
+
+    public Action<TMessage, IBufferWriter<byte>> CreateSerializer<TMessage>()
+    {
+        var entry = GetEntry<TMessage>();
+        var typeInfo = (JsonTypeInfo<TMessage>)entry.TypeInfo;
+        return (message, destination) => Serialize(message, destination, typeInfo, entry.Pool);
+    }
+
+    private static void Serialize<TMessage>(TMessage message, IBufferWriter<byte> destination,
+        JsonTypeInfo<TMessage> typeInfo, WriterPool pool)
+    {
         var writer = pool.Rent(destination);
 
         try
@@ -71,7 +83,7 @@ internal sealed class JsonMessageSerializer : IMessageSerializer
         return Deserialize<TMessage>(source, typeInfo, entry.ReaderOptions);
     }
 
-    internal Func<ReadOnlySequence<byte>, TMessage> CreateDeserializer<TMessage>()
+    public Func<ReadOnlySequence<byte>, TMessage> CreateDeserializer<TMessage>()
     {
         var entry = GetEntry<TMessage>();
         var typeInfo = (JsonTypeInfo<TMessage>)entry.TypeInfo;
