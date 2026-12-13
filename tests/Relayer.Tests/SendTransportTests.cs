@@ -215,6 +215,38 @@ public class SendTransportTests
         await Assert.That(() => outgoing.ApplyNative<NativeMessage>(null!)).Throws<ArgumentNullException>();
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ApplyNative_rejects_null_inputs_before_running_callbacks(bool withCallback)
+    {
+        var invoked = false;
+        var options = withCallback ? new SendOptions().ConfigureNative<NativeMessage>(_ => invoked = true) : null;
+        var outgoing = new OutgoingMessage("orders", ReadOnlyMemory<byte>.Empty, options: options);
+        var record = new NativeRecord("original", 0);
+
+        var missingMessage = await Assert.That(() => outgoing.ApplyNative<NativeMessage, NativeRecord>(null!, record))
+            .Throws<ArgumentNullException>();
+        await Assert.That(missingMessage!.ParamName).IsEqualTo("nativeMessage");
+        await Assert.That(invoked).IsFalse();
+
+        var missingRecord = await Assert.That(() => outgoing.ApplyNative<NativeMessage, NativeRecord>(new NativeMessage(), null!))
+            .Throws<ArgumentNullException>();
+        await Assert.That(missingRecord!.ParamName).IsEqualTo("record");
+        await Assert.That(invoked).IsFalse();
+    }
+
+    [Test]
+    public async Task ApplyNative_without_options_returns_the_original_record_instance()
+    {
+        var outgoing = new OutgoingMessage("orders", ReadOnlyMemory<byte>.Empty);
+        var original = new NativeRecord("original", 0);
+
+        var result = outgoing.ApplyNative(new NativeMessage(), original);
+
+        await Assert.That(result).IsSameReferenceAs(original);
+    }
+
     private sealed record NativeRecord(string Key, int Partition);
 
     private class NativeMessage
