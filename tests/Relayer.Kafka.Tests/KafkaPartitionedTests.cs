@@ -108,6 +108,7 @@ public class KafkaPartitionedTests(KafkaHeaderSnapshotBroker broker)
         await using var topic = await TopicAsync("stop", 1, token);
         await ProduceAsync(topic.Name, token, Enumerable.Range(0, 4).Select(i => (new[] { (byte)1 }, i)).ToArray());
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handled = new ConcurrentQueue<long>();
         var options = new PartitionedProcessingOptions
         {
@@ -121,7 +122,16 @@ public class KafkaPartitionedTests(KafkaHeaderSnapshotBroker broker)
             if (delivery.Result.Offset == 1)
             {
                 entered.TrySetResult();
-                await Task.Delay(Timeout.Infinite, cancellation);
+
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellation);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    cancelled.TrySetResult();
+                    throw;
+                }
             }
 
             handled.Enqueue(delivery.Result.Offset);
@@ -130,7 +140,10 @@ public class KafkaPartitionedTests(KafkaHeaderSnapshotBroker broker)
         {
             await adapter.StartAsync(token);
             await entered.Task.WaitAsync(token);
-            await adapter.StopAsync(token).WaitAsync(TimeSpan.FromSeconds(10), token);
+            // Dekaf can report the drain deadline before the handler observes cancellation.
+            var stopped = KafkaShutdownAssertions.ObserveForcedStopAsync(adapter.StopAsync(token),
+                new TopicPartition(topic.Name, 0), options.StopTimeout);
+            await Task.WhenAll(stopped, cancelled.Task).WaitAsync(TimeSpan.FromSeconds(10), token);
         }
 
         await Assert.That(handled.ToArray()).IsEquivalentTo(new long[] { 0 });
