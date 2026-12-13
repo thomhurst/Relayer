@@ -285,6 +285,20 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task WireString_replaces_invalid_UTF8_when_decoding_and_preserves_the_original_bytes()
+    {
+        const string Expected = "A\uFFFDB";
+        var value = new WireString(new byte[] { 0x41, 0xFF, 0x42 });
+        var destination = new char[3];
+
+        await Assert.That(value.ToString()).IsEqualTo(Expected);
+        await Assert.That(value.TryFormat(destination, out var written)).IsTrue();
+        await Assert.That(written).IsEqualTo(3);
+        await Assert.That(new string(destination)).IsEqualTo(Expected);
+        await Assert.That(value.Utf8.Span.SequenceEqual(new byte[] { 0x41, 0xFF, 0x42 })).IsTrue();
+    }
+
+    [Test]
     public async Task Unaccessed_headers_and_core_writes_allocate_zero_bytes()
     {
         var names = new HeaderNames();
