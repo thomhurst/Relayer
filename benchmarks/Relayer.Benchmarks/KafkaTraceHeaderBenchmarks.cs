@@ -29,7 +29,6 @@ public class KafkaTraceHeaderBenchmarks
         return count;
     }
 
-
     [Params(false, true)]
     public bool Tombstone
     {

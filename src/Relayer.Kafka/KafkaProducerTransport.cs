@@ -246,6 +246,11 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (messages.IsEmpty)
+        {
+            return;
+        }
+
         for (var i = 0; i < messages.Length; i++)
         {
             Validate(messages.Span[i], cancellationToken);

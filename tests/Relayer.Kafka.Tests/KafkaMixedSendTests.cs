@@ -2,12 +2,29 @@ using System.Reflection;
 using Dekaf;
 using Dekaf.Producer;
 using Dekaf.Serialization;
+using Microsoft.Extensions.Options;
 using Relayer.Transports;
 
 namespace Relayer.Kafka.Tests;
 
 public class KafkaMixedSendTests
 {
+    [Test]
+    public async Task Cached_tracing_skips_empty_batches_after_checking_cancellation_and_disposal()
+    {
+        var producer = DispatchProxy.Create<IKafkaProducer<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>, ControlledProducer>();
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        await using var transport = new KafkaProducerTransport("test", producer, ["a"], tracing);
+        var send = transport.GetSendTracing("a")!;
+        var empty = ReadOnlyMemory<OutgoingMessage>.Empty;
+
+        await send.SendBatchAsync(empty);
+        await Assert.That(async () => await send.SendBatchAsync(empty, new CancellationToken(true))).Throws<OperationCanceledException>();
+
+        await transport.DisposeAsync();
+        await Assert.That(async () => await send.SendBatchAsync(empty)).Throws<ObjectDisposedException>();
+    }
+
     [Test]
     public async Task Validates_before_admission_and_drains_every_send_after_failure()
     {
