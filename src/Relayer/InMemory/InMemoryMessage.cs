@@ -20,6 +20,8 @@ public sealed class InMemoryMessage
     }
     private byte[] _buffer = [];
     private KeyValuePair<string, WireString>[] _headers = [];
+    private byte[] _retainedBuffer = [];
+    private KeyValuePair<string, WireString>[] _retainedHeaders = [];
     private int _bodyLength;
     private int _headerCount;
     internal ReadOnlyMemory<KeyValuePair<string, WireString>> RedeliveryHeaders;
@@ -76,16 +78,28 @@ public sealed class InMemoryMessage
 
         if (_buffer.Length < length)
         {
-            _buffer = length > MaxRetainedBytes
-                ? ArrayPool<byte>.Shared.Rent(length)
-                : new byte[Math.Max(length, 256)];
+            if (length > MaxRetainedBytes)
+            {
+                _buffer = ArrayPool<byte>.Shared.Rent(length);
+            }
+            else
+            {
+                _buffer = new byte[Math.Max(length, 256)];
+                _retainedBuffer = _buffer;
+            }
         }
 
         if (_headers.Length < outgoing.Headers.Length)
         {
-            _headers = outgoing.Headers.Length > MaxRetainedHeaders
-                ? ArrayPool<KeyValuePair<string, WireString>>.Shared.Rent(outgoing.Headers.Length)
-                : new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
+            if (outgoing.Headers.Length > MaxRetainedHeaders)
+            {
+                _headers = ArrayPool<KeyValuePair<string, WireString>>.Shared.Rent(outgoing.Headers.Length);
+            }
+            else
+            {
+                _headers = new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
+                _retainedHeaders = _headers;
+            }
         }
 
         outgoing.Body.Span.CopyTo(_buffer);
@@ -126,7 +140,7 @@ public sealed class InMemoryMessage
         if (_buffer.Length > MaxRetainedBytes)
         {
             ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = [];
+            _buffer = _retainedBuffer;
         }
 
         Array.Clear(_headers, 0, _headerCount);
@@ -134,7 +148,7 @@ public sealed class InMemoryMessage
         if (_headers.Length > MaxRetainedHeaders)
         {
             ArrayPool<KeyValuePair<string, WireString>>.Shared.Return(_headers);
-            _headers = [];
+            _headers = _retainedHeaders;
         }
 
         RedeliveryHeaders = default;
