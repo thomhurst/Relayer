@@ -272,7 +272,7 @@ internal sealed class BatchExecution
 
                     if (_failures is not null)
                     {
-                        _failures.Record(context, error);
+                        action = _failures.RecordFailure(context, error, action);
 
                         if (action == FailureAction.Retry && _failures.CanRetry(retry))
                         {
@@ -378,7 +378,7 @@ internal sealed class BatchExecution
         }
         else
         {
-            _failures.Record(context, error);
+            action = _failures.RecordFailure(context, error, action);
             await _failures.HandleAsync(context, error, action).ConfigureAwait(false);
         }
     }
