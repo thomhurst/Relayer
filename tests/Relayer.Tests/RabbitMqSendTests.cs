@@ -42,16 +42,16 @@ public class RabbitMqSendTests
                 ConnectionFactory = factory
             }, ["orders"]);
             var endpoint = new RabbitMqSendEndpoint("orders", factory, null, null,
-                static (_, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask)
+                static (_, _, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask)
             {
                 // No such exchange exists. An expired deadline must use the ordinary destination instead.
-                DelayedExchange = "must.not.publish.here",
+                DelayedExchange = new("must.not.publish.here"),
             };
             var publishers = Channel.CreateBounded<RabbitMqPublisher>(1);
             var message = new OutgoingMessage("orders", new byte[] { 42 }, deliverAt: DateTimeOffset.UtcNow.AddMilliseconds(200));
             var initialDelay = endpoint.Delay(message.DeliverAt);
             await Assert.That(initialDelay).IsGreaterThan(0L);
-            var send = new RabbitMqSendPool().Rent().Start(transport, endpoint, message, initialDelay, connection, publishers, token);
+            var send = new RabbitMqSendPool().Rent().Start(transport, endpoint, message, connection, publishers, token);
             await Assert.That(send.IsCompleted).IsFalse();
             // Timer completion alone does not prove that the wall-clock delivery deadline elapsed.
             // Keep the publisher unavailable until the same deadline predicate used by the send is zero.

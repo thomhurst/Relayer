@@ -25,62 +25,85 @@ public class RabbitMqPublisherTests
     }
 
     [Test]
+    public async Task Native_context_injection_preserves_existing_pairs_and_allows_new_pairs()
+    {
+        var publisher = new RabbitMqPublisher(null!);
+        publisher.Prepare(new("orders", default, new KeyValuePair<string, WireString>[]
+        {
+            new("traceparent", new("original")),
+            new("tracestate", new("original-state")),
+        }), 0);
+        var headers = publisher.Properties.Headers!;
+        headers["tracestate"] = "replacement-state";
+        headers["traceparent"] = "replacement";
+        await Assert.That(headers["traceparent"]).IsEqualTo("original");
+        await Assert.That(headers["tracestate"]).IsEqualTo("original-state");
+        publisher.Clear();
+        publisher.Prepare(new("orders", default), 0);
+        headers = publisher.Properties.Headers!;
+        headers["traceparent"] = "new";
+        headers["tracestate"] = "new-state";
+        await Assert.That(headers["traceparent"]).IsEqualTo("new");
+        await Assert.That(headers["tracestate"]).IsEqualTo("new-state");
+    }
+
+    [Test]
     public async Task Metrics_endpoint_is_created_without_message_tracing()
     {
         using var instrumentation = new RelayerInstrumentation();
         var endpoint = new RabbitMqSendEndpoint("orders", new ConnectionFactory(), null, instrumentation,
-            static (_, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask);
+            static (_, _, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask);
         await Assert.That(endpoint.Telemetry).IsNotNull();
         await Assert.That(endpoint.Tracing).IsNull();
     }
 
     [Test]
-    public async Task Header_cache_evicts_FIFO_without_reusing_buffers_still_in_a_message()
+    public async Task Batch_overflow_is_transient_and_keeps_retained_slots_and_awaiters()
     {
         var publisher = new RabbitMqPublisher(null!);
-        var headers = new KeyValuePair<string, WireString>[RabbitMqPublisher.CacheCapacity + 1];
+        const int Limit = RabbitMqPublisher.MaxRetainedBatchSlots;
+        var retained = publisher.BatchSends(Limit);
 
-        for (var i = 0; i < headers.Length; i++)
+        for (var i = 0; i < Limit; i++)
         {
-            headers[i] = new($"header-{i}", new(new byte[] { 0, (byte)i, 0 }.AsMemory(1, 1)));
+            publisher.BatchSlot(i);
         }
 
-        var message = new OutgoingMessage("orders", default, headers);
-        publisher.Prepare(message, 0);
-        var first = (byte[])publisher.Properties.Headers!["header-0"]!;
-        var last = (byte[])publisher.Properties.Headers["header-256"]!;
-        await Assert.That(ReferenceEquals(first, last)).IsFalse();
-        await Assert.That(first[0]).IsEqualTo((byte)0);
-        publisher.Clear();
-        publisher.Prepare(new("orders", default, headers.AsMemory(0, 1)), 0);
-        await Assert.That(ReferenceEquals(first, publisher.Properties.Headers!["header-0"])).IsFalse();
+        var last = publisher.BatchSlot(Limit - 1);
+        var overflow = publisher.BatchSlot(Limit);
+        await Assert.That(ReferenceEquals(overflow, publisher.BatchSlot(Limit))).IsFalse();
+        await Assert.That(ReferenceEquals(last, publisher.BatchSlot(Limit - 1))).IsTrue();
+        await Assert.That(publisher.BatchSends(Limit + 1).Length).IsEqualTo(Limit + 1);
+        await Assert.That(ReferenceEquals(retained, publisher.BatchSends(Limit))).IsTrue();
     }
 
     [Test]
-    public async Task Header_miss_allocates_only_the_exact_array_required_by_native_client()
+    public async Task Borrowed_slices_keep_distinct_boxes_until_clear_then_reuse_them_across_lengths()
     {
         var publisher = new RabbitMqPublisher(null!);
-        var headers = new KeyValuePair<string, WireString>[] { new("id", new(new byte[3].AsMemory(1, 1))) };
-
-        for (var i = 1; i <= RabbitMqPublisher.CacheCapacity; i++)
+        var bytes = "__first_second__"u8.ToArray();
+        var headers = new KeyValuePair<string, WireString>[]
         {
-            headers[0] = new("id", new(new byte[i + 2].AsMemory(1, i)));
-            publisher.Prepare(new("orders", default, headers), 0);
-            publisher.Clear();
-        }
-
-        var value = new WireString(new byte[1026].AsMemory(1, 1024));
-        headers[0] = new("id", value);
+            new("first", new(bytes.AsMemory(2, 5))),
+            new("second", new(bytes.AsMemory(8, 6))),
+        };
         var message = new OutgoingMessage("orders", default, headers);
+        publisher.Prepare(message, 0);
+        var first = publisher.Properties.Headers!["first"]!;
+        var second = publisher.Properties.Headers["second"]!;
+        await Assert.That((ReadOnlyMemory<byte>)first).IsEqualTo(headers[0].Value.Utf8);
+        await Assert.That((ReadOnlyMemory<byte>)second).IsEqualTo(headers[1].Value.Utf8);
+        publisher.Clear();
+        await Assert.That((ReadOnlyMemory<byte>)first).IsEqualTo(default(ReadOnlyMemory<byte>));
+        await Assert.That((ReadOnlyMemory<byte>)second).IsEqualTo(default(ReadOnlyMemory<byte>));
+
+        headers[0] = new("first", new(new byte[1026].AsMemory(1, 1024)));
         var before = GC.GetAllocatedBytesForCurrentThread();
         publisher.Prepare(message, 0);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        before = GC.GetAllocatedBytesForCurrentThread();
-        var raw = value.Utf8.ToArray();
-        var nativeAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        GC.KeepAlive(raw);
-        await Assert.That(allocated).IsEqualTo(nativeAllocated);
-        await Assert.That(((byte[])publisher.Properties.Headers!["id"]!).Length).IsEqualTo(1024);
+        await Assert.That(allocated).IsEqualTo(0L);
+        await Assert.That(ReferenceEquals(first, publisher.Properties.Headers!["first"])).IsTrue();
+        await Assert.That((ReadOnlyMemory<byte>)first).IsEqualTo(headers[0].Value.Utf8);
     }
 
     [Test]
@@ -114,9 +137,9 @@ public class RabbitMqPublisherTests
     public async Task Verified_plugin_accepts_native_timer_upper_bound_and_rejects_larger_delays()
     {
         var endpoint = new RabbitMqSendEndpoint("orders", new ConnectionFactory(), null, null,
-            static (_, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask)
+            static (_, _, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask)
         {
-            DelayedExchange = "verified.delayed"
+            DelayedExchange = new("verified.delayed")
         };
         // The plugin accepts positive delays strictly below 2^32 milliseconds.
         var maximum = endpoint.Delay(DateTimeOffset.UtcNow.AddMilliseconds(uint.MaxValue));

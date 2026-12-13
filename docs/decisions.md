@@ -1356,7 +1356,7 @@ the default gains no per-message branch, scope or allocation.
 and the native client. Three transports stalled on allocations that sit exactly on that line: the Service Bus
 processor callback must return a `Task` ([#24](https://github.com/thomhurst/Relayer/issues/24)), the AWS SDK
 takes the SQS body and attributes as `string` ([#223](https://github.com/thomhurst/Relayer/issues/223)), and
-RabbitMQ.Client accepts header values only as exact-length arrays or strings
+RabbitMQ.Client before 7.3.0 accepted header values only as exact-length arrays or strings
 ([#273](https://github.com/thomhurst/Relayer/issues/273)). Relayer's code performs each allocation, but any
 caller of that client pays it. D1 wraps native clients; a budget that blocks a transport because of its
 client's signature contradicts that. Per-message DI scopes for scoped handlers raised the same question.
@@ -1387,8 +1387,10 @@ client's signature contradicts that. Per-message DI scopes for scoped handlers r
 **Consequences.** Service Bus receive, SQS send and RabbitMQ send can ship on their native clients. Budgets are
 stated per transport as "Relayer adds N B over the raw client" with the native-required objects listed.
 Reviewers check the raw-client comparison and the pin instead of asking for a maintainer exception each time.
-The RabbitMQ header cache is temporary: the client accepted a request for memory-backed header values
-(rabbitmq/rabbitmq-dotnet-client#2144).
+RabbitMQ.Client 7.3.0 supports memory-backed header values (rabbitmq/rabbitmq-dotnet-client#2144).
+Relayer now borrows UTF-8 slices and retains the string conversion cache only for native content types.
+RabbitMQ publishers apply the 256-entry send-state limit to batch slots and awaiters per channel.
+Overflow slots and oversized awaiter arrays are temporary and can allocate again on subsequent batches.
 
 **Alternatives rejected.**
 - Strict absolute zero: blocks every client whose API takes strings or returns `Task`.

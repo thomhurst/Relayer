@@ -48,7 +48,7 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
 
         var destination = Endpoint(endpoint);
 
-        if (!_initialized && _options.DelayedExchanges.ContainsKey(destination.Exchange))
+        if (!_initialized && _options.DelayedExchanges.ContainsKey(destination.Exchange.Value))
         {
             throw new InvalidOperationException("RabbitMQ delayed exchange capabilities are not initialized. Start the application host before resolving send routes.");
         }

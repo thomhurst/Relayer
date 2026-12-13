@@ -6,24 +6,27 @@ namespace Relayer.RabbitMQ;
 
 internal sealed class RabbitMqSendEndpoint
 {
-    internal readonly string Exchange;
-    internal readonly string RoutingKey;
+    internal readonly string Destination;
+    internal readonly CachedString Exchange;
+    internal readonly CachedString RoutingKey;
     internal readonly SendTracing? Tracing;
     private readonly MessageTracing? _tracing;
-    private readonly MessagingEndpoint _tracingEndpoint;
 
     internal bool TraceEnabled => _tracing?.Source.HasListeners() == true;
     internal readonly EndpointTelemetry? Telemetry;
-    internal string? DelayedExchange;
+    internal CachedString? DelayedExchange;
     internal TransportCapabilities Capabilities = RabbitMqCapabilities.GetCapabilities("endpoint");
 
     internal RabbitMqSendEndpoint(string destination, ConnectionFactory factory, MessageTracing? tracing, RelayerInstrumentation? instrumentation,
-        Func<OutgoingMessage, CancellationToken, ValueTask> send,
+        Func<RabbitMqSendEndpoint, OutgoingMessage, CancellationToken, ValueTask> send,
         Func<ReadOnlyMemory<OutgoingMessage>, CancellationToken, ValueTask> batch)
     {
-        (Exchange, RoutingKey) = ParseDestination(destination);
+        Destination = destination;
+        var (exchange, routingKey) = ParseDestination(destination);
+        Exchange = new(exchange);
+        RoutingKey = new(routingKey);
         _tracing = tracing;
-        var name = Exchange + ":" + RoutingKey;
+        var name = exchange + ":" + routingKey;
         Telemetry = instrumentation?.CreateEndpoint(new()
         {
             System = "rabbitmq",
@@ -32,18 +35,18 @@ internal sealed class RabbitMqSendEndpoint
             ServerAddress = factory.HostName,
             ServerPort = factory.Port == -1 ? (factory.Ssl.Enabled ? 5671 : 5672) : factory.Port,
         });
-        _tracingEndpoint = new()
+        MessagingEndpoint tracingEndpoint = new()
         {
             System = "rabbitmq",
             Destination = name,
             ServerAddress = factory.HostName,
             ServerPort = factory.Port == -1 ? (factory.Ssl.Enabled ? 5671 : 5672) : factory.Port,
-            Attributes = RoutingKey.Length == 0 ? default : new KeyValuePair<string, object?>[] { new("messaging.rabbitmq.destination.routing_key", RoutingKey) },
+            Attributes = routingKey.Length == 0 ? default : new KeyValuePair<string, object?>[] { new("messaging.rabbitmq.destination.routing_key", routingKey) },
         };
 
         if (tracing is not null)
         {
-            Tracing = new(tracing, _tracingEndpoint, send, batch, headerNames: new("cloudEvents:"));
+            Tracing = new(tracing, tracingEndpoint, (message, token) => send(this, message, token), batch, headerNames: new("cloudEvents:"));
         }
     }
 
@@ -53,16 +56,11 @@ internal sealed class RabbitMqSendEndpoint
         return separator < 0 ? ("", destination) : (destination[..separator], destination[(separator + 1)..]);
     }
 
-    internal SendTracing CreateTracing(Func<OutgoingMessage, CancellationToken, ValueTask> send)
-    {
-        return new(_tracing!, _tracingEndpoint, send, static (_, _) => throw new NotSupportedException(), headerNames: new("cloudEvents:"));
-    }
-
     internal async ValueTask InitializeAsync(IConnection connection, RabbitMqTransportOptions options,
         TopologyMode mode, CancellationToken token)
     {
         // AMQP cannot inspect exchange types read-only. Only explicit Provision may verify native plugin support.
-        if (mode != TopologyMode.Provision || !options.DelayedExchanges.TryGetValue(Exchange, out var declaration))
+        if (mode != TopologyMode.Provision || !options.DelayedExchanges.TryGetValue(Exchange.Value, out var declaration))
         {
             return;
         }
@@ -74,7 +72,7 @@ internal sealed class RabbitMqSendEndpoint
         {
             await channel.ExchangeDeclareAsync(declaration.Name, "x-delayed-message", declaration.Durable ?? true,
                 declaration.AutoDelete ?? false, declaration.Arguments, cancellationToken: token).ConfigureAwait(false);
-            DelayedExchange = declaration.Name;
+            DelayedExchange = new(declaration.Name);
             Capabilities = Capabilities with
             {
                 MaxDeliveryDelay = TimeSpan.FromMilliseconds((long)uint.MaxValue)
