@@ -22,11 +22,22 @@ public readonly struct WireString
         _utf8 = utf8;
     }
 
+    private WireString(string text, ReadOnlyMemory<byte> utf8)
+    {
+        _text = text;
+        _utf8 = utf8;
+    }
+
+    internal static WireString Encode(string text)
+    {
+        return new(text, Encoding.UTF8.GetBytes(text));
+    }
+
     /// <summary>Whether the value contains no characters.</summary>
     public bool IsEmpty => _text is null ? _utf8.IsEmpty : _text.Length == 0;
 
     /// <summary>The original UTF-16 text, or null for a UTF-8 value.</summary>
-    public string? Text => _text;
+    public string? Text => _utf8.IsEmpty ? _text : null;
 
     /// <summary>The original UTF-8 memory, empty for a UTF-16 value.</summary>
     public ReadOnlyMemory<byte> Utf8 => _utf8;

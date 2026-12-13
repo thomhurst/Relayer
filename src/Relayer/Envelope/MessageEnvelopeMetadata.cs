@@ -8,6 +8,7 @@ public readonly record struct MessageEnvelopeMetadata(Guid MessageId, DateTimeOf
     /// <summary>Captures a UUIDv7 and the current UTC time with the message's creation context.</summary>
     public static MessageEnvelopeMetadata Create(ActivityContext creationContext = default)
     {
-        return new(Guid.CreateVersion7(), DateTimeOffset.UtcNow, creationContext);
+        var now = DateTimeOffset.UtcNow;
+        return new(Guid.CreateVersion7(now), now, creationContext);
     }
 }

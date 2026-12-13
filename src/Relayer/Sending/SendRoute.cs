@@ -539,11 +539,11 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
                 _route._serialize!(_message, _body);
             }
 
-            _route._envelope.Write<SendHeaders, SendHeaders>(_headers, _metadata);
+            _route._envelope.WriteToEmpty(_headers, _metadata);
 
             if (!_route._isTombstone)
             {
-                _headers.Add("content-type", new WireString(_route._serializer.ContentType));
+                _headers.Append(new("content-type", new WireString(_route._serializer.ContentType)));
             }
 
             foreach (var header in Options.Headers)
@@ -689,9 +689,12 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 internal sealed class SendHeaders : IMessageHeaderWriter<SendHeaders>, IMessageHeaderReader<SendHeaders>
 {
     private KeyValuePair<string, WireString>[] _entries = new KeyValuePair<string, WireString>[8];
+    private byte[]? _envelopeBuffer;
     private byte[]?[] _values = new byte[8][];
     private int _count;
     private bool _oversizedValue;
+
+    internal Memory<byte> EnvelopeBuffer => _envelopeBuffer ??= new byte[36 + 28 + 55];
 
     internal bool CanRetain => _entries.Length <= 64 && !_oversizedValue;
 
@@ -731,22 +734,32 @@ internal sealed class SendHeaders : IMessageHeaderWriter<SendHeaders>, IMessageH
             index = message.Append();
         }
 
+        message.Encode(index, name, value);
+    }
+
+    internal void AppendEncoded(string name, ReadOnlySpan<char> value)
+    {
+        Encode(Append(), name, value);
+    }
+
+    private void Encode(int index, string name, ReadOnlySpan<char> value)
+    {
         var length = Encoding.UTF8.GetByteCount(value);
-        var buffer = message._values[index];
+        var buffer = _values[index];
 
         if (buffer is null || buffer.Length < length)
         {
             buffer = new byte[Math.Max(128, length)];
-            message._values[index] = buffer;
+            _values[index] = buffer;
 
             if (buffer.Length > 4 * 1024)
             {
-                message._oversizedValue = true;
+                _oversizedValue = true;
             }
         }
 
         Encoding.UTF8.GetBytes(value, buffer);
-        message._entries[index] = new(name, new WireString(buffer.AsMemory(0, length)));
+        _entries[index] = new(name, new WireString(buffer.AsMemory(0, length)));
     }
 
     public static void RemoveHeader(SendHeaders message, string name)

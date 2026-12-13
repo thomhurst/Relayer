@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -47,7 +48,7 @@ public class SendRetentionTests
     [Arguments("body")]
     [Arguments("key")]
     [Arguments("headers")]
-    [Arguments("value")]
+    [Arguments("tracestate")]
     [Arguments("options")]
     [Arguments("callbacks")]
     public async Task Oversized_storage_is_discarded_after_success_or_failure(string storage)
@@ -77,17 +78,40 @@ public class SendRetentionTests
 
             _ => null,
         };
-        // Exercise retained UTF-8 envelope values, not caller-owned header strings.
-        SendRoute<int> actual = storage == "value" ? Route(sink, source: new string('s', 8192)) : route;
-        var send = actual.SendAsync(storage == "body" ? 128 * 1024 : 1, configure, null, default, null);
+
+        // Only tracestate needs a variable-length UTF-8 buffer owned by the operation.
+        var metadata = storage == "tracestate"
+            ? MessageEnvelopeMetadata.Create(new ActivityContext(ActivityTraceId.CreateRandom(),
+                ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded, new string('s', 8192)))
+            : default;
+
+        ValueTask SendAsync()
+        {
+            return route.SendAsync(storage == "body" ? 128 * 1024 : 1, configure, null,
+                default, null, default, default, metadata, default);
+        }
+
+        var send = SendAsync();
         sink.Completion.SetResult();
         await send;
-        await Assert.That(Stored(actual).Count).IsEqualTo(0);
+        await Assert.That(Stored(route).Count).IsEqualTo(0);
         sink.Completion = new();
-        send = actual.SendAsync(storage == "body" ? 128 * 1024 : 1, configure, null, default, null);
+        send = SendAsync();
         sink.Completion.SetException(new InvalidOperationException("native failure"));
         await Assert.That(async () => await send).Throws<InvalidOperationException>();
-        await Assert.That(Stored(actual).Count).IsEqualTo(0);
+        await Assert.That(Stored(route).Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Large_route_owned_source_allows_operation_reuse()
+    {
+        var sink = new Sink();
+        sink.Completion.SetResult();
+        var route = Route(sink, source: new string('s', 8192));
+
+        await route.SendAsync(1, null, null, default, null);
+
+        await Assert.That(Stored(route).Count).IsEqualTo(1);
     }
 
     [Test]
