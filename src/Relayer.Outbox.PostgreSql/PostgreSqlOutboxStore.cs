@@ -43,7 +43,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     private readonly ScalarOperation<long> _completedCount = new(static value => (long)value!);
     private readonly List<Guid> _batchIds = [];
     private readonly List<Guid> _batchTokens = [];
-    private readonly List<HeaderSlot> _headers = [];
+    private readonly List<DurableOutboxRowBuffer> _rows = [];
     private readonly OutboxClaim[] _single = new OutboxClaim[1];
 
     /// <summary>Uses an application-owned data source and snapshots the schema/table prefix.</summary>
@@ -154,21 +154,16 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
 
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (_headers.Count == count)
+            if (_rows.Count == count)
             {
-                _headers.Add(new());
+                _rows.Add(new());
             }
 
-            var slot = _headers[count];
-            var headers = OutboxHeaderCodec.Read(reader.GetFieldValue<byte[]>(5), ref slot.Entries);
+            var slot = _rows[count];
             var sequence = reader.GetInt64(13);
+            var headers = slot.ReadHeaders(reader, includeOrderedSequence && !reader.IsDBNull(9) ? sequence : null);
 
-            if (includeOrderedSequence && !reader.IsDBNull(9))
-            {
-                headers = OrderedSequenceHeader.Add(headers.Span, ref slot.OrderedEntries, slot.Sequence, sequence);
-            }
-
-            var message = new OutgoingMessage(reader.GetString(3), reader.GetFieldValue<byte[]>(4), headers,
+            var message = new OutgoingMessage(reader.GetString(3), slot.ReadBody(reader), headers,
                 reader.IsDBNull(6) ? null : new WireString(reader.GetString(6)),
                 reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7));
             destination.Span[count++] = new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), message,
@@ -478,12 +473,5 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         {
             throw new ArgumentOutOfRangeException(nameof(expiresAt), "Claim expiry must be after now.");
         }
-    }
-
-    private sealed class HeaderSlot
-    {
-        internal KeyValuePair<string, WireString>[] Entries = [];
-        internal KeyValuePair<string, WireString>[] OrderedEntries = [];
-        internal readonly byte[] Sequence = new byte[20];
     }
 }
