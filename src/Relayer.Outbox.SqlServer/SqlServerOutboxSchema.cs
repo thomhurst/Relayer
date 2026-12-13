@@ -183,13 +183,25 @@ public static class SqlServerOutboxSchema
         return QuoteIdentifier(options.Schema ?? "dbo") + "." + QuoteIdentifier(options.TablePrefix + "outbox");
     }
 
-    internal static string QuoteIdentifier(string identifier)
+    internal static void ValidateIdentifiers(string? schema, string tablePrefix)
     {
-        if (identifier.Length is 0 or > 128 || identifier.Contains('\0'))
+        ValidateIdentifier(schema ?? "dbo", 0);
+        ArgumentNullException.ThrowIfNull(tablePrefix);
+        // Longest suffix in the schema, measured in ASCII bytes or UTF-16 code units.
+        ValidateIdentifier(tablePrefix, "outbox_lane_seq_idx".Length);
+    }
+
+    private static void ValidateIdentifier(string identifier, int suffixLength)
+    {
+        if ((identifier.Length == 0 && suffixLength == 0) || identifier.Contains('\0') || identifier.Length > 128 - suffixLength)
         {
             throw new ArgumentException("SQL Server identifiers must be nonempty, contain no NUL, and fit in 128 UTF-16 code units.", nameof(identifier));
         }
+    }
 
+    internal static string QuoteIdentifier(string identifier)
+    {
+        ValidateIdentifier(identifier, 0);
         return "[" + identifier.Replace("]", "]]", StringComparison.Ordinal) + "]";
     }
 

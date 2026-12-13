@@ -24,7 +24,17 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
     private readonly ILogger _logger;
     private readonly object _gate = new();
     private readonly Dictionary<string, Store> _stores = new(StringComparer.Ordinal);
+    private Snapshot? _lookup;
     private bool _stopped;
+
+    // ITenantSource guarantees immutable snapshots. Only _gate writers bind stores to slots.
+    private sealed record Snapshot(IReadOnlyList<PostgreSqlTenantStore> Entries, Dictionary<string, Slot> Index);
+
+    private sealed class Slot(PostgreSqlTenantStore entry)
+    {
+        internal readonly PostgreSqlTenantStore Entry = entry;
+        internal Store? Store;
+    }
 
     public PostgreSqlTenantDispatcher(ITenantSource catalog, PostgreSqlTenantDispatchOptions options,
         IEnumerable<ITransport> transports, ILoggerFactory logs, RelayerInstrumentation? instrumentation = null, TimeProvider? orderedTimeProvider = null, TimeProvider? recoveryTimeProvider = null, IServiceScopeFactory? scopes = null)
@@ -71,7 +81,15 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
 
     internal PostgreSqlDirectDispatcher GetDispatcher(string tenantId, out PostgreSqlSchedulingRegistration[] scheduling)
     {
-        var snapshot = ValidateSnapshot();
+        var entries = GetEntries();
+        var snapshot = Volatile.Read(ref _lookup);
+
+        if (ReferenceEquals(snapshot?.Entries, entries) && snapshot.Index.TryGetValue(tenantId, out var slot) &&
+            Volatile.Read(ref slot.Store) is { } cached)
+        {
+            scheduling = cached.Scheduling;
+            return cached.Direct;
+        }
 
         lock (_gate)
         {
@@ -80,35 +98,32 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                 throw new InvalidOperationException("The tenant dispatcher has stopped.");
             }
 
-            foreach (var tenant in snapshot)
+            snapshot = GetSnapshot(entries);
+
+            if (!snapshot.Index.TryGetValue(tenantId, out slot))
             {
-                if (tenant.TenantId == tenantId)
-                {
-                    if (_stores.TryGetValue(tenantId, out var current))
-                    {
-                        if (!SameStore(current.Entry, tenant))
-                        {
-                            throw new InvalidOperationException("The tenant store changed. Wait for the next catalog pass before creating a new scope.");
-                        }
-
-                        scheduling = current.Scheduling;
-                        return current.Direct;
-                    }
-
-                    var store = Create(tenant);
-                    _stores.Add(tenantId, store);
-                    scheduling = store.Scheduling;
-                    return store.Direct;
-                }
+                throw new InvalidOperationException($"Tenant dispatch store '{tenantId}' is not in the authorized catalog.");
             }
-        }
 
-        throw new InvalidOperationException($"Tenant dispatch store '{tenantId}' is not in the authorized catalog.");
+            if (!_stores.TryGetValue(tenantId, out var store))
+            {
+                store = Create(slot.Entry);
+                _stores.Add(tenantId, store);
+            }
+            else if (!SameStore(store.Entry, slot.Entry))
+            {
+                throw new InvalidOperationException("The tenant store changed. Wait for the next catalog pass before creating a new scope.");
+            }
+
+            Volatile.Write(ref slot.Store, store);
+            scheduling = store.Scheduling;
+            return store.Direct;
+        }
     }
 
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        foreach (var entry in ValidateSnapshot())
+        foreach (var entry in ValidateSnapshot(GetEntries()).Entries)
         {
             ValidateEntry(entry);
             await PostgreSqlSentSchema.ValidateAsync(entry.DataSource, entry.Options.RetainSentMessages,
@@ -152,21 +167,22 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
     // Invoked serially by the one hosted loop. Catalog refresh is finite, never a per-tenant task loop.
     internal async Task PassAsync(CancellationToken cancellationToken)
     {
-        var entries = ValidateSnapshot();
+        var entries = GetEntries();
         List<Store> active = [];
         List<Store> removed = [];
-        var indexed = new Dictionary<string, PostgreSqlTenantStore>(StringComparer.Ordinal);
-
-        foreach (var entry in entries)
-        {
-            indexed.Add(entry.TenantId, entry);
-        }
 
         lock (_gate)
         {
+            if (_stopped)
+            {
+                return;
+            }
+
+            var snapshot = GetSnapshot(entries);
+
             foreach (var existing in _stores.Values)
             {
-                if (!indexed.TryGetValue(existing.Entry.TenantId, out var entry) || !SameStore(entry, existing.Entry))
+                if (!snapshot.Index.TryGetValue(existing.Entry.TenantId, out var slot) || !SameStore(slot.Entry, existing.Entry))
                 {
                     existing.Retired = true;
                     removed.Add(existing);
@@ -178,8 +194,10 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                 _stores.Remove(old.Entry.TenantId);
             }
 
-            foreach (var entry in entries)
+            foreach (var slot in snapshot.Index.Values)
             {
+                var entry = slot.Entry;
+
                 try
                 {
                     if (!_stores.TryGetValue(entry.TenantId, out var store))
@@ -187,6 +205,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                         _stores.Add(entry.TenantId, store = Create(entry));
                     }
 
+                    Volatile.Write(ref slot.Store, store);
                     active.Add(store);
                 }
                 catch (Exception error)
@@ -287,6 +306,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
 
         lock (_gate)
         {
+            Volatile.Write(ref _lookup, null);
             _stopped = true;
             stores = _stores.Values.ToArray();
             _stores.Clear();
@@ -318,10 +338,27 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
         }
     }
 
-    private IReadOnlyList<PostgreSqlTenantStore> ValidateSnapshot()
+    private IReadOnlyList<PostgreSqlTenantStore> GetEntries()
     {
-        var entries = _catalog.GetTenants() ?? throw new InvalidOperationException("ITenantSource returned a null snapshot.");
-        var ids = new HashSet<string>(StringComparer.Ordinal);
+        return _catalog.GetTenants() ?? throw new InvalidOperationException("ITenantSource returned a null snapshot.");
+    }
+
+    // Called under _gate. Publish empty slots before retiring stores from the old snapshot.
+    private Snapshot GetSnapshot(IReadOnlyList<PostgreSqlTenantStore> entries)
+    {
+        if (ReferenceEquals(_lookup?.Entries, entries))
+        {
+            return _lookup;
+        }
+
+        var snapshot = ValidateSnapshot(entries);
+        Volatile.Write(ref _lookup, snapshot);
+        return snapshot;
+    }
+
+    private static Snapshot ValidateSnapshot(IReadOnlyList<PostgreSqlTenantStore> entries)
+    {
+        var index = new Dictionary<string, Slot>(entries.Count, StringComparer.Ordinal);
         var physical = new HashSet<(NpgsqlDataSource, string, string)>();
 
         foreach (var entry in entries)
@@ -331,7 +368,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
             ArgumentNullException.ThrowIfNull(entry.DataSource);
             ArgumentNullException.ThrowIfNull(entry.Options);
 
-            if (!ids.Add(entry.TenantId))
+            if (!index.TryAdd(entry.TenantId, new Slot(entry)))
             {
                 throw new InvalidOperationException("Tenant catalog IDs must be unique.");
             }
@@ -342,7 +379,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
             }
         }
 
-        return entries;
+        return new(entries, index);
     }
 
     private void ValidateEntry(PostgreSqlTenantStore entry)

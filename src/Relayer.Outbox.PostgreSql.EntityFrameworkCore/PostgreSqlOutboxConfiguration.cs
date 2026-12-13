@@ -34,51 +34,89 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
     private readonly string _tablePrefix;
     private readonly PostgreSqlLocalStore[] _localStores;
     private readonly IEnumerable<PostgreSqlSchedulingRegistration> _workers;
-    private string? _validatedWriterConnectionString;
 
     internal PostgreSqlOutboxConfiguration(EntityFrameworkCoreOutboxOptions options, PostgreSqlDirectDispatcher? dispatcher = null,
-        IEnumerable<PostgreSqlSchedulingRegistration>? workers = null, PostgreSqlLocalStore[]? localStores = null)
+        IEnumerable<PostgreSqlSchedulingRegistration>? workers = null, PostgreSqlLocalStore[]? localStores = null, SqlCache? cache = null)
     {
+        ValidateOptions(options);
         TenantBinding = options.TenantBinding;
-        TenantBinding?.Validate();
-        // Reuse the schema's validation, including generated identifier lengths, at registration time.
-        _ = PostgreSqlOutboxSchema.CreateScript(new()
-        {
-            Schema = options.Schema,
-            TablePrefix = options.TablePrefix
-        });
-
-        if (options.Lanes <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "Lanes must be positive.");
-        }
-
-        Table = PostgreSqlOutboxSchema.QuoteIdentifier(options.Schema ?? "public") + "." +
-            PostgreSqlOutboxSchema.QuoteIdentifier(options.TablePrefix + "outbox");
+        var sql = cache?.Get(options) ?? new Sql(options);
+        Table = sql.Table;
+        InsertSql = sql.Insert;
+        InboxInsertSql = sql.InboxInsert;
+        _inboxInsertWithTransactionIdSql = sql.InboxInsertWithTransactionId;
+        _verifyInboxCommitSql = sql.VerifyInboxCommit;
         Lanes = options.Lanes;
         _schema = options.Schema;
         _tablePrefix = options.TablePrefix;
         _localStores = localStores ?? [];
-
-        if (options.DispatchStoreName is not null)
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(options.DispatchStoreName);
-        }
 
         dispatcher?.ValidateStore(options.Schema, options.TablePrefix);
         Dispatcher = dispatcher;
 
         _workers = workers ?? [];
         RegisteredScheduling = PostgreSqlSchedulingRegistration.GetCapabilities(_workers, _schema, _tablePrefix, Lanes);
+    }
 
-        var inbox = PostgreSqlOutboxSchema.QuoteIdentifier(options.Schema ?? "public") + "." +
-            PostgreSqlOutboxSchema.QuoteIdentifier(options.TablePrefix + "inbox");
-        InboxInsertSql = $"INSERT INTO {inbox} (consumer, message_id, processed_at) VALUES (@consumer, @id, clock_timestamp()) ON CONFLICT (consumer, message_id) DO NOTHING";
-        _inboxInsertWithTransactionIdSql = InboxInsertSql + " RETURNING pg_catalog.pg_current_xact_id()";
-        // Check the full transaction ID so a reused 32-bit xmin cannot verify an old attempt.
-        _verifyInboxCommitSql = $"SELECT EXISTS (SELECT 1 FROM {inbox} WHERE consumer = @consumer AND message_id = @id " +
-            "AND xmin = CAST(@transaction_id AS xid) AND pg_catalog.pg_xact_status(@transaction_id) = 'committed')";
-        InsertSql = PostgreSqlOutboxBatch.CreateInsertSql(Table);
+    internal static void ValidateOptions(EntityFrameworkCoreOutboxOptions options)
+    {
+        options.TenantBinding?.Validate();
+        PostgreSqlOutboxSchema.ValidateIdentifiers(options.Schema, options.TablePrefix);
+
+        if (options.Lanes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Lanes must be positive.");
+        }
+
+        if (options.DispatchStoreName is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(options.DispatchStoreName);
+        }
+    }
+
+    // Bound retention even when applications supply a different schema for every tenant.
+    internal sealed class SqlCache
+    {
+        private Sql? _last;
+
+        internal Sql Get(EntityFrameworkCoreOutboxOptions options)
+        {
+            var sql = Volatile.Read(ref _last);
+
+            if (sql is null || sql.Schema != options.Schema || sql.Prefix != options.TablePrefix)
+            {
+                sql = new Sql(options);
+                Volatile.Write(ref _last, sql);
+            }
+
+            return sql;
+        }
+    }
+
+    internal sealed class Sql
+    {
+        internal readonly string? Schema;
+        internal readonly string Prefix;
+        internal readonly string Table;
+        internal readonly string Insert;
+        internal readonly string InboxInsert;
+        internal readonly string InboxInsertWithTransactionId;
+        internal readonly string VerifyInboxCommit;
+
+        internal Sql(EntityFrameworkCoreOutboxOptions options)
+        {
+            Schema = options.Schema;
+            Prefix = options.TablePrefix;
+            var schema = PostgreSqlOutboxSchema.QuoteIdentifier(Schema ?? "public");
+            Table = schema + "." + PostgreSqlOutboxSchema.QuoteIdentifier(Prefix + "outbox");
+            Insert = PostgreSqlOutboxBatch.CreateInsertSql(Table);
+            var inbox = schema + "." + PostgreSqlOutboxSchema.QuoteIdentifier(Prefix + "inbox");
+            InboxInsert = $"INSERT INTO {inbox} (consumer, message_id, processed_at) VALUES (@consumer, @id, clock_timestamp()) ON CONFLICT (consumer, message_id) DO NOTHING";
+            InboxInsertWithTransactionId = InboxInsert + " RETURNING pg_catalog.pg_current_xact_id()";
+            // Check the full transaction ID so a reused 32-bit xmin cannot verify an old attempt.
+            VerifyInboxCommit = $"SELECT EXISTS (SELECT 1 FROM {inbox} WHERE consumer = @consumer AND message_id = @id " +
+                "AND xmin = CAST(@transaction_id AS xid) AND pg_catalog.pg_xact_status(@transaction_id) = 'committed')";
+        }
     }
 
     internal override bool HasTransactionEnded(DbTransaction transaction)
@@ -150,19 +188,7 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
 
     internal override void ValidateTransaction(DbTransaction transaction)
     {
-        if (Dispatcher is null)
-        {
-            return;
-        }
-
-        var writer = ((NpgsqlTransaction)transaction).Connection!;
-        var connectionString = writer.ConnectionString;
-
-        if (connectionString != _validatedWriterConnectionString)
-        {
-            Dispatcher.ValidateConnection(writer);
-            _validatedWriterConnectionString = connectionString;
-        }
+        Dispatcher?.ValidateConnection(((NpgsqlTransaction)transaction).Connection!);
     }
 
     internal override IOutboxBatch CreateBatch()

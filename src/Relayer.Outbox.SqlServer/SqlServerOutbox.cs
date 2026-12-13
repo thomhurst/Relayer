@@ -13,7 +13,8 @@ namespace Relayer.Outbox.SqlServer;
 public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposable
 {
     private readonly List<SqlServerBufferedMessage> _rows = [];
-    private readonly SqlServerOutboxBatch _batch = new();
+    private readonly SqlServerOutboxBatch.CompletedReads? _reads;
+    private SqlServerOutboxBatch? _batch;
     private readonly string _table;
     private readonly string _sequence;
     private readonly int _lanes;
@@ -35,7 +36,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     internal SqlServerOutbox(IOptionsSnapshot<SqlServerOutboxOptions> options, RelayerInstrumentation? instrumentation,
-        SqlServerDirectDispatcher? dispatcher)
+        SqlServerDirectDispatcher? dispatcher, SqlServerOutboxBatch.CompletedReads? reads = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ValidateOptions(options.Value);
@@ -45,6 +46,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
             throw new InvalidOperationException("Resolve a SQL Server outbox with DispatchStoreName through its registered service provider.");
         }
 
+        _reads = reads;
         _dispatcher = dispatcher;
         dispatcher?.ValidateStore(options.Value.Schema, options.Value.TablePrefix);
         _lanes = options.Value.Lanes;
@@ -138,6 +140,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
             return null;
         }
 
+        _batch ??= new(_reads);
         _batch.Prepare(transaction, _table, _rows, _count, _ordered ? _sequence : null);
         return _batch;
     }
@@ -180,7 +183,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
 
     internal static void ValidateOptions(SqlServerOutboxOptions options)
     {
-        _ = SqlServerOutboxSchema.CreateScript(options);
+        SqlServerOutboxSchema.ValidateIdentifiers(options.Schema, options.TablePrefix);
 
         if (options.DispatchStoreName is not null)
         {
@@ -210,7 +213,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         finally
         {
             _disposed = true;
-            _batch.Dispose();
+            _batch?.Dispose();
         }
     }
 
@@ -232,7 +235,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         finally
         {
             _disposed = true;
-            _batch.Dispose();
+            _batch?.Dispose();
         }
     }
 }

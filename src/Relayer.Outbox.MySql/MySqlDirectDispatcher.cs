@@ -9,6 +9,7 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
     private readonly MySqlOutboxStore _store;
     private readonly MySqlDirectDispatchOptions _options;
     private readonly MySqlConnector.MySqlConnectionStringBuilder _target;
+    private string? _validatedWriterConnectionString;
     private readonly string _prefix;
     private readonly int? _orderedLaneCount;
     private readonly MySqlOrderedDispatcher? _ordered;
@@ -59,13 +60,23 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
 
     internal void ValidateConnection(MySqlConnector.MySqlConnection connection)
     {
-        var writer = new MySqlConnector.MySqlConnectionStringBuilder(connection.ConnectionString);
+        var connectionString = connection.ConnectionString;
+
+        // ChangeDatabase can change the active database without changing the connection string.
+        if (connectionString == Volatile.Read(ref _validatedWriterConnectionString) && connection.Database == _target.Database)
+        {
+            return;
+        }
+
+        var writer = new MySqlConnector.MySqlConnectionStringBuilder(connectionString);
 
         if (!StringComparer.OrdinalIgnoreCase.Equals(writer.Server, _target.Server) || writer.Port != _target.Port ||
             !StringComparer.Ordinal.Equals(connection.Database, _target.Database))
         {
             throw new InvalidOperationException("The MySQL outbox transaction and its direct dispatcher must use the same server, port and database.");
         }
+
+        Volatile.Write(ref _validatedWriterConnectionString, connectionString);
     }
 
     public override async Task StartAsync(CancellationToken cancellationToken)

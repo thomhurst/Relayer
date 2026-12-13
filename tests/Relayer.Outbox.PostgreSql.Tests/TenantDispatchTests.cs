@@ -16,6 +16,32 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class TenantDispatchTests
 {
     [Test]
+    public async Task Dispatcher_lookup_reuses_only_the_current_authorized_snapshot()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=unused;Pooling=false;Database=orders");
+        var entry = new PostgreSqlTenantStore("a", source, new());
+        var catalog = new Catalog { Entries = [entry] };
+        using var worker = Worker(catalog, new Transport());
+        var first = worker.GetDispatcher("a", out var scheduling);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var second = worker.GetDispatcher("a", out var reused);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        await Assert.That(allocated).IsEqualTo(0L);
+        await Assert.That(ReferenceEquals(first, second) && ReferenceEquals(scheduling, reused)).IsTrue();
+
+        catalog.Entries = [entry, entry];
+        await Assert.That(() => worker.GetDispatcher("a")).Throws<InvalidOperationException>();
+        catalog.Entries = [];
+        await Assert.That(() => worker.GetDispatcher("a")).Throws<InvalidOperationException>();
+        catalog.Entries = [entry with { Options = new() { Schema = "other" } }];
+        await Assert.That(() => worker.GetDispatcher("a")).Throws<InvalidOperationException>();
+        catalog.Entries = [entry];
+        await Assert.That(ReferenceEquals(first, worker.GetDispatcher("a"))).IsTrue();
+        await worker.ReleaseAllAsync();
+        await Assert.That(() => worker.GetDispatcher("a")).Throws<InvalidOperationException>();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Catalog_recovers_ordered_and_unordered_rows_with_isolated_leases_and_cleanup(bool databases)

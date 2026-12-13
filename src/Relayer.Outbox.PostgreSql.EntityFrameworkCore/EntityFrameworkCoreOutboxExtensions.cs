@@ -59,8 +59,9 @@ public static class EntityFrameworkCoreOutboxExtensions
         OutboxConfiguration.ValidatePooling(builder.Options);
         // Pooled options callbacks run at the root before EF adds MaxPoolSize. Reject capturing
         // that provider even when DI scope validation is disabled or EF's provider cache is warm.
-        if (ReferenceEquals(services.GetRequiredService<IServiceProvider>(),
-                services.GetRequiredService<RootProvider>().Provider))
+        var root = services.GetRequiredService<RootProvider>();
+
+        if (ReferenceEquals(services.GetRequiredService<IServiceProvider>(), root.Provider))
         {
             throw new InvalidOperationException("Relayer EF Core interceptors must bind to the current ISender scope, " +
                 "not the root service provider. Use AddDbContext instead of AddDbContextPool or AddPooledDbContextFactory " +
@@ -104,7 +105,7 @@ public static class EntityFrameworkCoreOutboxExtensions
             }
         }
 
-        var configuration = new PostgreSqlOutboxConfiguration(options, dispatcher, workers, services.GetService<PostgreSqlLocalStore[]>());
+        var configuration = new PostgreSqlOutboxConfiguration(options, dispatcher, workers, services.GetService<PostgreSqlLocalStore[]>(), root.Sql);
 
         foreach (var extension in builder.Options.Extensions)
         {
@@ -151,6 +152,8 @@ public static class EntityFrameworkCoreOutboxExtensions
 
     private sealed class RootProvider(IServiceProvider provider)
     {
+        internal readonly PostgreSqlOutboxConfiguration.SqlCache Sql = new();
+
         public IServiceProvider Provider
         {
             get;
@@ -163,7 +166,7 @@ public static class EntityFrameworkCoreOutboxExtensions
         {
             try
             {
-                _ = new PostgreSqlOutboxConfiguration(options);
+                PostgreSqlOutboxConfiguration.ValidateOptions(options);
                 return ValidateOptionsResult.Success;
             }
             catch (ArgumentException error)
