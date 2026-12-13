@@ -12,11 +12,17 @@ internal sealed class RabbitMqPublisher(IChannel channel)
         get; set;
     } = channel;
     internal readonly BasicProperties Properties = new();
+    internal const int MaxRetainedBatchSlots = 256;
     private readonly List<RabbitMqBatchSlot> _batchSlots = [];
     private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter[] _batchSends = [];
 
     internal ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter[] BatchSends(int count)
     {
+        if (count > MaxRetainedBatchSlots)
+        {
+            return new ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter[count];
+        }
+
         if (_batchSends.Length < count)
         {
             Array.Resize(ref _batchSends, count);
@@ -27,6 +33,11 @@ internal sealed class RabbitMqPublisher(IChannel channel)
 
     internal RabbitMqBatchSlot BatchSlot(int index)
     {
+        if (index >= MaxRetainedBatchSlots)
+        {
+            return new(Channel);
+        }
+
         if (index == _batchSlots.Count)
         {
             _batchSlots.Add(new(Channel));
@@ -39,10 +50,8 @@ internal sealed class RabbitMqPublisher(IChannel channel)
 
     private readonly RabbitMqHeaders _headers = new();
     internal const int CacheCapacity = 256;
-    // Grow boundary caches only for shapes actually used; most batch slots need very few entries.
-    private readonly Dictionary<(int Index, int Length), byte[]> _buffers = new();
-    private readonly List<(int Index, int Length)> _bufferOrder = [];
-    private int _nextBuffer;
+    private readonly List<object> _slices = [];
+    private int _usedSlices;
     private int _nextContentType;
     private readonly List<(byte[] Utf8, string Text)> _contentTypes = new();
     // The native field-table API requires a boxed integer. This publisher exclusively owns and reuses its box.
@@ -63,7 +72,6 @@ internal sealed class RabbitMqPublisher(IChannel channel)
         }
 
         Properties.Headers = _headers;
-        var index = 0;
 
         foreach (var header in message.Headers.Span)
         {
@@ -73,7 +81,7 @@ internal sealed class RabbitMqPublisher(IChannel channel)
             }
             else
             {
-                _headers[header.Key] = HeaderValue(header.Value, index++);
+                _headers[header.Key] = HeaderValue(header.Value);
             }
         }
         // Portable scheduling and durability cannot be disabled by native message configuration.
@@ -89,10 +97,10 @@ internal sealed class RabbitMqPublisher(IChannel channel)
             _headers.Remove("x-delay");
         }
 
-        _headers.PreserveContext = _headers.ContainsKey("traceparent");
+        _headers.PreserveContext = null;
     }
 
-    private object HeaderValue(WireString value, int index)
+    private object HeaderValue(WireString value)
     {
         if (value.Text is { } text)
         {
@@ -103,35 +111,16 @@ internal sealed class RabbitMqPublisher(IChannel channel)
         {
             return array.Array;
         }
-        // RabbitMQ.Client 7.2.2 accepts byte[] and string, not UTF-8 slices (upstream #2144).
-        // One bounded FIFO across all header positions; hits do not update recency (D35/D52).
-        var key = (index, value.Utf8.Length);
 
-        if (!_buffers.TryGetValue(key, out var buffer))
+        // Each in-flight field owns a distinct box until the native publish completes.
+        if (_usedSlices == _slices.Count)
         {
-            buffer = new byte[value.Utf8.Length];
-
-            if (_buffers.Count == CacheCapacity)
-            {
-                _buffers.Remove(_bufferOrder[_nextBuffer]);
-            }
-
-            _buffers.Add(key, buffer);
-
-            if (_bufferOrder.Count < CacheCapacity)
-            {
-                _bufferOrder.Add(key);
-            }
-            else
-            {
-                _bufferOrder[_nextBuffer] = key;
-            }
-
-            _nextBuffer = (_nextBuffer + 1) % CacheCapacity;
+            _slices.Add(default(ReadOnlyMemory<byte>));
         }
 
-        value.Utf8.Span.CopyTo(buffer);
-        return buffer;
+        var box = _slices[_usedSlices++];
+        Unsafe.Unbox<ReadOnlyMemory<byte>>(box) = value.Utf8;
+        return box;
     }
 
     private string ContentType(WireString value)
@@ -167,6 +156,11 @@ internal sealed class RabbitMqPublisher(IChannel channel)
 
     internal void Clear()
     {
+        while (_usedSlices > 0)
+        {
+            Unsafe.Unbox<ReadOnlyMemory<byte>>(_slices[--_usedSlices]) = default;
+        }
+
         _headers.PreserveContext = false;
         _headers.Clear();
         Properties.ContentType = null;
@@ -186,11 +180,13 @@ internal sealed class RabbitMqPublisher(IChannel channel)
     }
 }
 
-// RabbitMQ.Client 7.2.2 injects transport span context through IDictionary's indexer (upstream #2143).
+// RabbitMQ.Client 7.3.0 still overwrites creation context through IDictionary's indexer (upstream #2143).
 // Keep the original creation context while allowing native confirmation headers and other additions.
 internal sealed class RabbitMqHeaders : Dictionary<string, object?>, IDictionary<string, object?>
 {
-    internal bool PreserveContext;
+    // False during application configuration. Decide once on the first native context
+    // write so a newly injected traceparent does not suppress its own tracestate.
+    internal bool? PreserveContext = false;
 
     object? IDictionary<string, object?>.this[string key]
     {
@@ -200,7 +196,7 @@ internal sealed class RabbitMqHeaders : Dictionary<string, object?>, IDictionary
         }
         set
         {
-            if (PreserveContext && key is "traceparent" or "tracestate")
+            if (key is "traceparent" or "tracestate" && (PreserveContext ??= ContainsKey("traceparent")))
             {
                 return;
             }
@@ -210,38 +206,29 @@ internal sealed class RabbitMqHeaders : Dictionary<string, object?>, IDictionary
     }
 }
 
-// Retained at the leased channel's batch high-water mark, separate from its single-send properties.
-internal sealed class RabbitMqBatchSlot(IChannel channel)
+// The batch drains each operation before reusing its properties.
+internal sealed class RabbitMqBatchSlot
 {
-    internal readonly RabbitMqPublisher Publisher = new(channel);
-    // The batch drains this operation before the exclusively leased slot is reused.
+    internal readonly RabbitMqPublisher Publisher;
     private readonly RabbitMqSendOperation _operation = new();
-    private readonly Dictionary<RabbitMqSendEndpoint, SendTracing> _tracing = [];
-    private RabbitMqNativeTransport _transport = null!;
+    private SendTracing.SingleSlot? _tracing;
     private RabbitMqSendEndpoint _endpoint = null!;
 
-    internal ValueTask Send(RabbitMqNativeTransport transport, RabbitMqSendEndpoint endpoint,
-        OutgoingMessage message, CancellationToken token, bool trace)
+    internal RabbitMqBatchSlot(IChannel channel)
     {
-        _transport = transport;
+        Publisher = new(channel);
+    }
+
+    internal ValueTask Send(RabbitMqSendEndpoint endpoint, OutgoingMessage message, CancellationToken token, bool trace)
+    {
         _endpoint = endpoint;
-
-        if (!trace || !endpoint.TraceEnabled)
-        {
-            return Publish(message, token);
-        }
-
-        if (!_tracing.TryGetValue(endpoint, out var tracing))
-        {
-            tracing = endpoint.CreateTracing(Publish);
-            _tracing.Add(endpoint, tracing);
-        }
-
-        return tracing.SendAsync(message, token);
+        return trace && endpoint.TraceEnabled
+            ? (_tracing ??= new(Publish)).SendAsync(endpoint.Tracing!, message, token)
+            : Publish(message, token);
     }
 
     private ValueTask Publish(OutgoingMessage message, CancellationToken token)
     {
-        return _operation.StartBorrowed(_transport, _endpoint, Publisher, message, token);
+        return _operation.StartBorrowed(_endpoint, Publisher, message, token);
     }
 }

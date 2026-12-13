@@ -117,27 +117,47 @@ public sealed class SendTracing
             : Start(message, default, false, cancellationToken);
     }
 
+    // The caller exclusively owns this slot until completion is consumed. Keep one state
+    // outside the shared pool to avoid scanning all earlier pending publishes in a batch.
+    internal sealed class SingleSlot(Func<OutgoingMessage, CancellationToken, ValueTask> publish)
+    {
+        private State? _state;
+
+        internal ValueTask SendAsync(SendTracing endpoint, OutgoingMessage message, CancellationToken token)
+        {
+            if (message.TracingStarted)
+            {
+                return publish(message, token);
+            }
+
+            _state ??= new(endpoint);
+            _state.Owner = endpoint;
+            return endpoint.Start(message, default, false, token, publish, _state);
+        }
+    }
+
     private ValueTask Start(OutgoingMessage message, ReadOnlyMemory<OutgoingMessage> messages,
-        bool batch, CancellationToken cancellationToken)
+        bool batch, CancellationToken cancellationToken,
+        Func<OutgoingMessage, CancellationToken, ValueTask>? send = null, State? state = null)
     {
         // Builder.Start isolates native Activity/AsyncLocal changes without renting a runtime continuation box.
-        var runner = new Runner(this, message, messages, batch, cancellationToken);
+        var runner = new Runner(this, message, messages, batch, cancellationToken, send, state);
         var builder = AsyncTaskMethodBuilder.Create();
         builder.Start(ref runner);
         return runner.Result;
     }
 
     private ValueTask StartCore(OutgoingMessage message, ReadOnlyMemory<OutgoingMessage> messages,
-        bool batch, CancellationToken cancellationToken)
+        bool batch, CancellationToken cancellationToken,
+        Func<OutgoingMessage, CancellationToken, ValueTask>? send, State? state)
     {
-        State? state = null;
         Exception? error = null;
 
         try
         {
             if (_tracing.Source.HasListeners())
             {
-                state = Rent();
+                state ??= Rent();
                 state.Ensure(batch ? messages.Length : 1);
 
                 if (batch)
@@ -157,13 +177,13 @@ public sealed class SendTracing
                 }
                 else if (NeedsAmbientContext(message))
                 {
-                    state = Rent();
+                    state ??= Rent();
                     state.Ensure(1);
                     message = WithCreationContext(state.Headers[0], message, ambient.Context, sendActivity: null);
                 }
             }
 
-            var pending = (batch ? _sendBatchNative(messages, cancellationToken) : _sendNative(message, cancellationToken))
+            var pending = (batch ? _sendBatchNative(messages, cancellationToken) : (send ?? _sendNative)(message, cancellationToken))
                 .ConfigureAwait(false).GetAwaiter();
 
             if (!pending.IsCompleted)
@@ -183,13 +203,14 @@ public sealed class SendTracing
     }
 
     private struct Runner(SendTracing owner, OutgoingMessage message, ReadOnlyMemory<OutgoingMessage> messages,
-        bool batch, CancellationToken cancellationToken) : IAsyncStateMachine
+        bool batch, CancellationToken cancellationToken,
+        Func<OutgoingMessage, CancellationToken, ValueTask>? send, State? state) : IAsyncStateMachine
     {
         internal ValueTask Result;
 
         public void MoveNext()
         {
-            Result = owner.StartCore(message, messages, batch, cancellationToken);
+            Result = owner.StartCore(message, messages, batch, cancellationToken, send, state);
         }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine)
@@ -415,7 +436,7 @@ public sealed class SendTracing
 
     private sealed class State : IValueTaskSource
     {
-        private readonly SendTracing _owner;
+        internal SendTracing Owner;
         private readonly Action _continuation;
         private ManualResetValueTaskSourceCore<bool> _completion;
         private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _pending;
@@ -424,7 +445,7 @@ public sealed class SendTracing
 
         internal State(SendTracing owner)
         {
-            _owner = owner;
+            Owner = owner;
             _continuation = Resume;
         }
 
@@ -502,7 +523,7 @@ public sealed class SendTracing
                 {
                     if (error is not null)
                     {
-                        _owner.Fail(Activity, error);
+                        Owner.Fail(Activity, error);
                     }
                 }
                 finally

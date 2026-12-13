@@ -45,7 +45,6 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
     private bool _borrowed;
     private bool _traceBatchMessages;
     private CancellationToken _token;
-    private long _delay;
     private long _started;
     private Stage _stage;
     private int _consumed;
@@ -68,15 +67,13 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
     }
 
     internal ValueTask Start(RabbitMqNativeTransport transport, RabbitMqSendEndpoint endpoint, OutgoingMessage message,
-        long delay, IConnection connection, Channel<RabbitMqPublisher> publishers, CancellationToken token)
+        IConnection connection, Channel<RabbitMqPublisher> publishers, CancellationToken token)
     {
         _consumed = 0;
         _borrowed = false;
-        _context = ExecutionContext.Capture();
         _transport = transport;
         _endpoint = endpoint;
         _message = message;
-        _delay = delay;
         _connection = connection;
         _publishers = publishers;
         _token = token;
@@ -92,6 +89,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
             }
             else
             {
+                _context = ExecutionContext.Capture();
                 _lease.UnsafeOnCompleted(_continuation);
             }
         }
@@ -100,16 +98,14 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
             Finish(error);
         }
 
-        return new(this, _completion.Version);
+        return Completion();
     }
 
-    internal ValueTask StartBorrowed(RabbitMqNativeTransport transport, RabbitMqSendEndpoint endpoint,
+    internal ValueTask StartBorrowed(RabbitMqSendEndpoint endpoint,
         RabbitMqPublisher publisher, OutgoingMessage message, CancellationToken token)
     {
         _consumed = 0;
         _borrowed = true;
-        _context = ExecutionContext.Capture();
-        _transport = transport;
         _endpoint = endpoint;
         _publisher = publisher;
         _message = message;
@@ -117,7 +113,20 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
         _stage = Stage.Recover;
         _pending = ValueTask.CompletedTask.ConfigureAwait(false).GetAwaiter();
         Advance();
-        return new(this, _completion.Version);
+        return Completion();
+    }
+
+    private ValueTask Completion()
+    {
+        var version = _completion.Version;
+
+        if (_completion.GetStatus(version) != ValueTaskSourceStatus.Succeeded)
+        {
+            return new(this, version);
+        }
+
+        Release();
+        return ValueTask.CompletedTask;
     }
 
     internal ValueTask StartBatch(RabbitMqNativeTransport transport, ReadOnlyMemory<OutgoingMessage> messages,
@@ -195,16 +204,18 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
                         _pending.GetResult();
                         _pending = default;
                         _batchSends = _publisher!.BatchSends(_batch.Length);
-                        // RabbitMQ.Client 7.2.2 releases its publish semaphore before awaiting native confirms.
+                        // RabbitMQ.Client 7.3.0 releases its publish semaphore before awaiting native confirms.
                         // Each slot owns its mutable properties until its native call completes. Native flow control
                         // can suspend before serialization, so reusing the leased publisher's properties is unsafe.
                         try
                         {
+                            RabbitMqSendEndpoint? endpoint = null;
+
                             for (var i = 0; i < _batch.Length; i++)
                             {
                                 _token.ThrowIfCancellationRequested();
                                 var send = _transport.SendBatchItemAsync(_batch.Span[i], _publisher!.BatchSlot(i),
-                                    _token, _traceBatchMessages).ConfigureAwait(false).GetAwaiter();
+                                    ref endpoint, _token, _traceBatchMessages).ConfigureAwait(false).GetAwaiter();
                                 _batchSends[_batchCount++] = send;
                             }
                         }
@@ -249,6 +260,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
                             _transport.ReplacePublisherChannelAsync(_publisher, _connection, _token)).ConfigureAwait(false).GetAwaiter();
                         if (!_pending.IsCompleted)
                         {
+                            _context ??= ExecutionContext.Capture();
                             _pending.UnsafeOnCompleted(_continuation);
                             return;
                         }
@@ -257,15 +269,16 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
                     case Stage.Recover:
                         _pending.GetResult();
                         // Channel contention and recovery must not extend an absolute delivery deadline.
-                        _delay = _endpoint.Delay(_message.DeliverAt);
-                        _publisher!.Prepare(_message, _delay);
+                        var delay = _endpoint.Delay(_message.DeliverAt);
+                        _publisher!.Prepare(_message, delay);
                         _token.ThrowIfCancellationRequested();
 
                         _endpoint.Telemetry?.RecordSent();
                         _started = Stopwatch.GetTimestamp();
+                        _context = null;
                         _stage = Stage.Publish;
-                        _pending = _publisher.Channel.BasicPublishAsync(_delay > 0 ? _endpoint.DelayedExchange! : _endpoint.Exchange,
-                            _endpoint.RoutingKey, mandatory: _delay == 0, _publisher.Properties, _message.Body, _token)
+                        _pending = _publisher.Channel.BasicPublishAsync(delay > 0 ? _endpoint.DelayedExchange! : _endpoint.Exchange,
+                            _endpoint.RoutingKey, mandatory: delay == 0, _publisher.Properties, _message.Body, _token)
                             .ConfigureAwait(false).GetAwaiter();
                         if (!_pending.IsCompleted)
                         {
@@ -349,16 +362,21 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
         }
         finally
         {
-            _context = null;
-            _transport = null!;
-            _connection = null!;
-            _publishers = null!;
-            _endpoint = null!;
-            _token = default;
-            // Detach the caller's continuation and any exception before retaining this operation.
-            _completion.Reset();
-            _pool?.Return(this);
+            Release();
         }
+    }
+
+    private void Release()
+    {
+        _context = null;
+        _transport = null!;
+        _connection = null!;
+        _publishers = null!;
+        _endpoint = null!;
+        _token = default;
+        // Detach the caller's continuation and any exception before retaining this operation.
+        _completion.Reset();
+        _pool?.Return(this);
     }
 
     public ValueTaskSourceStatus GetStatus(short token)

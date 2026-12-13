@@ -112,14 +112,13 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
             return endpoint.Tracing!.SendAsync(message, cancellationToken);
         }
 
-        return SendCoreAsync(message, cancellationToken);
+        return SendCoreAsync(endpoint, message, cancellationToken);
     }
 
-    internal ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    private ValueTask SendCoreAsync(RabbitMqSendEndpoint endpoint, OutgoingMessage message, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        var endpoint = Endpoint(message.Destination);
 
         if (message.IsTombstone)
         {
@@ -131,10 +130,9 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
             throw new NotSupportedException("RabbitMQ publishing does not provide ordering by key.");
         }
 
-        var delay = endpoint.Delay(message.DeliverAt);
         var publishers = Volatile.Read(ref _publishers) ?? throw new InvalidOperationException("Start the RabbitMQ transport before sending.");
         var connection = _connection ?? throw new InvalidOperationException("Start the RabbitMQ transport before sending.");
-        return _operations.Rent().Start(this, endpoint, message, delay, connection, publishers, cancellationToken);
+        return _operations.Rent().Start(this, endpoint, message, connection, publishers, cancellationToken);
     }
 
     internal async ValueTask ReplacePublisherChannelAsync(RabbitMqPublisher publisher, IConnection connection, CancellationToken token)
@@ -158,9 +156,13 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
         return _operations.Rent().StartBatch(this, messages, connection, publishers, token, traceMessages);
     }
 
-    internal ValueTask SendBatchItemAsync(OutgoingMessage message, RabbitMqBatchSlot slot, CancellationToken token, bool trace)
+    internal ValueTask SendBatchItemAsync(OutgoingMessage message, RabbitMqBatchSlot slot,
+        ref RabbitMqSendEndpoint? endpoint, CancellationToken token, bool trace)
     {
-        var endpoint = Endpoint(message.Destination);
+        if (endpoint is null || endpoint.Destination != message.Destination)
+        {
+            endpoint = Endpoint(message.Destination);
+        }
 
         if (message.IsTombstone)
         {
@@ -172,7 +174,7 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
             throw new NotSupportedException("RabbitMQ publishing does not provide ordering by key.");
         }
 
-        return slot.Send(this, endpoint, message, token, trace);
+        return slot.Send(endpoint, message, token, trace);
     }
 
     private ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
