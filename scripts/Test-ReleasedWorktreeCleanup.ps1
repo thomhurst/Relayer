@@ -45,6 +45,24 @@ try {
     Invoke-TestGit -C $repo commit -m fixture
     Push-Location $repo
 
+    # Git can report a physical path when the supplied parent is a link (macOS TMPDIR).
+    $parent = Join-Path $testRoot 'physical'
+    $aliasParent = Join-Path $testRoot 'linked'
+    New-Item -ItemType Directory -Path $parent | Out-Null
+    $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+    New-Item -ItemType $linkType -Path $aliasParent -Target $parent | Out-Null
+    $path = Join-Path $parent 'checkout'
+    Invoke-TestGit -C $repo worktree add -b linked-parent $path HEAD
+    $linkedPath = Join-Path $aliasParent 'checkout'
+    $child = Join-Path $linkedPath 'empty'
+    New-Item -ItemType Directory -Path $child | Out-Null
+    $key = Claim subdirectory $child
+    Lock release -LockName $key
+    Assert (Test-Path -LiteralPath $path) 'Release from a subdirectory removed the checkout.'
+    $key = Claim linked-parent $linkedPath
+    Lock release -LockName $key
+    Assert (-not (Test-Path -LiteralPath $path)) 'Clean checkout under a linked parent survived release.'
+
     $path = New-Checkout clean
     Set-Content (Join-Path $path 'source.txt') 'unpublished commit'
     Invoke-TestGit -C $path commit -am unpublished
