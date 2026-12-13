@@ -11,8 +11,12 @@ function Assert-Equal($Actual, $Expected, [string]$Message) {
     if ($actualJson -ne $expectedJson) { throw "$Message. Expected $expectedJson, got $actualJson." }
 }
 
-function New-Check([string]$Name, [string]$Workflow, [string]$Status, [string]$Conclusion = '', $StartedAt = '2026-10-28T12:00:00Z') {
-    [pscustomobject]@{ __typename = 'CheckRun'; name = $Name; workflowName = $Workflow; status = $Status; conclusion = $Conclusion; startedAt = $StartedAt }
+function New-Check([string]$Name, [string]$Workflow, [string]$Status, [string]$Conclusion = '', $StartedAt = '2026-10-28T12:00:00Z', [long]$RunId = 0) {
+    [pscustomobject]@{
+        __typename = 'CheckRun'; name = $Name; workflowName = $Workflow
+        status = $Status; conclusion = $Conclusion; startedAt = $StartedAt
+        detailsUrl = if ($RunId) { "https://github.com/owner/repo/actions/runs/$RunId/job/123" }
+    }
 }
 
 # Superseded executions on the same head: the newest per workflow and name wins.
@@ -27,6 +31,23 @@ Assert-Equal (@(Select-CurrentCheck @($current, $queued))[0].status) 'QUEUED' 'A
 $status = [pscustomobject]@{ __typename = 'StatusContext'; context = 'legacy'; state = 'SUCCESS' }
 Assert-Equal (@(Select-CurrentCheck @($status, $current)).Count) 2 'Status contexts pass through'
 Assert-Equal (@(Select-CurrentCheck @(New-Check 'Build' 'CI' 'COMPLETED' 'SUCCESS'; New-Check 'Build' 'Other' 'COMPLETED' 'FAILURE')).Count) 2 'Same-named checks of different workflows are distinct'
+
+# Replacement CI has not registered its aggregate yet. The old run may finish later.
+$oldGate = New-Check 'CI Passed' 'CI' 'COMPLETED' 'FAILURE' -RunId 9999999999
+$detect = New-Check 'Detect Changes' 'CI' 'COMPLETED' 'SUCCESS' -RunId 10000000000
+$build = New-Check 'Build & Test' 'CI' 'IN_PROGRESS' -RunId 10000000000
+$replacement = @(Select-CurrentCheck @($detect, $oldGate, $build))
+Assert-Equal @(Get-CheckDenial $replacement -ForAutoMerge).Count 0 'A cancelled run cannot block arming its replacement'
+Assert-Equal @(Get-CheckDenial $replacement) @('Build & Test: state=IN_PROGRESS') 'Merge still waits for the current build'
+$other = New-Check 'Lint' 'Other' 'COMPLETED' 'FAILURE' -RunId 12
+$failure = New-Check 'Build & Test' 'CI' 'COMPLETED' 'FAILURE' -RunId 10000000000
+$failed = @(Select-CurrentCheck @($oldGate, $other, $detect, $failure, $status))
+Assert-Equal @(Get-CheckDenial $failed -ForAutoMerge) @('Lint: state=FAILURE', 'Build & Test: state=FAILURE') 'Other workflows and current failures still block'
+
+$retry = New-Check 'Build & Test' 'CI' 'QUEUED' -StartedAt $null -RunId 10000000000
+$unknown = New-Check 'External' 'CI' 'COMPLETED' 'FAILURE'
+$retried = @(Select-CurrentCheck @($retry, $unknown, $failure))
+Assert-Equal @(Get-CheckDenial $retried) @('Build & Test: state=QUEUED', 'External: state=FAILURE') 'Same-run retries use start time and unidentified jobs remain visible'
 
 # Merge mode: everything terminal and passing.
 $green = @((New-Check 'CI Passed' 'CI' 'COMPLETED' 'SUCCESS'), (New-Check 'Docs' 'CI' 'COMPLETED' 'SKIPPED'), (New-Check 'CodeRabbit' '' 'COMPLETED' 'NEUTRAL'))

@@ -76,7 +76,12 @@ function New-Check([string]$Name, [string]$Status, [string]$Conclusion, [string]
 }
 $passed = New-Check 'CI Passed' 'COMPLETED' 'SUCCESS' '2026-01-01T00:00:00Z'
 $pending = New-Check 'CI Passed' 'IN_PROGRESS' '' '2026-01-01T00:01:00Z'
+$oldPass = New-Check 'CI Passed' 'COMPLETED' 'SUCCESS' '2026-01-01T00:00:00Z'
+$oldPass | Add-Member detailsUrl 'https://github.com/owner/repo/actions/runs/41/job/100'
+$newRun = New-Check 'Detect Changes' 'COMPLETED' 'SUCCESS' '2026-01-01T00:01:00Z'
+$newRun | Add-Member detailsUrl 'https://github.com/owner/repo/actions/runs/42/job/101'
 foreach ($case in @(
+    @{ state = 'CLEAN'; checks = @($oldPass, $newRun); safe = $false },
     @{ state = 'BLOCKED'; checks = @(); safe = $true },
     @{ state = 'CLEAN'; checks = @($passed); safe = $true },
     @{ state = 'UNSTABLE'; checks = @($passed); safe = $true },
@@ -118,7 +123,8 @@ if ($Pr -ne 123 -or -not $ForAutoMerge -or $Repo -cne 'owner/repo') {
     Set-Content (Join-Path $testScripts 'Assert-PrGreen.ps1') $reviewGate
     # Load the same gh stub from the checkout and from the archived base.
     $mockGh = @'
-$script:AutoMergeTestState = @{ protectionReads = 0; targetReads = 0; draft = $env:RELAYER_AUTO_MERGE_TEST_READY -ne 'True' }
+$script:AutoMergeTestState = @{ polls = 0; protectionReads = 0; targetReads = 0; draft = $env:RELAYER_AUTO_MERGE_TEST_READY -ne 'True' }
+function Start-Sleep([int]$Seconds) {}
 function gh {
     $global:LASTEXITCODE = 0
     $Scenario = $env:RELAYER_AUTO_MERGE_TEST_SCENARIO
@@ -154,11 +160,22 @@ function gh {
         if ($Scenario -eq 'early') { return '{"mergeStateStatus":"CLEAN","statusCheckRollup":[{"__typename":"CheckRun","workflowName":"CI","name":"CI Passed","status":"IN_PROGRESS","conclusion":""}]}' }
         return '{"mergeStateStatus":"BLOCKED","statusCheckRollup":[]}'
     }
+    if ($command -like 'pr view*statusCheckRollup*') {
+        # First poll still sees the previous ready run. The wrapper must poll again.
+        $id = 41
+        if ($command -notlike '*isDraft*') {
+            if (++$script:AutoMergeTestState.polls -gt 2) { throw 'Unexpected extra CI poll' }
+            if ($script:AutoMergeTestState.polls -eq 2) { $id = 42 }
+        }
+        $job = @{ __typename = 'CheckRun'; workflowName = 'CI'; name = 'Detect Changes'; status = 'COMPLETED'
+            conclusion = 'SUCCESS'; detailsUrl = "https://github.com/owner/repo/actions/runs/$id/job/100" }
+        return (@{ isDraft = $script:AutoMergeTestState.draft; headRefOid = 'abc'; statusCheckRollup = @($job) } | ConvertTo-Json -Depth 4 -Compress)
+    }
     if ($command -like 'pr view*isDraft,headRefOid*') { return (@{ isDraft = $script:AutoMergeTestState.draft; headRefOid = 'abc' } | ConvertTo-Json -Compress) }
-    if ($command -like 'pr view*statusCheckRollup*') { return '1' }
     if ($command -like 'pr view*headRefOid*') { return 'abc' }
     if ($command -like 'pr ready*') { Add-Content (Join-Path $testRoot 'mutations.log') 'ready'; $script:AutoMergeTestState.draft = $false; return }
     if ($command -eq 'pr merge 123 --repo owner/repo --auto --squash --match-head-commit abc') {
+        if ($env:RELAYER_AUTO_MERGE_TEST_READY -ne 'True' -and $script:AutoMergeTestState.polls -ne 2) { throw 'Stale CI run accepted' }
         Add-Content (Join-Path $testRoot 'mutations.log') 'merge'; return
     }
     throw "Unexpected gh call: $command"

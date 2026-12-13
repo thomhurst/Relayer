@@ -19,18 +19,40 @@ function Get-CheckLabel($Check) {
     return [string]$Check.context
 }
 
-# The rollup keeps every execution of a check on the head: a draft run's skipped jobs, a run
-# cancelled by `converted_to_draft` or a newer event, and the run that replaced it. Keep the most
-# recently started execution per workflow and check name, as GitHub does for required checks.
+function Get-WorkflowRunId($Check) {
+    [long]$id = 0
+    if ($Check.PSObject.Properties['detailsUrl'] -and
+        $Check.detailsUrl -match '/actions/runs/([0-9]+)/job/[0-9]+(?:[?#].*)?$' -and
+        [long]::TryParse($Matches[1], [ref]$id)) {
+        return $id
+    }
+    return 0
+}
+
+function Get-LatestWorkflowRunIds([object[]]$Checks) {
+    $latest = @{}
+    foreach ($check in $Checks) {
+        if (-not $check -or -not (Test-IsCheckRun $check) -or -not $check.workflowName) { continue }
+        $id = Get-WorkflowRunId $check
+        if ($id -gt $latest[$check.workflowName]) { $latest[$check.workflowName] = $id }
+    }
+    return $latest
+}
+
+# A replacement run supersedes even jobs it has not registered yet, such as CI Passed.
+# Within a run (including retries), or without a run ID, use the latest start per job.
 # A check that has not started yet is the newest.
 function Select-CurrentCheck {
     [CmdletBinding()]
     param([AllowNull()][object[]]$Checks)
 
+    $runs = Get-LatestWorkflowRunIds $Checks
     $latest = [ordered]@{}
     $statuses = [Collections.Generic.List[object]]::new()
     foreach ($check in @($Checks | Where-Object { $null -ne $_ })) {
         if (-not (Test-IsCheckRun $check)) { $statuses.Add($check); continue }
+        $id = Get-WorkflowRunId $check
+        if ($id -and $check.workflowName -and $id -lt $runs[$check.workflowName]) { continue }
         $key = '{0}|{1}' -f $check.workflowName, $check.name
         # ConvertFrom-Json already turns ISO timestamps into DateTime values.
         $value = if ($check.PSObject.Properties['startedAt']) { $check.startedAt } else { $null }
