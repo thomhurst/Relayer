@@ -172,6 +172,7 @@ public class ChangeCaptureTests
         await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
         await PostgreSqlOutboxStoreTests.CreateSchema(source);
         await Sql(source, "CREATE TABLE unrelated (value integer)");
+        await Sql(source, "CREATE EXTENSION pg_walinspect");
         await Provision(source, fixture.ConnectionString);
         var pooled = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Pooling = true, MaxPoolSize = 1 };
         await using var workerSource = NpgsqlDataSource.Create(pooled.ConnectionString);
@@ -184,23 +185,31 @@ public class ChangeCaptureTests
         {
             await Streaming(source, timeout.Token);
             var id = Id(1);
-            await using var currentWal = source.CreateCommand("SELECT pg_current_wal_insert_lsn()");
+            await using var writer = await source.OpenConnectionAsync(timeout.Token);
             NpgsqlLogSequenceNumber outboxPosition;
 
             // Logical decoding can see COMMIT before a SQL snapshot sees the row.
             // Hold the worker's only SQL connection until the writer finishes committing.
             await using (await workerSource.OpenConnectionAsync(timeout.Token))
             {
-                await Insert(source, id);
-                outboxPosition = (NpgsqlLogSequenceNumber)(await currentWal.ExecuteScalarAsync(timeout.Token))!;
+                await using var transaction = await writer.BeginTransactionAsync(timeout.Token);
+                var insertEnd = await Insert(writer, transaction, id);
+                outboxPosition = await CommitAndGetEndAsync(writer, transaction, insertEnd, timeout.Token);
             }
 
-            await Acknowledged(source, outboxPosition, timeout.Token);
+            string Progress()
+            {
+                return $"Worker: {worker.ExecuteTask?.Status}, sends: [{string.Join(", ", transport.Ids)}]";
+            }
+
+            await Acknowledged(source, outboxPosition, timeout.Token, Progress);
             await Assert.That(transport.Ids.ToArray()).IsEquivalentTo([id]);
 
-            await Sql(source, "INSERT INTO unrelated VALUES (1)");
-            var unrelatedPosition = (NpgsqlLogSequenceNumber)(await currentWal.ExecuteScalarAsync(timeout.Token))!;
-            await Acknowledged(source, unrelatedPosition, timeout.Token);
+            await using var unrelated = await writer.BeginTransactionAsync(timeout.Token);
+            await using var insert = new NpgsqlCommand("INSERT INTO unrelated VALUES (1); SELECT pg_current_wal_insert_lsn()", writer, unrelated);
+            var unrelatedEnd = (NpgsqlLogSequenceNumber)(await insert.ExecuteScalarAsync(timeout.Token))!;
+            var unrelatedPosition = await CommitAndGetEndAsync(writer, unrelated, unrelatedEnd, timeout.Token);
+            await Acknowledged(source, unrelatedPosition, timeout.Token, Progress);
             await Assert.That(transport.Ids.ToArray()).IsEquivalentTo([id]);
         }
         finally
@@ -664,11 +673,17 @@ public class ChangeCaptureTests
         await using var writer = await source.OpenConnectionAsync(token);
         await using var transaction = await writer.BeginTransactionAsync(token);
         var insertEnd = await Insert(writer, transaction, Id(1));
-        await using var transactionId = new NpgsqlCommand("SELECT pg_current_xact_id()::xid", writer, transaction);
-        var xid = (uint)(await transactionId.ExecuteScalarAsync(token))!;
 
         // Force a marker acknowledgement between the row write and the transaction commit.
         await Acknowledged(source, insertEnd, token);
+        return await CommitAndGetEndAsync(writer, transaction, insertEnd, token);
+    }
+
+    private static async Task<NpgsqlLogSequenceNumber> CommitAndGetEndAsync(NpgsqlConnection writer,
+        NpgsqlTransaction transaction, NpgsqlLogSequenceNumber insertEnd, CancellationToken token)
+    {
+        await using var transactionId = new NpgsqlCommand("SELECT pg_current_xact_id()::xid", writer, transaction);
+        var xid = (uint)(await transactionId.ExecuteScalarAsync(token))!;
         await transaction.CommitAsync(token);
 
         // Read the exact end LSN of this transaction even when other sessions write WAL concurrently.
@@ -737,12 +752,33 @@ public class ChangeCaptureTests
         await Until(async () => await command.ExecuteScalarAsync(token) is true, token);
     }
 
-    private static async Task Acknowledged(NpgsqlDataSource source, NpgsqlLogSequenceNumber position, CancellationToken token)
+    private static async Task Acknowledged(NpgsqlDataSource source, NpgsqlLogSequenceNumber position, CancellationToken token,
+        Func<string>? progress = null)
     {
-        await using var connection = await source.OpenConnectionAsync(token);
-        await using var command = new NpgsqlCommand($"SELECT confirmed_flush_lsn >= @position FROM pg_replication_slots WHERE slot_name = '{Slot}'", connection);
-        command.Parameters.AddWithValue("position", NpgsqlDbType.PgLsn, position);
-        await Until(async () => await command.ExecuteScalarAsync(token) is true, token);
+        NpgsqlLogSequenceNumber? confirmed = null;
+
+        try
+        {
+            await using var connection = await source.OpenConnectionAsync(token);
+            await using var command = new NpgsqlCommand($"SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{Slot}'", connection);
+
+            while (true)
+            {
+                confirmed = await command.ExecuteScalarAsync(token) as NpgsqlLogSequenceNumber?;
+
+                if (confirmed >= position)
+                {
+                    return;
+                }
+
+                // The test worker reports replication status every 25 ms.
+                await Task.Delay(TimeSpan.FromMilliseconds(25), token);
+            }
+        }
+        catch (OperationCanceledException error) when (token.IsCancellationRequested && progress is not null)
+        {
+            throw new TimeoutException($"Waiting for {position}, last confirmed LSN: {confirmed?.ToString() ?? "unknown"}. {progress()}", error);
+        }
     }
 
     private static async Task Until(Func<Task<bool>> condition, CancellationToken token)
