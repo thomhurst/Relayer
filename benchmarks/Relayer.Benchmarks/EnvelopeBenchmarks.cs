@@ -52,6 +52,7 @@ public class HeaderReadBenchmarks
 [MemoryDiagnoser]
 public class EnvelopeWriteBenchmarks
 {
+    private readonly SendHeaders _headers = new();
     private readonly NativeBuffer _buffer = new();
     private MessageEnvelope _envelope = null!;
     private MessageEnvelopeMetadata _metadata;
@@ -62,6 +63,28 @@ public class EnvelopeWriteBenchmarks
         _envelope = new MessageEnvelope(new MessageType("orders.placed", 1), "/orders", new HeaderNames());
         _metadata = MessageEnvelopeMetadata.Create(new ActivityContext(
             ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded, "vendor=value"));
+    }
+
+    [Benchmark]
+    public int WriteRouteHeaders()
+    {
+        _headers.Clear();
+        _envelope.WriteToEmpty(_headers, _metadata);
+        return _headers.Written.Length;
+    }
+
+    [Benchmark]
+    public int WriteRouteHeadersWithoutTrace()
+    {
+        _headers.Clear();
+        _envelope.WriteToEmpty(
+            _headers,
+            _metadata with
+            {
+                CreationContext = default
+            }
+        );
+        return _headers.Written.Length;
     }
 
     [Benchmark]

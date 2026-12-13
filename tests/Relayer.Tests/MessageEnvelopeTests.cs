@@ -8,6 +8,41 @@ namespace Relayer.Tests;
 public class MessageEnvelopeTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Route_headers_match_native_writer_and_reuse_constants(bool withState)
+    {
+        var names = new HeaderNames("cloudEvents:");
+        var envelope = new MessageEnvelope(new MessageType("orders", 2), "/orders/東京", names);
+        var headers = new SendHeaders();
+        var context = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+            (ActivityTraceFlags)0xab, withState ? "vendor=value" : null);
+        var metadata = new MessageEnvelopeMetadata(Guid.NewGuid(), DateTimeOffset.UnixEpoch.ToOffset(TimeSpan.FromHours(2)), context);
+        var native = new NativeMessage(true);
+        envelope.Write<NativeMessage, NativeBinding>(native, metadata);
+        envelope.WriteToEmpty(headers, metadata);
+
+        await Assert.That(headers.Written.Length).IsEqualTo(native.Values.Count);
+
+        foreach (var (key, value) in headers.Written.ToArray())
+        {
+            await Assert.That(value.Utf8.Span.SequenceEqual(native.Values[key].Utf8.Span)).IsTrue();
+        }
+
+        var first = headers.Written.ToArray();
+        headers.Clear();
+        envelope.WriteToEmpty(headers, MessageEnvelopeMetadata.Create());
+        await Assert.That(headers.Written.Length).IsEqualTo(5);
+
+        foreach (int index in new[] { 1, 2, 4 })
+        {
+            var value = headers.Written.Span[index].Value;
+            await Assert.That(value.Utf8.Equals(first[index].Value.Utf8)).IsTrue();
+            await Assert.That(ReferenceEquals(value.ToString(), first[index].Value.ToString())).IsTrue();
+        }
+    }
+
+    [Test]
     [Arguments(false, "ce_")]
     [Arguments(true, "ce_")]
     [Arguments(false, "cloudEvents:")]
@@ -44,6 +79,8 @@ public class MessageEnvelopeTests
         var second = MessageEnvelopeMetadata.Create();
         var after = DateTimeOffset.UtcNow;
 
+        long milliseconds = Convert.ToInt64(first.MessageId.ToString("N")[..12], 16);
+        await Assert.That(milliseconds).IsEqualTo(first.Time.ToUnixTimeMilliseconds());
         await Assert.That(first.MessageId.Version).IsEqualTo(7);
         await Assert.That(second.MessageId.Version).IsEqualTo(7);
         await Assert.That(first.MessageId == second.MessageId).IsFalse();

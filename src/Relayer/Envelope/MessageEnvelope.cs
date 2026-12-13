@@ -6,8 +6,9 @@ namespace Relayer.Transports;
 /// <summary>A route's envelope writer, configured once at startup and reusable across messages.</summary>
 public sealed class MessageEnvelope
 {
-    private readonly string _wireType;
-    private readonly string _source;
+    private readonly WireString _wireType;
+    private readonly WireString _source;
+    private readonly WireString _specVersion;
     private readonly HeaderNames _names;
     private readonly MessageEnvelopeMode _mode;
 
@@ -31,8 +32,13 @@ public sealed class MessageEnvelope
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        _wireType = messageType.ToString();
-        _source = source;
+        if (mode == MessageEnvelopeMode.CloudEvents)
+        {
+            _wireType = WireString.Encode(messageType.ToString());
+            _source = WireString.Encode(source);
+            _specVersion = WireString.Encode("1.0");
+        }
+
         _names = names;
         _mode = mode;
     }
@@ -47,21 +53,79 @@ public sealed class MessageEnvelope
             return;
         }
 
-        if (metadata.MessageId == Guid.Empty)
-        {
-            throw new ArgumentException("CloudEvents requires a nonempty message ID.", nameof(metadata));
-        }
+        ValidateId(metadata);
 
         Span<char> buffer = stackalloc char[64];
         metadata.MessageId.TryFormat(buffer, out var length, "D");
         TWriter.SetHeader(message, _names.Id, buffer[..length]);
-        TWriter.SetHeader(message, _names.Type, _wireType);
-        TWriter.SetHeader(message, _names.Source, _source);
+        TWriter.SetHeader(message, _names.Type, _wireType.ToString());
+        TWriter.SetHeader(message, _names.Source, _source.ToString());
         metadata.Time.UtcDateTime.TryFormat(buffer, out length, "O", CultureInfo.InvariantCulture);
         TWriter.SetHeader(message, _names.Time, buffer[..length]);
         TWriter.SetHeader(message, _names.SpecVersion, "1.0");
 
         WriteCreationContext<TOutgoing, TWriter>(message, _names, metadata.CreationContext, buffer[..55]);
+    }
+
+    // SendRoute clears the collection before every attempt. HeaderNames guarantees distinct names.
+    internal void WriteToEmpty(SendHeaders headers, in MessageEnvelopeMetadata metadata)
+    {
+        Debug.Assert(headers.Written.IsEmpty);
+
+        if (_mode == MessageEnvelopeMode.Raw)
+        {
+            return;
+        }
+
+        ValidateId(metadata);
+        var buffer = headers.EnvelopeBuffer;
+        metadata.MessageId.TryFormat(buffer.Span, out int length, "D");
+        headers.Append(new(_names.Id, new WireString(buffer[..length])));
+        headers.Append(new(_names.Type, _wireType));
+        headers.Append(new(_names.Source, _source));
+
+        buffer = buffer[length..];
+        metadata.Time.UtcDateTime.TryFormat(buffer.Span, out length, "O", CultureInfo.InvariantCulture);
+        headers.Append(new(_names.Time, new WireString(buffer[..length])));
+        headers.Append(new(_names.SpecVersion, _specVersion));
+
+        var context = metadata.CreationContext;
+
+        if (context.TraceId == default || context.SpanId == default)
+        {
+            return;
+        }
+
+        var parent = buffer.Slice(length, 55);
+        WriteTraceParent(context, parent.Span);
+        headers.Append(new(_names.TraceParent, new WireString(parent)));
+
+        if (!string.IsNullOrEmpty(context.TraceState))
+        {
+            headers.AppendEncoded(_names.TraceState, context.TraceState);
+        }
+    }
+
+    private static void ValidateId(in MessageEnvelopeMetadata metadata)
+    {
+        if (metadata.MessageId == Guid.Empty)
+        {
+            throw new ArgumentException("CloudEvents requires a nonempty message ID.", nameof(metadata));
+        }
+    }
+
+    private static void WriteTraceParent(ActivityContext context, Span<byte> buffer)
+    {
+        "00-"u8.CopyTo(buffer);
+        Span<byte> traceBytes = stackalloc byte[16];
+        context.TraceId.CopyTo(traceBytes);
+        Convert.TryToHexStringLower(traceBytes, buffer[3..35], out _);
+        buffer[35] = (byte)'-';
+        context.SpanId.CopyTo(traceBytes[..8]);
+        Convert.TryToHexStringLower(traceBytes[..8], buffer[36..52], out _);
+        buffer[52] = (byte)'-';
+        traceBytes[0] = (byte)context.TraceFlags;
+        Convert.TryToHexStringLower(traceBytes[..1], buffer[53..], out _);
     }
 
     internal static void WriteCreationContext<TOutgoing, TWriter>(TOutgoing message, HeaderNames names, ActivityContext context,
