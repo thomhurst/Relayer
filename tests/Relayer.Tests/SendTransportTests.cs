@@ -88,6 +88,62 @@ public class SendTransportTests
     }
 
     [Test]
+    public async Task Outgoing_message_chains_record_transforms_in_order_with_mutable_callbacks()
+    {
+        var calls = new List<string>();
+        var original = new NativeRecord("original", 0);
+        var firstResult = original with
+        {
+            Key = "updated"
+        };
+        NativeRecord? secondInput = null;
+        var options = new SendOptions()
+            .TransformNative<NativeRecord>(_ =>
+            {
+                calls.Add("first");
+                return firstResult;
+            })
+            .ConfigureNative<NativeMessage>(message =>
+            {
+                calls.Add("action");
+                message.Value = 42;
+            })
+            .TransformNative<NativeRecord>(record =>
+            {
+                calls.Add("second");
+                secondInput = record;
+                return record with
+                {
+                    Partition = 3
+                };
+            });
+        var outgoing = new OutgoingMessage("orders", ReadOnlyMemory<byte>.Empty, options: options);
+        var native = new NativeMessage();
+
+        var result = outgoing.ApplyNative(native, original);
+
+        await Assert.That(string.Join(",", calls)).IsEqualTo("first,action,second");
+        await Assert.That(native.Value).IsEqualTo(42);
+        await Assert.That(secondInput).IsSameReferenceAs(firstResult);
+        await Assert.That(result).IsEqualTo(new NativeRecord("updated", 3));
+        await Assert.That(original).IsEqualTo(new NativeRecord("original", 0));
+    }
+
+    [Test]
+    public async Task Mismatched_record_transform_fails_before_the_next_native_callback()
+    {
+        var options = new SendOptions()
+            .TransformNative<string>(static value => value)
+            .ConfigureNative<NativeMessage>(static message => message.Value = 42);
+        var outgoing = new OutgoingMessage("orders", ReadOnlyMemory<byte>.Empty, options: options);
+        var native = new NativeMessage();
+
+        await Assert.That(() => outgoing.ApplyNative(native, new NativeRecord("original", 0)))
+            .Throws<InvalidOperationException>();
+        await Assert.That(native.Value).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Portable_options_can_be_enlisted_and_empty_native_configuration_is_a_no_op()
     {
         var options = new SendOptions { OrderingKey = "customer-1", DeliverAt = DateTimeOffset.UtcNow };
@@ -145,6 +201,8 @@ public class SendTransportTests
         await Assert.That(native.Value).IsEqualTo(7);
         await Assert.That(() => outgoing.ApplyNative<NativeMessage>(null!)).Throws<ArgumentNullException>();
     }
+
+    private sealed record NativeRecord(string Key, int Partition);
 
     private class NativeMessage
     {
