@@ -252,6 +252,22 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task Empty_WireString_values_format_into_an_empty_destination()
+    {
+        await AssertEmpty(new WireString(string.Empty));
+        await AssertEmpty(new WireString(ReadOnlyMemory<byte>.Empty));
+        await AssertEmpty(default);
+
+        static async Task AssertEmpty(WireString value)
+        {
+            await Assert.That(value.IsEmpty).IsTrue();
+            await Assert.That(value.ToString()).IsEqualTo(string.Empty);
+            await Assert.That(value.TryFormat(Span<char>.Empty, out var written)).IsTrue();
+            await Assert.That(written).IsEqualTo(0);
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task WireString_formats_unicode_into_caller_storage(bool utf8)
@@ -261,7 +277,9 @@ public class MessageEnvelopeTests
         var formatted = Format(value);
         await Assert.That(formatted).IsEqualTo(Text);
         await Assert.That(value.ToString()).IsEqualTo(Text);
-        await Assert.That(value.TryFormat(new char[2], out var written)).IsFalse();
+        await Assert.That(value.TryFormat(Span<char>.Empty, out var written)).IsFalse();
+        await Assert.That(written).IsEqualTo(0);
+        await Assert.That(value.TryFormat(new char[2], out written)).IsFalse();
         await Assert.That(written).IsEqualTo(0);
     }
 
