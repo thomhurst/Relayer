@@ -34,6 +34,20 @@ public class MessageFeaturesTests
     }
 
     [Test]
+    public async Task Set_rejects_a_null_replacement_and_preserves_the_registered_feature()
+    {
+        var features = new MessageFeatures();
+        var original = new FeatureA();
+        features.Set<IFeature>(original);
+
+        var error = await Assert.That(() => features.Set<IFeature>(null!))
+            .Throws<ArgumentNullException>();
+
+        await Assert.That(error!.ParamName).IsEqualTo("instance");
+        await Assert.That(features.GetRequired<IFeature>()).IsSameReferenceAs(original);
+    }
+
+    [Test]
     public async Task Replacing_an_interface_feature_preserves_the_concrete_registration()
     {
         var features = new MessageFeatures();
