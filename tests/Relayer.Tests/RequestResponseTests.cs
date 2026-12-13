@@ -660,6 +660,36 @@ public class RequestResponseTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task Reply_rejects_null_arguments_and_allows_a_valid_reply(bool explicitToken)
+    {
+        ValueTask Reply(MessageContext context, RpcResponse response)
+        {
+            return explicitToken
+                ? context.ReplyAsync(response, CancellationToken.None)
+                : context.ReplyAsync(response);
+        }
+
+        var response = new RpcResponse(7);
+        var contextError = await Assert.That(async () => await Reply(null!, response))
+            .Throws<ArgumentNullException>();
+        await Assert.That(contextError!.ParamName).IsEqualTo("context");
+
+        await using var fixture = new Fixture();
+        using var context = fixture.ReplyContext(CancellationToken.None);
+        var responseError = await Assert.That(async () => await Reply(context, null!))
+            .Throws<ArgumentNullException>();
+        await Assert.That(responseError!.ParamName).IsEqualTo("response");
+        await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+
+        await Reply(context, response);
+        var sent = await fixture.Next();
+        await Assert.That(sent.Headers[fixture.Names.CorrelationId].ToString()).IsEqualTo("test-correlation");
+        await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task Reply_omission_uses_context_token_but_explicit_None_is_uncancelable(bool explicitNone)
     {
         await using var fixture = new Fixture();
