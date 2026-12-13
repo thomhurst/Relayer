@@ -236,6 +236,11 @@ internal sealed class InMemoryEndpoint
         return _sendSlots.Reader.ReadAsync(cancellationToken);
     }
 
+    internal SendTracing? SendTracing
+    {
+        get; set;
+    }
+
     internal IRelayerObserver? Observer
     {
         get; set;
@@ -290,7 +295,8 @@ internal sealed class InMemoryEndpoint
             throw new InvalidOperationException($"Endpoint '{_name}': DeliverAt exceeds MaxDeliveryDelay or native scheduling is unavailable.");
         }
 
-        message.Partition = message.OrderingKey is { } key ? (int)(Hash(key) % (uint)_partitions.Length)
+        message.Partition = _partitions.Length == 1 ? 0
+            : message.OrderingKey is { } key ? (int)(Hash(key) % (uint)_partitions.Length)
             : (int)((uint)Interlocked.Increment(ref _nextPartition) % (uint)_partitions.Length);
     }
 

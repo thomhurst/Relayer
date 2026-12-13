@@ -8,6 +8,34 @@ public sealed record Batch<TMessage>(IReadOnlyList<BatchItem<TMessage>> Items)
 {
     /// <summary>The number of messages in the batch.</summary>
     public int Count => Items.Count;
+
+    /// <summary>Iterates in delivery order without allocating an iterator.</summary>
+    public Enumerator GetEnumerator()
+    {
+        return new(Items);
+    }
+
+    /// <summary>Enumerates the borrowed items during the handler call.</summary>
+    public struct Enumerator
+    {
+        private readonly IReadOnlyList<BatchItem<TMessage>> _items;
+        private int _index;
+
+        internal Enumerator(IReadOnlyList<BatchItem<TMessage>> items)
+        {
+            _items = items;
+            _index = -1;
+        }
+
+        /// <summary>The current delivery.</summary>
+        public readonly BatchItem<TMessage> Current => _items[_index];
+
+        /// <summary>Advances to the next delivery, if any.</summary>
+        public bool MoveNext()
+        {
+            return ++_index < _items.Count;
+        }
+    }
 }
 
 /// <summary>A message within a batch.</summary>

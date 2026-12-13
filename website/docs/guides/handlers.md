@@ -68,7 +68,7 @@ public sealed class AuditHandler(AuditStore store) : IBatchHandler<AuditEvent>
 {
     public async ValueTask<BatchResult> HandleAsync(Batch<AuditEvent> batch, CancellationToken ct)
     {
-        foreach (var item in batch.Items)
+        foreach (var item in batch)
         {
             try { await store.WriteAsync(item.Message, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -78,6 +78,8 @@ public sealed class AuditHandler(AuditStore store) : IBatchHandler<AuditEvent>
     }
 }
 ```
+
+Iterate directly over `batch` to avoid allocating an iterator. For indexed access, use `batch.Items[i]`.
 
 Call `item.Fail(error)` on the delivered item, even when iterating a reordered or
 filtered collection. Return `BatchResult.Success` to succeed every unmarked item,

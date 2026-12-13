@@ -111,9 +111,9 @@ public class BatchBufferedSendBenchmarks
         {
             var sender = batch.Items[0].Context.Services.GetRequiredService<ISender>();
 
-            for (var i = 0; i < batch.Count; i++)
+            foreach (var item in batch)
             {
-                await sender.SendWithoutOutboxAsync(batch.Items[i].Message, cancellationToken).ConfigureAwait(false);
+                await sender.SendWithoutOutboxAsync(item.Message, cancellationToken).ConfigureAwait(false);
             }
 
             return BatchResult.Success;

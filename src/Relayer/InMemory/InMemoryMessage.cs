@@ -44,7 +44,7 @@ public sealed class InMemoryMessage
         get; set;
     }
 
-    internal void Copy(in OutgoingMessage outgoing)
+    internal void Copy(in OutgoingMessage outgoing, bool measureSize = true)
     {
         RedeliveryHeaders = default;
         QueueAttempt = 1;
@@ -54,10 +54,14 @@ public sealed class InMemoryMessage
         foreach (var header in outgoing.Headers.Span)
         {
             length = checked(length + header.Value.Utf8.Length);
-            Size += System.Text.Encoding.UTF8.GetByteCount(header.Key) + ByteCount(header.Value);
+
+            if (measureSize)
+            {
+                Size += System.Text.Encoding.UTF8.GetByteCount(header.Key) + ByteCount(header.Value);
+            }
         }
 
-        if (outgoing.OrderingKey is { } sizeKey)
+        if (measureSize && outgoing.OrderingKey is { } sizeKey)
         {
             Size += ByteCount(sizeKey);
         }
@@ -112,7 +116,21 @@ public sealed class InMemoryMessage
 
     internal void Clear()
     {
-        Array.Clear(_headers, 0, _headerCount);
+        // Keep rare large deliveries out of every idle message slot.
+        if (_buffer.Length > 64 * 1024)
+        {
+            _buffer = [];
+        }
+
+        if (_headers.Length > 256)
+        {
+            _headers = [];
+        }
+        else
+        {
+            Array.Clear(_headers, 0, _headerCount);
+        }
+
         RedeliveryHeaders = default;
         _headerCount = 0;
         _bodyLength = 0;
