@@ -24,6 +24,7 @@ try {
     $arguments = Invoke-BoundedProcess -FilePath (Get-Process -Id $PID).Path -Arguments @('-NoProfile', '-File', $argumentFixture, '', 'with spaces', '"quoted"') -TimeoutSeconds 10
     if ($arguments.ExitCode -ne 0 -or $arguments.Output.Trim() -ne '0|with spaces|"quoted"') { throw 'Argument preservation failed' }
     Copy-Item (Join-Path $PSScriptRoot 'AgentLocks.ps1') $testRoot
+    Copy-Item (Join-Path $PSScriptRoot 'FilesystemPath.ps1') $testRoot
     # Substitute the external executable at the process boundary in an isolated
     # script copy; all AgentLocks behavior and the real process runner stay intact.
     $helper = (Join-Path $PSScriptRoot 'BoundedProcess.ps1').Replace("'", "''")
@@ -77,7 +78,12 @@ switch ($verb) {
         $code = $processResult.ExitCode
         $watch.Stop()
         if ($watch.Elapsed.TotalSeconds -gt 15) { throw "Fixture exceeded bounded runtime: $($watch.Elapsed)" }
-        [pscustomobject]@{ Code = $code; Output = $output; Calls = @(Get-Content $env:RELAYER_DOCKER_CALLS) }
+        if (-not (Test-Path -LiteralPath $env:RELAYER_DOCKER_CALLS -PathType Leaf)) {
+            # Child output can contain ownership tokens. Report only known fixture details.
+            $hint = if ($output -match 'FilesystemPath\.ps1') { 'Check the FilesystemPath.ps1 import.' } else { 'Check AgentLocks.ps1 startup and the process runner.' }
+            throw "AgentLocks.ps1 $Verb exited with code $code before the first Docker call ($Mode, hang at $HangAt). $hint"
+        }
+        [pscustomobject]@{ Code = $code; Output = $output }
     }
     function Assert-Failure($Result, [string]$Action) {
         if ($Result.Code -ne 1 -or $Result.Output -notlike "*docker $Action during release for $lockName*failed*") {
