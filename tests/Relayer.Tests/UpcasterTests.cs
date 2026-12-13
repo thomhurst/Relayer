@@ -249,6 +249,18 @@ public class UpcasterTests
     }
 
     [Test]
+    public async Task Null_upcaster_is_rejected_without_reserving_the_source_contract()
+    {
+        var registry = new UpcasterRegistry();
+
+        var error = await Assert.That(() => registry.Add<V1, V2>(null!)).Throws<ArgumentNullException>();
+        await Assert.That(error!.ParamName).IsEqualTo("upcaster");
+
+        registry.Add(new FirstUpgrade());
+        await Assert.That(() => registry.Add(new FirstUpgrade())).Throws<InvalidOperationException>();
+    }
+
+    [Test]
     public async Task Registration_rejects_duplicate_sources_and_late_mutation()
     {
         var registry = new UpcasterRegistry().Add(new FirstUpgrade());
