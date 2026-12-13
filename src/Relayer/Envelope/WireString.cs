@@ -36,6 +36,9 @@ public readonly struct WireString
     /// <summary>Whether the value contains no characters.</summary>
     public bool IsEmpty => _text is null ? _utf8.IsEmpty : _text.Length == 0;
 
+    // Includes text retained by Encode even when the wire representation is UTF-8.
+    internal string? CachedText => _text;
+
     /// <summary>The original UTF-16 text, or null for a UTF-8 value.</summary>
     public string? Text => _utf8.IsEmpty ? _text : null;
 

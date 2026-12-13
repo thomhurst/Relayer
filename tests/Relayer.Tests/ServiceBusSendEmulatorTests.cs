@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics.Metrics;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
@@ -144,17 +145,40 @@ public class ServiceBusSendEmulatorTests
         try
         {
             await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Validate, token)).Differences.Count).IsEqualTo(0);
-            // The headers-only shape that outbox dispatch sends for a stored row.
-            await transport.SendAsync(new(destination, new byte[] { 7 },
-                new KeyValuePair<string, WireString>[] { new("cloudEvents:type", new("servicebus.first;v=1")) }), token);
             await using var receiver = client.CreateReceiver(queue);
-            var delivered = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(30), token)
-                ?? throw new InvalidOperationException("Routed send was not delivered.");
-            await Assert.That(delivered.TimeToLive).IsEqualTo(TimeSpan.FromMinutes(5));
-            await Assert.That(delivered.ReplyTo).IsEqualTo("replies");
-            await Assert.That(delivered.To).IsEqualTo("billing");
-            await Assert.That(delivered.Subject).IsEqualTo("servicebus.first;v=1");
-            await receiver.CompleteMessageAsync(delivered, token);
+            var buffer = new ArrayBufferWriter<byte>();
+            KeyValuePair<string, WireString>[] entries = [];
+
+            for (var i = 0; i < 2; i++)
+            {
+                buffer.Clear();
+                DurableOutboxHeaderCodec.Write(buffer,
+                [
+                    new("cloudEvents:type", new("servicebus.first;v=1")),
+                    new("cloudEvents:id", new($"row-{i}")),
+                    new("content-type", new("application/json"))
+                ]);
+                var row = new OutgoingMessage(destination, new byte[] { 7 }, DurableOutboxHeaderCodec.Read(buffer.WrittenMemory, ref entries));
+
+                if (i == 0)
+                {
+                    await transport.SendAsync(row, token);
+                }
+                else
+                {
+                    await transport.SendBatchAsync(new[] { row }, token);
+                }
+
+                var delivered = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(30), token)
+                    ?? throw new InvalidOperationException("Routed send was not delivered.");
+                await Assert.That(delivered.TimeToLive).IsEqualTo(TimeSpan.FromMinutes(5));
+                await Assert.That(delivered.ReplyTo).IsEqualTo("replies");
+                await Assert.That(delivered.To).IsEqualTo("billing");
+                await Assert.That(delivered.Subject).IsEqualTo("servicebus.first;v=1");
+                await Assert.That(delivered.MessageId).IsEqualTo($"row-{i}");
+                await Assert.That(delivered.ContentType).IsEqualTo("application/json");
+                await receiver.CompleteMessageAsync(delivered, token);
+            }
         }
         finally
         {

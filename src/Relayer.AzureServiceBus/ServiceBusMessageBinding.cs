@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics;
+using Azure.Core.Amqp;
 using Azure.Messaging.ServiceBus;
 using Relayer.Transports;
 
@@ -60,13 +61,15 @@ public readonly struct ServiceBusMessageBinding : IMessageBinding<ProcessMessage
 
     internal static bool TryGetHeader(ServiceBusReceivedMessage message, string name, out WireString value)
     {
-        if (name == "content-type" && message.ContentType is { } contentType)
+        var raw = message.GetRawAmqpMessage();
+
+        if (name == "content-type" && raw.HasSection(AmqpMessageSection.Properties) && message.ContentType is { } contentType)
         {
             value = new(contentType);
             return true;
         }
 
-        if (message.GetRawAmqpMessage().ApplicationProperties.TryGetValue(name, out var native))
+        if (raw.HasSection(AmqpMessageSection.ApplicationProperties) && raw.ApplicationProperties.TryGetValue(name, out var native))
         {
             switch (native)
             {

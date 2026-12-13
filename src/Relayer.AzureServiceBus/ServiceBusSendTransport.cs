@@ -139,7 +139,7 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
                   options.Subscriptions.Any(item => string.Equals(item.TopicName, entityName, StringComparison.OrdinalIgnoreCase)) &&
                   options.Subscriptions.Where(item => string.Equals(item.TopicName, entityName, StringComparison.OrdinalIgnoreCase)).All(item => item.RequiresSession &&
                       (mode == TopologyMode.Provision || options.TrustedSessionEntities.Contains(item.TopicName + "/Subscriptions/" + item.SubscriptionName)));
-            var endpoint = new Endpoint(client.CreateSender(destination), SubjectHeaders(options, destination, routes), IdHeaders(destination, routes),
+            var endpoint = new Endpoint(destination, client.CreateSender(destination), SubjectHeaders(options, destination, routes), IdHeaders(destination, routes),
                 RouteCallbacks(name, destination, routes, types), new()
                 {
                     OrderedByKey = ordered,
@@ -156,7 +156,8 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
                     Destination = destination,
                     ServerAddress = client.FullyQualifiedNamespace
                 },
-                    SendCoreAsync, SendBatchCoreAsync, _logger, new("cloudEvents:"));
+                    (message, token) => SendCoreAsync(endpoint, message, token),
+                    (messages, token) => SendBatchCoreAsync(endpoint, messages, token), _logger, new("cloudEvents:"));
             }
 
             endpoints.Add(destination, endpoint);
@@ -256,8 +257,14 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
         get;
     }
 
-    private Endpoint GetEndpoint(string destination)
+    private Endpoint GetEndpoint(string destination, Endpoint? resolved = null)
     {
+        // SendTracing is public. A caller can supply a different destination to its delegates.
+        if (resolved is not null && resolved.Destination == destination)
+        {
+            return resolved;
+        }
+
         return _endpoints.TryGetValue(destination, out var endpoint) ? endpoint
                 : throw new InvalidOperationException($"Service Bus transport '{Name}': undeclared send destination '{destination}'.");
     }
@@ -298,15 +305,15 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
 
     public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
     {
-        return GetEndpoint(message.Destination).Tracing is { } tracing ? tracing.SendAsync(message, cancellationToken) : SendCoreAsync(message, cancellationToken);
+        var endpoint = GetEndpoint(message.Destination);
+        return endpoint.Tracing is { } tracing ? tracing.SendAsync(message, cancellationToken) : SendCoreAsync(endpoint, message, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendCoreAsync(OutgoingMessage outgoing, CancellationToken cancellationToken)
+    private async ValueTask SendCoreAsync(Endpoint endpoint, OutgoingMessage outgoing, CancellationToken cancellationToken)
     {
-        Validate(outgoing, cancellationToken);
-        var endpoint = GetEndpoint(outgoing.Destination);
+        endpoint = Validate(outgoing, cancellationToken, endpoint);
         var state = endpoint.Messages.Rent();
 
         try
@@ -337,7 +344,7 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
     {
         if (messages.IsEmpty)
         {
-            return SendBatchCoreAsync(messages, cancellationToken);
+            return SendBatchCoreAsync(null, messages, cancellationToken);
         }
 
         var destination = messages.Span[0].Destination;
@@ -350,16 +357,19 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
             }
         }
 
-        return GetEndpoint(destination).Tracing is { } tracing ? tracing.SendBatchAsync(messages, cancellationToken) : SendBatchCoreAsync(messages, cancellationToken);
+        var endpoint = GetEndpoint(destination);
+        return endpoint.Tracing is { } tracing ? tracing.SendBatchAsync(messages, cancellationToken) : SendBatchCoreAsync(endpoint, messages, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendMixedBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
+        Endpoint? resolved = null;
+
         for (var i = 0; i < messages.Length; i++)
         {
-            Validate(messages.Span[i], cancellationToken);
+            resolved = Validate(messages.Span[i], cancellationToken, resolved);
         }
 
         var start = 0;
@@ -380,14 +390,14 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendBatchCoreAsync(Endpoint? resolved, ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
 
         for (var i = 0; i < messages.Length; i++)
         {
-            Validate(messages.Span[i], cancellationToken);
+            Validate(messages.Span[i], cancellationToken, resolved);
         }
 
         var index = 0;
@@ -399,7 +409,7 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
             while (index < messages.Length)
             {
                 var destination = messages.Span[index].Destination;
-                var endpoint = GetEndpoint(destination);
+                var endpoint = GetEndpoint(destination, resolved);
                 var admitted = endpoint.Batches.Rent();
 
                 try
@@ -467,8 +477,12 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
                         endpoint.Return(state);
                     }
 
-                    admitted.Clear();
-                    endpoint.Batches.Return(admitted);
+                    // Match the idle message pool. A burst must not pin a large backing array.
+                    if (admitted.Capacity <= ServiceBusPool<ServiceBusSendState>.Capacity)
+                    {
+                        admitted.Clear();
+                        endpoint.Batches.Return(admitted);
+                    }
                 }
             }
         }
@@ -481,7 +495,7 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
         }
     }
 
-    private void Validate(OutgoingMessage message, CancellationToken cancellationToken)
+    private Endpoint Validate(OutgoingMessage message, CancellationToken cancellationToken, Endpoint? resolved)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
@@ -491,12 +505,14 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
             throw new NotSupportedException("Service Bus does not support native tombstones.");
         }
 
-        var endpoint = GetEndpoint(message.Destination);
+        var endpoint = GetEndpoint(message.Destination, resolved);
 
         if (message.OrderingKey is not null && !endpoint.Capabilities.OrderedByKey)
         {
             throw new InvalidOperationException($"Service Bus destination '{message.Destination}': session ordering is unresolved. Declare RequiresSession on the queue or every topic subscription and use Provision to verify it, or add each entity to TrustedSessionEntities to trust its declaration in Validate/None. For a topic whose subscriptions other applications own, add the topic name to TrustedSessionEntities.");
         }
+
+        return endpoint;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -655,9 +671,14 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
         }
     }
 
-    private sealed class Endpoint(ServiceBusSender sender, string[] subjectHeaders, string[] idHeaders,
+    private sealed class Endpoint(string destination, ServiceBusSender sender, string[] subjectHeaders, string[] idHeaders,
         ServiceBusRouteCallback[] routeCallbacks, TransportCapabilities capabilities)
     {
+        internal string Destination
+        {
+            get;
+        } = destination;
+
         internal ServiceBusSender Sender
         {
             get;
