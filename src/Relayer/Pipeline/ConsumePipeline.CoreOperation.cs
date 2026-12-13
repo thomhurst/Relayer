@@ -436,7 +436,7 @@ public sealed partial class ConsumePipeline
                             _failure = _attemptFailure = error;
                             _owner.LogFailure(_context, error);
                             _action = _owner._classifier.Classify(error, _context);
-                            _owner._failures!.Record(_context, error);
+                            _action = _owner._failures!.RecordFailure(_context, error, _action);
                         }
                         catch (Exception policyError)
                         {

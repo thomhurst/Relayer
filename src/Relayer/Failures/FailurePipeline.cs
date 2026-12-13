@@ -250,6 +250,12 @@ public sealed class FailurePipeline
     {
         context.CancellationToken.ThrowIfCancellationRequested();
 
+        if (request.Kind == DispositionKind.Redeliver &&
+            (context.Attempt == int.MaxValue || context.Redeliveries == int.MaxValue - 1))
+        {
+            request = Disposition.DeadLettered(new("Failure counter exhausted"));
+        }
+
         if (request.Kind == DispositionKind.Redeliver)
         {
             var path = ResolveRedelivery(request.Delay);
@@ -283,9 +289,12 @@ public sealed class FailurePipeline
         }
     }
 
-    internal void Record(DefaultMessageContext context, Exception error)
+    internal FailureAction RecordFailure(DefaultMessageContext context, Exception error, FailureAction action)
     {
         FailureMetadata.Record(context, error, _consumer, _time);
+
+        // Neither an immediate retry nor a new delivery can represent the next attempt.
+        return action == FailureAction.Retry && context.Attempt == int.MaxValue ? FailureAction.DeadLetter : action;
     }
 
     internal bool CanRetry(int retry)

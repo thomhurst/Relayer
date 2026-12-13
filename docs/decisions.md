@@ -107,6 +107,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D94](#d94-named-in-memory-clocks-preserve-binary-compatibility) | Named in-memory clocks preserve binary compatibility | Accepted |
 | [D95](#d95-kafka-validation-reports-invalid-topic-names-without-topic-creation) | Kafka validation reports invalid topic names without topic creation | Accepted |
 | [D96](#d96-jetstream-validation-reads-consumer-limits-from-the-live-stream) | JetStream validation reads consumer limits from the live stream | Accepted |
+| [D97](#d97-retries-stop-at-the-failure-counter-limit) | Retries stop at the failure counter limit | Accepted |
 
 ---
 
@@ -2284,3 +2285,11 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 **Decision.** Under D42, use the native NATS connection's request API to read the two fields from the existing JetStream stream-info response, once per stream per validation call that needs them. Apply the limits to omitted consumer settings before running the existing topology comparison. Use `GetStreamAsync` for this read once the native model exposes the field. When server or account configuration can supply an omitted setting, accept effective consumer info values that JetStream can choose as defaults. For `MaxAckPending`, apply this fallback only when the consumer and stream both omit the setting.
 
 **Consequences.** Validation honors the broker's stream limits for declared and externally managed streams and still reports drift in explicit consumer settings. Reading inherited limits requires permission to request stream info. Provision continues to use native create-only APIs. There is no per-message work.
+
+## D97. Retries stop at the failure counter limit
+
+**Context.** A delivery can reach the last representable attempt while the retry policy still permits more work. Incrementing again would overflow, and repeating the same number would make failure history inaccurate.
+
+**Decision.** Limit D10 and D11 retries to representable attempts and redeliveries. Allow the final attempt to succeed. If a retry would overflow the attempt number or send a counter the next delivery cannot read, use the existing dead-letter path for that item. Preserve explicit discard and completion decisions.
+
+**Consequences.** A retryable failure at the limit retains its final attempt number. Manual retries at the limit carry a dead-letter reason without an invented exception.

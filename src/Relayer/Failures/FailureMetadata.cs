@@ -1,4 +1,3 @@
-using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -119,11 +118,12 @@ internal static class FailureMetadata
             return 0;
         }
 
+        // Numeric parsing accepts trailing NULs even with NumberStyles.None.
         var parsed = value.Text is { } text
-            ? int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var count)
-            : Utf8Parser.TryParse(value.Utf8.Span, out count, out var consumed) && consumed == value.Utf8.Length;
+            ? int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var count) && text[^1] != '\0'
+            : int.TryParse(value.Utf8.Span, NumberStyles.None, CultureInfo.InvariantCulture, out count) && value.Utf8.Span[^1] != 0;
 
-        if (!parsed || count < 0 || count == int.MaxValue)
+        if (!parsed || count == int.MaxValue)
         {
             throw new MessageEnvelopeException($"Invalid '{name}' failure metadata. Expected a non-negative attempt count below Int32.MaxValue.");
         }

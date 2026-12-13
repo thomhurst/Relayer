@@ -287,6 +287,79 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments("+1")]
+    [Arguments("-0")]
+    [Arguments("1\0")]
+    [Arguments("2147483647")]
+    [Arguments("2147483648")]
+    public async Task Invalid_failure_counters_dead_letter_in_both_encodings(string value)
+    {
+        using var provider = Provider(new Transport());
+        var pipeline = Pipeline(provider, new());
+
+        foreach (var name in new[] { FailureHeaders.Attempts, FailureHeaders.Redeliveries })
+        {
+            foreach (var utf8 in new[] { false, true })
+            {
+                var incoming = new Incoming { Utf8Counters = utf8 };
+                incoming.Headers[name] = value;
+                await Assert.That((await pipeline.ProcessAsync(incoming)).Kind).IsEqualTo(DispositionKind.DeadLetter);
+            }
+        }
+
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(0);
+    }
+
+    [Test]
+    [Arguments("2147483645", "0", 2)]
+    [Arguments("2147483646", "0", 1)]
+    [Arguments("2147483646", "+1", 0)]
+    public async Task Exhausted_attempts_stop_immediate_and_delayed_retries(string attempts, string redeliveries, int calls)
+    {
+        using var provider = Provider(new Transport { Capabilities = new() { DeadLetter = true, MaxRedeliveryDelay = TimeSpan.FromMinutes(1) } });
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = Throw;
+        var classifier = new FailureClassifierBuilder().On<MessageEnvelopeException>(FailureAction.Retry).Build();
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = new TimeSpan[2],
+            RedeliveryDelays = [TimeSpan.FromSeconds(1)]
+        }, classifier: classifier);
+        var incoming = new Incoming { Utf8Counters = true };
+        incoming.Headers[FailureHeaders.Attempts] = attempts;
+        incoming.Headers[FailureHeaders.Redeliveries] = redeliveries;
+
+        var result = await pipeline.ProcessAsync(incoming);
+        await Assert.That(result.Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(control.Calls).IsEqualTo(calls);
+        var count = result.DeadLetter.Headers.ToArray().Single(pair => pair.Key == FailureHeaders.Attempts);
+        await Assert.That(count.Value.ToString()).IsEqualTo("2147483647");
+
+        control.Invoke = static _ => default;
+        await Assert.That((await pipeline.ProcessAsync(new())).Kind).IsEqualTo(DispositionKind.Complete);
+    }
+
+    [Test]
+    [Arguments(FailureHeaders.Attempts)]
+    [Arguments(FailureHeaders.Redeliveries)]
+    public async Task Manual_retry_never_emits_an_unreadable_counter(string header)
+    {
+        using var provider = Provider(new Transport { Capabilities = new() { DeadLetter = true, MaxRedeliveryDelay = TimeSpan.FromMinutes(1) } });
+        provider.GetRequiredService<Control>().Invoke = context =>
+        {
+            context.Features.GetRequired<ISettlementFeature>().Retry(TimeSpan.FromSeconds(1));
+            return default;
+        };
+        var incoming = new Incoming();
+        incoming.Headers[header] = "2147483646";
+
+        var result = await Pipeline(provider, new()).ProcessAsync(incoming);
+
+        await Assert.That(result.Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(result.DeadLetter.Reason).IsEqualTo("Failure counter exhausted");
+    }
+
+    [Test]
     [Arguments("ce_type")]
     [Arguments("ce_id")]
     [Arguments(FailureHeaders.Attempts)]
@@ -1989,6 +2062,11 @@ public class FailurePipelineTests
             get; init;
         } = "{}"u8.ToArray();
 
+        internal bool Utf8Counters
+        {
+            get; init;
+        }
+
         internal Dictionary<string, string> Headers
         {
             get;
@@ -2016,6 +2094,13 @@ public class FailurePipelineTests
         public static bool TryGetHeader(Incoming message, string name, out WireString value)
         {
             var found = message.Headers.TryGetValue(name, out var text);
+
+            if (found && message.Utf8Counters && name is FailureHeaders.Attempts or FailureHeaders.Redeliveries)
+            {
+                value = new(Encoding.UTF8.GetBytes(text!));
+                return true;
+            }
+
             value = found ? new(text!) : default;
             return found;
         }

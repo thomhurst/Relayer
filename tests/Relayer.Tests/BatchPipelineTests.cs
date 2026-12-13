@@ -733,6 +733,35 @@ public class BatchPipelineTests
     }
 
     [Test]
+    public async Task Exhausted_attempts_dead_letter_only_the_failed_batch_item()
+    {
+        await using var provider = Provider();
+        var input = Input(3);
+        input[1] = input[1] with
+        {
+            Attempts = new("2147483646")
+        };
+        var output = Sentinels(3);
+        var failures = new FailurePipeline(provider, "test", "source", "batch", new()
+        {
+            RetryDelays = [TimeSpan.Zero]
+        });
+        var attempt = 0;
+        provider.GetRequiredService<Control>().Invoke = (batch, _) =>
+        {
+            attempt = batch.Items[1].Context.Attempt;
+            return new(Fail(batch.Items[1], new InvalidOperationException("failed")));
+        };
+
+        await Pipeline(provider, failures: failures).ProcessBatchAsync(input, output);
+
+        await Assert.That(attempt).IsEqualTo(int.MaxValue);
+        await Assert.That(output[0].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(output[1].Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(output[2].Kind).IsEqualTo(DispositionKind.Complete);
+    }
+
+    [Test]
     public async Task Durable_copy_must_finish_before_any_batch_disposition_is_published()
     {
         await using var provider = Provider();
@@ -1196,6 +1225,11 @@ public class BatchPipelineTests
 
     internal sealed record Incoming(string Id)
     {
+        public WireString Attempts
+        {
+            get; init;
+        }
+
         public WireString TraceParent
         {
             get; init;
@@ -1231,6 +1265,7 @@ public class BatchPipelineTests
                 "ce_id" => new(message.Id),
                 "ce_type" => new(message.Type),
                 "traceparent" => message.TraceParent,
+                FailureHeaders.Attempts => message.Attempts,
                 _ => default
             };
             return !value.IsEmpty;
