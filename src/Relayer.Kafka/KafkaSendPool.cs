@@ -17,7 +17,11 @@ internal sealed class KafkaSendPool
     internal void Return(KafkaSendOperation operation)
     {
         operation.Clear();
-        _operations.TryReturn(operation);
+
+        if (operation.States.Length <= 64)
+        {
+            _operations.TryReturn(operation);
+        }
     }
 }
 

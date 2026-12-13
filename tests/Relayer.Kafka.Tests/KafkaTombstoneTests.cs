@@ -78,10 +78,16 @@ public class KafkaTombstoneTests
         await Assert.That(state.Tombstone).IsFalse();
         await Assert.That(state.Headers.GetFirst(KafkaSendState.TombstoneHeader)).IsNull();
         var message = new OutgoingMessage("orders", default, isTombstone: true);
+        state.Clear();
         state.Prepare(message);
         await Assert.That(state.Tombstone).IsTrue();
         await Assert.That(() => message.ValidateForOutbox()).Throws<InvalidOperationException>().WithMessageContaining("tombstones");
-        state.Prepare(new("orders", default));
+        state.Clear();
+        state.Prepare(new("orders", default, new KeyValuePair<string, WireString>[]
+        {
+            new(KafkaSendState.TombstoneHeader, new("true")),
+        }));
+        await Assert.That(state.Headers.Count).IsEqualTo(0);
         await Assert.That(state.Tombstone).IsFalse();
     }
 

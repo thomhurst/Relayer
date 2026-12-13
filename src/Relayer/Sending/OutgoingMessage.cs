@@ -109,6 +109,8 @@ public readonly struct OutgoingMessage
         _options?.ApplyNativeCore(nativeMessage);
     }
 
+    internal bool HasNativeConfigurators => _options?.HasNativeConfigurators ?? false;
+
     /// <summary>Whether this send needs an immutable native record for its transforms.</summary>
     public bool HasNativeTransforms => _options?.HasNativeTransforms ?? false;
 
@@ -178,7 +180,7 @@ public readonly struct OutgoingMessage
             throw new InvalidOperationException("Native tombstones cannot yet be persisted in the outbox. Use SendWithoutOutboxAsync.");
         }
 
-        if (_options is { HasNativeConfigurators: true })
+        if (HasNativeConfigurators)
         {
             throw new InvalidOperationException(
                 "Native configurators cannot be persisted in the outbox. " +

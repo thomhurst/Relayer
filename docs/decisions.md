@@ -1375,7 +1375,7 @@ client's signature contradicts that. Per-message DI scopes for scoped handlers r
   matching Google Pub/Sub. Overflow allocates temporary state, dropped after native completion
   (and final asynchronous consumption where applicable). The maintainer approved this
   repeated-overflow allocation trade-off in [#727](https://github.com/thomhurst/Relayer/issues/727#issuecomment-6876252806);
-  no per-pool configuration is exposed. This bounds object count, not the size of retained batch arrays.
+  no per-pool configuration is exposed. Kafka also drops operations above 64 messages and UTF-8 scratch buffers above 4 KiB after completion (#1795).
 - Handler attempt buffers retain up to 128 send entries per consume context. Entries with more than
   64 KiB of combined body and UTF-8 metadata storage, more than 64 header slots, or oversized native
   callback storage are dropped when the attempt clears. Overflow can allocate again on later attempts,

@@ -13,6 +13,22 @@ public class KafkaTraceHeaderBenchmarks
     private readonly KafkaSendState _state = new();
     private readonly Headers _headers = new(1);
     private OutgoingMessage _message;
+    private readonly OutgoingMessage _ordinary = new("orders", default, new KeyValuePair<string, WireString>[]
+    {
+        new("ce_type", new("order")),
+        new("ce_source", new("/orders")),
+        new("ce_specversion", new("1.0")),
+    });
+
+    [Benchmark]
+    public int PrepareOrdinaryHeaders()
+    {
+        _state.Prepare(_ordinary);
+        var count = _state.Headers.Count;
+        _state.Clear();
+        return count;
+    }
+
 
     [Params(false, true)]
     public bool Tombstone
@@ -52,6 +68,7 @@ public class KafkaTraceHeaderBenchmarks
     [Benchmark]
     public ProducerMessage<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?> Relayer()
     {
+        _state.Clear();
         _state.Prepare(_message);
         return _state.Record!;
     }

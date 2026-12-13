@@ -46,7 +46,7 @@ If startup is canceled during producer initialization, host shutdown flushes onl
 
 Route `OrderingKey` selectors accept strings or `IUtf8SpanFormattable` values. Relayer passes the resolved key to Dekaf's partitioner. No key remains a null Kafka key; an empty string remains a non-null empty key.
 
-The serialized transport batch seam delegates same-topic batches to Dekaf's `ProduceAllAsync` in input order and awaits all admitted operations. Dekaf owns batching, per-key ordering and partial failures. Mixed-topic batches send in input order with individual acknowledgments. Native byte limits still apply; a batch is not atomic. Cancellation may stop waiting after Kafka has accepted a message, so an exception does not prove that nothing was delivered.
+The serialized transport batch seam delegates same-topic batches to Dekaf's `ProduceAllAsync` in input order and awaits all admitted operations. Dekaf owns batching, per-key ordering and partial failures. For mixed-topic batches, Relayer validates all destinations and schedules first, then submits individual sends in input order without waiting for each acknowledgment. It waits for every submitted send before reporting failure. Later messages may reach Kafka even if an earlier send fails. Native byte limits still apply; a batch is not atomic. Cancellation may stop waiting after Kafka has accepted a message, so an exception does not prove that nothing was delivered.
 
 Kafka has no native scheduled send or dead-letter operation. Scheduled direct sends fail with an actionable error.
 
@@ -527,7 +527,7 @@ preconfigured native records, so record construction cost appears on the Relayer
 Kafka send-state pools retain at most 256 idle operation objects per pool. Concurrent sends above
 the bound remain supported and allocate temporary overflow state on each burst. Native completion
 still controls the lifetime of borrowed message memory; state is cleared before retention or collection.
-The bound limits object count, not bytes: retained state can keep storage sized for its largest batch.
+Operations for more than 64 messages and text encoding buffers larger than 4 KiB are discarded after use. Repeated oversized sends can allocate again.
 There is no retention option.
 
 `TransportPoolRetentionBenchmarks` measures warmed pool reuse at concurrency 1 and 256 and repeated
