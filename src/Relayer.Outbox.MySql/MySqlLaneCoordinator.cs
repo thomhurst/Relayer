@@ -11,8 +11,7 @@ internal sealed class MySqlLaneCoordinator : IDisposable
     private readonly string[] _names;
     private readonly string[] _tokens;
     private readonly List<string> _live = [];
-    private readonly MySqlCommand _heartbeat;
-    private readonly MySqlCommand _members;
+    private readonly MySqlCommand _rebalance;
     private readonly MySqlCommand _acquire;
     private readonly MySqlCommand _release;
 
@@ -26,10 +25,13 @@ internal sealed class MySqlLaneCoordinator : IDisposable
         _source = source;
         var table = MySqlOutboxSchema.LeaseTable(options.Validate());
         long leaseMicroseconds = (long)Math.Ceiling(options.LeaseDuration.TotalMicroseconds);
-        _heartbeat = new($"INSERT INTO {table} (name, owner, expires_at) VALUES (@member, @member, TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6))) ON DUPLICATE KEY UPDATE expires_at = TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6))");
-        _heartbeat.Parameters.AddWithValue("member", _member);
-        _heartbeat.Parameters.AddWithValue("duration", leaseMicroseconds);
-        _members = new($"DELETE FROM {table} WHERE name LIKE 'member:%' AND expires_at <= UTC_TIMESTAMP(6); SELECT name FROM {table} WHERE name LIKE 'member:%' AND expires_at > UTC_TIMESTAMP(6) ORDER BY name");
+        _rebalance = new($"""
+            INSERT INTO {table} (name, owner, expires_at) VALUES (@member, @member, TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6))) ON DUPLICATE KEY UPDATE expires_at = TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6));
+            DELETE FROM {table} WHERE name LIKE 'member:%' AND expires_at <= UTC_TIMESTAMP(6);
+            SELECT name FROM {table} WHERE name LIKE 'member:%' AND expires_at > UTC_TIMESTAMP(6) ORDER BY name
+            """);
+        _rebalance.Parameters.AddWithValue("member", _member);
+        _rebalance.Parameters.AddWithValue("duration", leaseMicroseconds);
         // INSERT IGNORE and UPDATE take native row locks, including when another owner is still live.
         // The final SELECT verifies ownership, independently of CLIENT_FOUND_ROWS and no-op renewals.
         _acquire = new($"INSERT IGNORE INTO {table} (name, owner, expires_at) VALUES (@lane, @token, TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6))); UPDATE {table} SET owner = @token, expires_at = TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6)) WHERE name = @lane AND (owner = @token OR expires_at <= UTC_TIMESTAMP(6)); SELECT owner = @token AND expires_at > UTC_TIMESTAMP(6) FROM {table} WHERE name = @lane");
@@ -55,14 +57,12 @@ internal sealed class MySqlLaneCoordinator : IDisposable
     internal async ValueTask RebalanceAsync(CancellationToken cancellationToken)
     {
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        _heartbeat.Connection = connection;
-        _members.Connection = connection;
+        _rebalance.Connection = connection;
 
         try
         {
-            await _heartbeat.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             _live.Clear();
-            await using var reader = await _members.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using var reader = await _rebalance.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -78,8 +78,7 @@ internal sealed class MySqlLaneCoordinator : IDisposable
         }
         finally
         {
-            _heartbeat.Connection = null;
-            _members.Connection = null;
+            _rebalance.Connection = null;
         }
     }
 
@@ -125,8 +124,7 @@ internal sealed class MySqlLaneCoordinator : IDisposable
 
     public void Dispose()
     {
-        _heartbeat.Dispose();
-        _members.Dispose();
+        _rebalance.Dispose();
         _acquire.Dispose();
         _release.Dispose();
     }

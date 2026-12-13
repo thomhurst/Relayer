@@ -11,6 +11,14 @@ internal abstract class OutboxMaintenanceWorker(int tableCount, int batchSize, i
 {
     private int _cleanupStart;
 
+    protected TimeProvider MaintenanceClock => idleTimeProvider ?? TimeProvider.System;
+
+    // Acquisition already refreshed the lease. Keep that deadline only for quick empty passes.
+    internal static bool ShouldRenew(int count, TimeSpan elapsed, TimeSpan duration)
+    {
+        return count != 0 || elapsed >= duration / 4;
+    }
+
     internal bool CleanupPending
     {
         get; private set;
@@ -31,7 +39,7 @@ internal abstract class OutboxMaintenanceWorker(int tableCount, int batchSize, i
             return;
         }
 
-        var clock = idleTimeProvider ?? TimeProvider.System;
+        var clock = MaintenanceClock;
         var start = clock.GetTimestamp();
         var nextSweep = TimeSpan.Zero;
         var nextCleanup = TimeSpan.Zero;

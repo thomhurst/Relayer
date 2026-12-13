@@ -14,6 +14,35 @@ namespace Relayer.Outbox.MySql.Tests;
 public sealed class OrderedDispatchTests
 {
     [Test]
+    public async Task Probe_returns_only_assigned_due_heads_and_tracks_assignment_changes()
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        using var lane = new MySqlOrderedLane(data.Source, data.Options, TimeSpan.FromSeconds(30), 2);
+        var now = DateTimeOffset.UtcNow;
+        await data.Insert(Id(1), now, 0);
+        await data.Insert(Id(2), now, 1, deliverAt: now.AddHours(1));
+        await data.Insert(Id(3), now, 1);
+        await data.Insert(Id(4), now, 2, expires: now.AddHours(1));
+        await data.Insert(Id(5), now, 4);
+        await data.Insert(Id(6), now, 5);
+        bool[] assigned = [true, true, true, true, false, true];
+        var ready = new bool[assigned.Length];
+
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.SequenceEqual([true, false, false, false, false, true])).IsTrue();
+
+        assigned[0] = false;
+        assigned[4] = true;
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.SequenceEqual([false, false, false, false, true, true])).IsTrue();
+
+        Array.Clear(assigned);
+        await lane.FindReadyAsync(assigned, ready, default);
+        await Assert.That(ready.Contains(true)).IsFalse();
+    }
+
+    [Test]
     [Arguments(10_000_000L, 1_000_000L)]
     [Arguments(10_000_009L, 1_000_001L)]
     public async Task Ordered_worker_persists_membership_lane_and_claim_deadlines(long ticks, long microseconds)

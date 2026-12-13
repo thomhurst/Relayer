@@ -9,7 +9,8 @@ internal sealed class MySqlOrderedLane : IDisposable
     private readonly MySqlDataSource _source;
     private readonly MySqlOutboxStore _reader;
     private readonly MySqlStoreParameters _read;
-    private readonly MySqlStoreParameters _ready;
+    private readonly OrderedLaneList _lanes = new(xml: false);
+    private readonly MySqlCommand _ready;
     private readonly MySqlStoreParameters _claim;
     private readonly MySqlStoreParameters _complete;
     private readonly MySqlStoreParameters _fail;
@@ -20,9 +21,21 @@ internal sealed class MySqlOrderedLane : IDisposable
         _source = source;
         _reader = new(source, options);
         var table = MySqlOutboxSchema.Table(options);
-        var heads = $"FROM {table} AS pending WHERE lane = CAST(@lane AS SIGNED) AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = pending.lane AND parked.status = 'parked' AND BINARY parked.ordering_key = BINARY pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq LIMIT @limit";
-        _read = new($"SELECT id, transport, message_type, destination, body, headers, ordering_key, deliver_at, created_at, lane, attempts, last_error, tenant_id, seq {heads}");
-        _ready = new($"SELECT (deliver_at IS NULL OR deliver_at <= UTC_TIMESTAMP(6)) AND (claim_expires_at IS NULL OR claim_expires_at <= UTC_TIMESTAMP(6)) {heads}");
+
+        string Heads(string lane)
+        {
+            return $"FROM {table} AS pending WHERE lane = {lane} AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = pending.lane AND parked.status = 'parked' AND BINARY parked.ordering_key = BINARY pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq";
+        }
+
+        _read = new($"SELECT id, transport, message_type, destination, body, headers, ordering_key, deliver_at, created_at, lane, attempts, last_error, tenant_id, seq {Heads("CAST(@lane AS SIGNED)")} LIMIT @limit");
+        _ready = new($"""
+            SELECT assigned.id
+            FROM JSON_TABLE(@lanes, '$[*]' COLUMNS (id INT PATH '$')) AS assigned
+            CROSS JOIN LATERAL (SELECT deliver_at, claim_expires_at {Heads("assigned.id")} LIMIT 1) AS head
+            WHERE (head.deliver_at IS NULL OR head.deliver_at <= UTC_TIMESTAMP(6))
+              AND (head.claim_expires_at IS NULL OR head.claim_expires_at <= UTC_TIMESTAMP(6))
+            """);
+        _ready.Parameters.Add("lanes", MySqlDbType.LongText);
         const string Fenced = "id = @id AND claim_token = @token AND claim_expires_at > UTC_TIMESTAMP(6)";
         _claim = new($"UPDATE {table} SET claim_token = @token, claim_expires_at = TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6)) WHERE id = @id AND status = 'pending' AND (deliver_at IS NULL OR deliver_at <= UTC_TIMESTAMP(6)) AND (claim_expires_at IS NULL OR claim_expires_at <= UTC_TIMESTAMP(6))");
         _claim.Command.Parameters.AddWithValue("duration", (long)Math.Ceiling(duration.TotalMicroseconds));
@@ -37,26 +50,28 @@ internal sealed class MySqlOrderedLane : IDisposable
     internal async ValueTask FindReadyAsync(bool[] assigned, bool[] ready, CancellationToken cancellationToken)
     {
         Array.Clear(ready);
+
+        if (_lanes.Get(assigned) is not { } lanes)
+        {
+            return;
+        }
+
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        var command = _ready.Command;
-        command.Connection = connection;
+        _ready.Parameters[0].Value = lanes;
+        _ready.Connection = connection;
 
         try
         {
-            for (var lane = 0; lane < assigned.Length; lane++)
-            {
-                if (!assigned[lane])
-                {
-                    continue;
-                }
+            await using var reader = await _ready.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
-                _ready.Read(lane, null, 1);
-                ready[lane] = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 1;
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                ready[reader.GetInt32(0)] = true;
             }
         }
         finally
         {
-            command.Connection = null;
+            _ready.Connection = null;
         }
     }
 
@@ -133,7 +148,7 @@ internal sealed class MySqlOrderedLane : IDisposable
     {
         _reader.Dispose();
         _read.Command.Dispose();
-        _ready.Command.Dispose();
+        _ready.Dispose();
         _claim.Command.Dispose();
         _complete.Command.Dispose();
         _fail.Command.Dispose();

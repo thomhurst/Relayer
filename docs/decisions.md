@@ -909,7 +909,9 @@ cleanup jobs on every replica.
 
 **Decision.** Register maintenance explicitly with immutable named settings. Use separate `sweeper` and `cleanup`
 rows in the existing lease table. Database-clock expiries govern idle leadership; hold the lease row's transaction
-lock throughout each connected pass, then renew from completion. Round the persisted lease duration up to
+lock throughout each connected pass. Across all three SQL providers, keep the acquisition deadline for
+empty passes taking less than a quarter of the lease, avoiding a redundant write. Renew all other passes
+from completion. Round the persisted lease duration up to
 a whole microsecond for acquisition and renewal. Release owned leases on graceful shutdown.
 Read bounded unordered, due, unclaimed pending rows older than a configured `created_at` threshold. Traverse by
 ID up to a fixed high-water mark captured at traversal start, then wrap after an empty pass within that boundary.

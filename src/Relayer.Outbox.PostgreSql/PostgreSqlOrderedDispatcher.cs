@@ -244,6 +244,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
     {
         base.Dispose();
         _idleStop.Dispose();
+        _coordinator.Dispose();
         _lane.Dispose();
     }
 

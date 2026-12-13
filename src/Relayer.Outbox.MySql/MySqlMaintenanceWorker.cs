@@ -138,6 +138,8 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
             acquire.Parameters.AddWithValue("owner", _owner.ToString("N"));
             acquire.Parameters.AddWithValue("duration", Micros(_options.LeaseDuration));
 
+            var leaseStarted = MaintenanceClock.GetTimestamp();
+
             if (Convert.ToInt32(await acquire.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 1)
             {
                 return cleanup ? -1 : 0;
@@ -145,11 +147,16 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
 
             var count = cleanup ? await DeleteExpiredAsync(connection, cleanupTable, cancellationToken).ConfigureAwait(false)
                 : await DispatchAsync(connection, cancellationToken).ConfigureAwait(false);
-            await using var renew = new MySqlCommand(_renew, connection);
-            renew.Parameters.AddWithValue("duration", Micros(_options.LeaseDuration));
-            renew.Parameters.AddWithValue("name", name);
-            renew.Parameters.AddWithValue("owner", _owner.ToString("N"));
-            await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            if (ShouldRenew(count, MaintenanceClock.GetElapsedTime(leaseStarted), _options.LeaseDuration))
+            {
+                await using var renew = new MySqlCommand(_renew, connection);
+                renew.Parameters.AddWithValue("duration", Micros(_options.LeaseDuration));
+                renew.Parameters.AddWithValue("name", name);
+                renew.Parameters.AddWithValue("owner", _owner.ToString("N"));
+                await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             return count;
         }
         catch when (!cleanup)

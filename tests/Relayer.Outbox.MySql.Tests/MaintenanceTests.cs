@@ -17,6 +17,24 @@ public sealed class MaintenanceTests
     private static readonly DateTimeOffset s_firstMySqlDate = new(1000, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Test]
+    [Arguments(0, 0)]
+    [Arguments(250, 1)]
+    public async Task Empty_pass_renews_only_after_a_quarter_lease(int elapsed, int updates)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        await data.Execute("CREATE TABLE renewals (name varchar(100))");
+        await data.Execute("CREATE TRIGGER audit_lease AFTER UPDATE ON relayer_leases FOR EACH ROW INSERT INTO renewals VALUES (NEW.name)");
+        using var worker = new MySqlMaintenanceWorker(data.Source, new()
+        {
+            LeaseDuration = TimeSpan.FromSeconds(1)
+        }, [], NullLogger<MySqlMaintenanceWorker>.Instance, idleTimeProvider: new TestFixtures.MaintenancePassClock(elapsed));
+
+        await Assert.That(await worker.SweepAsync()).IsEqualTo(0);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM renewals")).IsEqualTo((long)updates);
+    }
+
+    [Test]
     [Arguments(false, false, 1)]
     [Arguments(true, false, 0)]
     [Arguments(false, true, 0)]

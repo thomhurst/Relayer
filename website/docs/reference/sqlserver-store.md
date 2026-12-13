@@ -299,6 +299,9 @@ owned leases. The lease release timeout also uses `LeaseDuration` rounded up to 
 Choose `ClaimDuration` above database and broker latency. These workers poll; they
 do not enable Service Broker, query notifications or CDC.
 
+Each pass refreshes its leadership lease on acquisition. An empty pass that takes less than a quarter
+of `LeaseDuration` keeps that deadline. All other passes renew at completion.
+
 Malformed encoded headers are transferred immediately to `outbox_dead`, with the raw payload and an
 actionable `last_error`. Recovery can quarantine these rows and dispatch other eligible rows in the
 same pass when the outbox table has `AFTER UPDATE` or `AFTER DELETE` audit triggers that do not return
@@ -410,6 +413,9 @@ Writers and workers must target the same database, schema, prefix and lane count
 lane count. A configuration-section overload binds these immutable settings through named options without
 reflection; native SqlClient runtime trimming/AOT restrictions still apply. Register unordered direct dispatch
 separately. Ordered dispatch does not require `DispatchStoreName`.
+
+The worker sends its heartbeat and reads live members in one round trip. A single read-only query
+checks the first unblocked row in each assigned lane. A delayed or claimed head keeps later rows waiting.
 
 The database clock controls membership, lane leases, schedules and fenced message claims. Membership,
 lane and message-claim deadlines round `LeaseDuration` up to a whole millisecond. Ordered membership

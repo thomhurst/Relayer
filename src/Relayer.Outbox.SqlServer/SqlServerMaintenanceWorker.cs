@@ -137,6 +137,8 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
         acquire.Parameters.AddWithValue("@owner", _owner);
         acquire.Parameters.AddWithValue("@duration", _leaseMilliseconds);
 
+        var leaseStarted = MaintenanceClock.GetTimestamp();
+
         if (await acquire.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
         {
             return cleanup ? -1 : 0;
@@ -149,11 +151,16 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
         {
             var count = cleanup ? await DeleteExpiredAsync(connection, transaction, cleanupTable, cancellationToken).ConfigureAwait(false)
                 : await DispatchAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-            await using var renew = new SqlCommand(_renew, connection, transaction);
-            renew.Parameters.AddWithValue("@duration", _leaseMilliseconds);
-            renew.Parameters.AddWithValue("@name", name);
-            renew.Parameters.AddWithValue("@owner", _owner);
-            await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            if (ShouldRenew(count, MaintenanceClock.GetElapsedTime(leaseStarted), _options.LeaseDuration))
+            {
+                await using var renew = new SqlCommand(_renew, connection, transaction);
+                renew.Parameters.AddWithValue("@duration", _leaseMilliseconds);
+                renew.Parameters.AddWithValue("@name", name);
+                renew.Parameters.AddWithValue("@owner", _owner);
+                await renew.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             committed = true;
             return count;
