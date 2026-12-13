@@ -8,6 +8,15 @@ namespace Relayer.Conformance.Tests;
 public class ConformanceFailureTests
 {
     [Test]
+    public async Task Constructor_rejects_null_fixture_factory()
+    {
+        Action construct = () => _ = new TransportConformanceSuite<InMemoryDelivery, InMemoryMessageBinding>(null!);
+
+        var error = await Assert.That(construct).Throws<ArgumentNullException>();
+        await Assert.That(error!.ParamName).IsEqualTo("create");
+    }
+
+    [Test]
     [Arguments(0L)]
     [Arguments(-TimeSpan.TicksPerMillisecond)]
     [Arguments(1L)]
@@ -43,6 +52,23 @@ public class ConformanceFailureTests
         var result = await suite.RunAsync(TransportConformanceCase.Delay);
 
         await Assert.That(result.Skipped).IsTrue();
+    }
+
+    [Test]
+    public async Task Undefined_scenario_fails_before_invoking_fixture_factory()
+    {
+        using var caller = new CancellationTokenSource();
+        var factoryCalls = 0;
+        var suite = new TransportConformanceSuite<InMemoryDelivery, InMemoryMessageBinding>((tracing, _) =>
+        {
+            factoryCalls++;
+            return new(new InMemoryFixture(tracing, capabilities: new()));
+        });
+
+        var error = await Assert.That(async () => await suite.RunAsync((TransportConformanceCase)(-1), caller.Token))
+            .Throws<ArgumentOutOfRangeException>();
+        await Assert.That(error!.ParamName).IsEqualTo("scenario");
+        await Assert.That(factoryCalls).IsEqualTo(0);
     }
 
     [Test]
