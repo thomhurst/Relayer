@@ -29,11 +29,12 @@ function Get-WorkflowRunId($Check) {
     return 0
 }
 
-function Get-LatestWorkflowRunIds([object[]]$Checks) {
+function Get-LatestWorkflowRunIds([object[]]$Checks, [hashtable]$DraftRuns = @{}) {
     $latest = @{}
     foreach ($check in $Checks) {
         if (-not $check -or -not (Test-IsCheckRun $check) -or -not $check.workflowName) { continue }
         $id = Get-WorkflowRunId $check
+        if ($DraftRuns[$id]) { continue }
         if ($id -gt $latest[$check.workflowName]) { $latest[$check.workflowName] = $id }
     }
     return $latest
@@ -46,12 +47,25 @@ function Select-CurrentCheck {
     [CmdletBinding()]
     param([AllowNull()][object[]]$Checks)
 
-    $runs = Get-LatestWorkflowRunIds $Checks
+    # Ordinary draft events run in a separate concurrency group. Their skipped jobs
+    # must not replace ready validation, even when the draft event arrives later.
+    $draftRuns = @{}
+    foreach ($check in $Checks) {
+        if ($check -and (Test-IsCheckRun $check) -and $check.workflowName -ceq 'CI' -and
+            $check.name -ceq 'Detect Changes' -and (Get-CheckState $check) -eq 'SKIPPED') {
+            $id = Get-WorkflowRunId $check
+            if ($id) { $draftRuns[$id] = $true }
+        }
+    }
+
+    $runs = Get-LatestWorkflowRunIds $Checks $draftRuns
     $latest = [ordered]@{}
     $statuses = [Collections.Generic.List[object]]::new()
     foreach ($check in @($Checks | Where-Object { $null -ne $_ })) {
         if (-not (Test-IsCheckRun $check)) { $statuses.Add($check); continue }
         $id = Get-WorkflowRunId $check
+        # Keep independent work such as a failed Disarm auto-merge job visible.
+        if ($draftRuns[$id] -and (Get-CheckState $check) -eq 'SKIPPED') { continue }
         if ($id -and $check.workflowName -and $id -lt $runs[$check.workflowName]) { continue }
         $key = '{0}|{1}' -f $check.workflowName, $check.name
         # ConvertFrom-Json already turns ISO timestamps into DateTime values.

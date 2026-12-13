@@ -44,6 +44,15 @@ $failure = New-Check 'Build & Test' 'CI' 'COMPLETED' 'FAILURE' -RunId 1000000000
 $failed = @(Select-CurrentCheck @($oldGate, $other, $detect, $failure, $status))
 Assert-Equal @(Get-CheckDenial $failed -ForAutoMerge) @('Lint: state=FAILURE', 'Build & Test: state=FAILURE') 'Other workflows and current failures still block'
 
+# A delayed draft runs in a separate concurrency group and skips validation.
+$lateDraft = New-Check 'Detect Changes' 'CI' 'COMPLETED' 'SKIPPED' -RunId 10000000001
+$draftBuild = New-Check 'Build & Test' 'CI' 'COMPLETED' 'SKIPPED' -RunId 10000000001
+$withDraft = @(Select-CurrentCheck @($draftBuild, $detect, $failure, $lateDraft))
+Assert-Equal @(Get-CheckDenial $withDraft -ForAutoMerge) @('Build & Test: state=FAILURE') 'A delayed draft cannot hide a validation failure'
+$disarm = New-Check 'Disarm auto-merge' 'CI' 'COMPLETED' 'FAILURE' -RunId 10000000001
+$both = @(Select-CurrentCheck @($failure, $lateDraft, $disarm))
+Assert-Equal @(Get-CheckDenial $both) @('Build & Test: state=FAILURE', 'Disarm auto-merge: state=FAILURE') 'Independent draft work cannot replace validation'
+
 $retry = New-Check 'Build & Test' 'CI' 'QUEUED' -StartedAt $null -RunId 10000000000
 $unknown = New-Check 'External' 'CI' 'COMPLETED' 'FAILURE'
 $retried = @(Select-CurrentCheck @($retry, $unknown, $failure))

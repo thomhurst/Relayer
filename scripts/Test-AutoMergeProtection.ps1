@@ -80,7 +80,10 @@ $oldPass = New-Check 'CI Passed' 'COMPLETED' 'SUCCESS' '2026-01-01T00:00:00Z'
 $oldPass | Add-Member detailsUrl 'https://github.com/owner/repo/actions/runs/41/job/100'
 $newRun = New-Check 'Detect Changes' 'COMPLETED' 'SUCCESS' '2026-01-01T00:01:00Z'
 $newRun | Add-Member detailsUrl 'https://github.com/owner/repo/actions/runs/42/job/101'
+$lateDraft = New-Check 'Detect Changes' 'COMPLETED' 'SKIPPED' '2026-01-01T00:02:00Z'
+$lateDraft | Add-Member detailsUrl 'https://github.com/owner/repo/actions/runs/43/job/102'
 foreach ($case in @(
+    @{ state = 'CLEAN'; checks = @($oldPass, $lateDraft); safe = $true },
     @{ state = 'CLEAN'; checks = @($oldPass, $newRun); safe = $false },
     @{ state = 'BLOCKED'; checks = @(); safe = $true },
     @{ state = 'CLEAN'; checks = @($passed); safe = $true },
@@ -169,7 +172,12 @@ function gh {
         }
         $job = @{ __typename = 'CheckRun'; workflowName = 'CI'; name = 'Detect Changes'; status = 'COMPLETED'
             conclusion = 'SUCCESS'; detailsUrl = "https://github.com/owner/repo/actions/runs/$id/job/100" }
-        return (@{ isDraft = $script:AutoMergeTestState.draft; headRefOid = 'abc'; statusCheckRollup = @($job) } | ConvertTo-Json -Depth 4 -Compress)
+        $jobs = @($job)
+        if ($id -eq 42) {
+            $jobs += @{ __typename = 'CheckRun'; workflowName = 'CI'; name = 'Detect Changes'; status = 'COMPLETED'
+                conclusion = 'SKIPPED'; detailsUrl = 'https://github.com/owner/repo/actions/runs/43/job/101' }
+        }
+        return (@{ isDraft = $script:AutoMergeTestState.draft; headRefOid = 'abc'; statusCheckRollup = $jobs } | ConvertTo-Json -Depth 4 -Compress)
     }
     if ($command -like 'pr view*isDraft,headRefOid*') { return (@{ isDraft = $script:AutoMergeTestState.draft; headRefOid = 'abc' } | ConvertTo-Json -Compress) }
     if ($command -like 'pr view*headRefOid*') { return 'abc' }
