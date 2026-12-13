@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using Dekaf;
@@ -11,9 +12,8 @@ namespace Relayer.Kafka;
 internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
 {
     private readonly IKafkaProducer<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?> _producer;
-    private readonly FrozenDictionary<string, SendTracing?> _endpoints;
+    private readonly FrozenDictionary<string, SendEndpoint> _endpoints;
     private readonly KafkaSendPool _operations = new();
-    private readonly FrozenDictionary<string, ITopicProducer<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>> _topics;
     private readonly KafkaTransportOptions? _options;
     private readonly MessageTracing? _tracing;
     private readonly ILoggerFactory? _loggerFactory;
@@ -42,22 +42,19 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
         _tracing = tracing;
         _loggerFactory = loggerFactory;
         _producer = producer;
-        var endpoints = new Dictionary<string, SendTracing?>(StringComparer.Ordinal);
+        var endpoints = new Dictionary<string, SendEndpoint>(StringComparer.Ordinal);
 
         foreach (var destination in destinations)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(destination);
-            endpoints.TryAdd(destination, tracing is null ? null : new(tracing,
-                new()
-                {
-                    System = "kafka",
-                    Destination = destination
-                }, SendCoreAsync, SendBatchCoreAsync,
-                loggerFactory?.CreateLogger<KafkaProducerTransport>()));
+
+            if (!endpoints.ContainsKey(destination))
+            {
+                endpoints.Add(destination, new SendEndpoint(this, destination));
+            }
         }
 
         _endpoints = endpoints.ToFrozenDictionary(StringComparer.Ordinal);
-        _topics = endpoints.Keys.ToFrozenDictionary(static topic => topic, topic => producer.ForTopic(topic), StringComparer.Ordinal);
 
         if (failureCopyProducer is not null)
         {
@@ -104,13 +101,65 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
 
     public SendTracing? GetSendTracing(string destination)
     {
-        return Endpoint(destination);
+        return Endpoint(destination).Tracing;
     }
 
-    private SendTracing? Endpoint(string destination)
+    private SendEndpoint Endpoint(string destination)
     {
-        return _endpoints.TryGetValue(destination, out var tracing) ? tracing
+        return _endpoints.TryGetValue(destination, out var endpoint) ? endpoint
                 : throw new InvalidOperationException($"Kafka transport '{Name}': undeclared topic '{destination}'. Declare a send route first.");
+    }
+
+    // Bind tracing callbacks once so even calls through a cached SendTracing reuse the topic.
+    private sealed class SendEndpoint
+    {
+        private readonly KafkaProducerTransport _transport;
+
+        internal ITopicProducer<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?> Topic
+        {
+            get;
+        }
+
+        internal SendTracing? Tracing
+        {
+            get;
+        }
+
+        internal SendEndpoint(KafkaProducerTransport transport, string destination)
+        {
+            _transport = transport;
+            Topic = transport._producer.ForTopic(destination);
+
+            if (transport._tracing is { } tracing)
+            {
+                Tracing = new(tracing, new()
+                {
+                    System = "kafka",
+                    Destination = destination
+                },
+                    SendCoreAsync, SendBatchCoreAsync, transport._loggerFactory?.CreateLogger<KafkaProducerTransport>());
+            }
+        }
+
+        internal ValueTask SendAsync(OutgoingMessage message, CancellationToken token)
+        {
+            return Tracing is null ? SendCoreAsync(message, token) : Tracing.SendAsync(message, token);
+        }
+
+        internal ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken token)
+        {
+            return Tracing is null ? SendBatchCoreAsync(messages, token) : Tracing.SendBatchAsync(messages, token);
+        }
+
+        private ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken token)
+        {
+            return _transport.SendCoreAsync(this, message, token);
+        }
+
+        private ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken token)
+        {
+            return _transport.SendBatchCoreAsync(this, messages, token);
+        }
     }
 
     public ValueTask<TopologyReport> ApplyTopologyAsync(TopologyMode mode, CancellationToken cancellationToken)
@@ -120,14 +169,15 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
 
     public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
     {
-        return Endpoint(message.Destination) is { } tracing ? tracing.SendAsync(message, cancellationToken) : SendCoreAsync(message, cancellationToken);
+        return Endpoint(message.Destination).SendAsync(message, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    private async ValueTask SendCoreAsync(SendEndpoint endpoint, OutgoingMessage message, CancellationToken cancellationToken)
     {
-        var tracing = Validate(message, cancellationToken);
+        Validate(message, cancellationToken);
+        var tracing = endpoint.Tracing;
         var operation = _operations.Rent(1);
 
         try
@@ -148,7 +198,7 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
                 }
                 else if (state.Tombstone)
                 {
-                    await _topics[message.Destination].ProduceAsync(state.Key, null, state.Headers, cancellationToken).ConfigureAwait(false);
+                    await endpoint.Topic.ProduceAsync(state.Key, null, state.Headers, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -172,7 +222,8 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
     {
         if (messages.IsEmpty)
         {
-            return SendBatchCoreAsync(messages, cancellationToken);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return cancellationToken.IsCancellationRequested ? ValueTask.FromCanceled(cancellationToken) : default;
         }
 
         var destination = messages.Span[0].Destination;
@@ -185,24 +236,24 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
             }
         }
 
-        return Endpoint(destination) is { } tracing ? tracing.SendBatchAsync(messages, cancellationToken) : SendBatchCoreAsync(messages, cancellationToken);
+        return Endpoint(destination).SendBatchAsync(messages, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendBatchCoreAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+    private async ValueTask SendBatchCoreAsync(SendEndpoint endpoint, ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
 
-        for (var i = 0; i < messages.Length; i++)
-        {
-            Validate(messages.Span[i], cancellationToken);
-        }
-
         if (messages.IsEmpty)
         {
             return;
+        }
+
+        for (var i = 0; i < messages.Length; i++)
+        {
+            Validate(messages.Span[i], cancellationToken);
         }
 
         var operation = _operations.Rent(messages.Length);
@@ -222,11 +273,11 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
             // before returning borrowed storage, including after cancellation or failure.
             if (needsIndividualSends)
             {
-                await SendIndividualBatchAsync(messages, operation, cancellationToken).ConfigureAwait(false);
+                await SendIndividualBatchAsync(endpoint, messages, operation, cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                var tracing = Endpoint(messages.Span[0].Destination);
+                var tracing = endpoint.Tracing;
                 cancellationToken.ThrowIfCancellationRequested();
 
                 tracing?.RecordNativeSend(messages.Length);
@@ -252,10 +303,10 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendIndividualBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, KafkaSendOperation operation, CancellationToken token)
+    private async ValueTask SendIndividualBatchAsync(SendEndpoint endpoint, ReadOnlyMemory<OutgoingMessage> messages, KafkaSendOperation operation, CancellationToken token)
     {
         operation.EnsurePending(messages.Length);
-        var tracing = Endpoint(messages.Span[0].Destination);
+        var tracing = endpoint.Tracing;
         var count = 0;
         System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
 
@@ -268,7 +319,7 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
                 token.ThrowIfCancellationRequested();
 
                 tracing?.RecordNativeSend();
-                operation.Pending[count] = ProduceAsync(message, state, token);
+                operation.Pending[count] = ProduceAsync(endpoint, message, state, token);
             }
         }
         catch (Exception error)
@@ -291,9 +342,9 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
         failure?.Throw();
     }
 
-    private ValueTask<RecordMetadata> ProduceAsync(OutgoingMessage message, KafkaSendState state, CancellationToken token)
+    private ValueTask<RecordMetadata> ProduceAsync(SendEndpoint endpoint, OutgoingMessage message, KafkaSendState state, CancellationToken token)
     {
-        var duration = Endpoint(message.Destination)?.StartNativeSend() ?? default;
+        var duration = endpoint.Tracing?.StartNativeSend() ?? default;
 
         try
         {
@@ -301,7 +352,7 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
             var pending = state.Record is { } record
                 ? _producer.ProduceAsync(record, token)
                 : state.Tombstone
-                ? _topics[message.Destination].ProduceAsync(state.Key, null, state.Headers, token)
+                ? endpoint.Topic.ProduceAsync(state.Key, null, state.Headers, token)
                 : _producer.ProduceAsync(message.Destination, state.Key, (message.Body, state.Headers), token);
             return duration.IsEnabled ? state.TrackSend(pending, duration) : pending;
         }
@@ -316,29 +367,73 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendMixedBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
     {
-        for (var i = 0; i < messages.Length; i++)
-        {
-            Validate(messages.Span[i], cancellationToken);
-        }
+        var pool = ArrayPool<(SendEndpoint Endpoint, ValueTask Pending)>.Shared;
+        var sends = pool.Rent(messages.Length);
 
-        for (var i = 0; i < messages.Length; i++)
+        try
         {
-            await SendAsync(messages.Span[i], cancellationToken).ConfigureAwait(false);
+            // Resolve the whole batch before the first send. Each topic keeps its own tracing scope.
+            for (var i = 0; i < messages.Length; i++)
+            {
+                var message = messages.Span[i];
+                Validate(message, cancellationToken);
+                sends[i].Endpoint = Endpoint(message.Destination);
+            }
+
+            var count = 0;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+
+            try
+            {
+                for (var i = 0; i < messages.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var pending = sends[i].Endpoint.SendAsync(messages.Span[i], cancellationToken);
+
+                    if (pending.IsCompleted)
+                    {
+                        await pending.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        sends[count++].Pending = pending;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                try
+                {
+                    await sends[i].Pending.ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    failure ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+                }
+            }
+
+            failure?.Throw();
+        }
+        finally
+        {
+            pool.Return(sends, clearArray: true);
         }
     }
 
-    private SendTracing? Validate(OutgoingMessage message, CancellationToken cancellationToken)
+    private void Validate(OutgoingMessage message, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        var tracing = Endpoint(message.Destination);
 
         if (message.DeliverAt is not null)
         {
             throw new NotSupportedException("Kafka has no native scheduled send. Use a durable scheduler before dispatch.");
         }
-
-        return tracing;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)

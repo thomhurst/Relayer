@@ -24,18 +24,23 @@ public class KafkaSendTests
         await Assert.That(() => outgoing.ValidateForOutbox()).Throws<InvalidOperationException>().WithMessageContaining("Native configurators");
         var buffered = new SendOptions();
         outgoing.CopyNativeOptionsTo(buffered);
+        state.Clear();
         state.Prepare(new("orders", default, options: buffered));
         await Assert.That(state.Record!.Partition).IsEqualTo(2);
         buffered.Reset();
+        state.Clear();
         state.Prepare(new("orders", default, options: buffered));
         await Assert.That(state.Record).IsNull();
+        state.Clear();
         state.Prepare(new("orders", default));
         await Assert.That(state.Record).IsNull();
         await Assert.That(state.Headers.Count).IsEqualTo(0);
         var invalid = new SendOptions().KafkaRecord(static record => record with { Topic = "other" });
+        state.Clear();
         await Assert.That(() => state.Prepare(new("orders", default, options: invalid)))
             .Throws<InvalidOperationException>().WithMessageContaining("destination topic");
         var nullRecord = new SendOptions().KafkaRecord(static _ => null!);
+        state.Clear();
         await Assert.That(() => state.Prepare(new("orders", default, options: nullRecord)))
             .Throws<InvalidOperationException>().WithMessageContaining("returned null");
     }
@@ -153,6 +158,7 @@ public class KafkaSendTests
         await Assert.That(state.Headers[0].Value.Equals(bytes.AsMemory())).IsTrue();
         await Assert.That(state.Headers.GetFirstAsString("text")).IsEqualTo("héllo");
         await Assert.That(state.Headers.GetFirstAsString("custom")).IsEqualTo("yes");
+        state.Clear();
         state.Prepare(new("orders", bytes, orderingKey: new WireString("customer-1")));
         await Assert.That(state.Key!.Value.ToString()).IsEqualTo("customer-1");
         await Assert.That(state.Headers.Count).IsEqualTo(0);
@@ -221,11 +227,13 @@ public class KafkaSendTests
             throw new InvalidOperationException("callback failure");
         });
         await Assert.That(() => state.Prepare(new("orders", default, options: options))).Throws<InvalidOperationException>();
+        state.Clear();
         state.Prepare(new("orders", default));
         await Assert.That(state.Headers.Count).IsEqualTo(0);
         var mismatch = new SendOptions().ConfigureNative<StringBuilder>(static _ =>
         {
         });
+        state.Clear();
         await Assert.That(() => state.Prepare(new("orders", default, options: mismatch)))
             .Throws<InvalidOperationException>().WithMessageContaining("native outgoing type");
     }

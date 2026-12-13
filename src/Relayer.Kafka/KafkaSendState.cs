@@ -62,7 +62,7 @@ internal sealed class KafkaSendState
 
     internal void Prepare(OutgoingMessage outgoing)
     {
-        Clear();
+        // Fresh or cleared on pool return, including after a failed callback.
         var size = 0;
 
         foreach (var header in outgoing.Headers.Span)
@@ -78,11 +78,13 @@ internal sealed class KafkaSendState
             _utf8 = new byte[Math.Max(size, 256)];
         }
 
+        var removeMarker = outgoing.HasNativeConfigurators;
         var position = 0;
         Key = outgoing.OrderingKey;
 
         foreach (var header in outgoing.Headers.Span)
         {
+            removeMarker |= header.Key == TombstoneHeader;
             _headers.Add(new Header(header.Key, Encode(header.Value, ref position)));
         }
 
@@ -118,7 +120,11 @@ internal sealed class KafkaSendState
         }
 
         // Legacy private markers are never trusted, including ones supplied by native callbacks.
-        _headers.Remove(TombstoneHeader);
+        if (removeMarker)
+        {
+            _headers.Remove(TombstoneHeader);
+        }
+
         Tombstone = outgoing.IsTombstone;
     }
 
@@ -163,6 +169,12 @@ internal sealed class KafkaSendState
     internal void Clear()
     {
         _headers.Clear();
+
+        if (_utf8.Length > 4096)
+        {
+            _utf8 = [];
+        }
+
         Key = null;
         Record = null;
         Tombstone = false;
