@@ -715,7 +715,103 @@ public class RabbitMqSendTests
             bodies.Add(received.Body.Span[0]);
         }
 
-        await Assert.That(bodies.Contains(4)).IsTrue();
+        await Assert.That(bodies.Count(value => value == 4)).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task Late_publish_after_channel_close_waits_for_native_recovery()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        await using var readerConnection = await factory.CreateConnectionAsync(token);
+        await using var reader = await readerConnection.CreateChannelAsync(cancellationToken: token);
+        await reader.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
+        await using var connection = await factory.CreateConnectionAsync(token);
+        var publisher = new RabbitMqPublisher(await connection.CreateChannelAsync(new(true, true), token));
+        var publishers = Channel.CreateBounded<RabbitMqPublisher>(1);
+        await publishers.Writer.WriteAsync(publisher, token);
+        await using var transport = new RabbitMqNativeTransport("rabbit", new()
+        {
+            ConnectionFactory = factory
+        }, ["orders", "absent:key"]);
+        var pool = new RabbitMqSendPool();
+        var acknowledged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serializing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var closed = new ManualResetEventSlim();
+        using var late = new LateBody(serializing, closed, token);
+        var shutdown = new TaskCompletionSource<ShutdownEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Hold the receive loop on the first ack until the third publish passes the session's
+        // open check. The missing exchange then closes the channel before the body is copied.
+        publisher.Channel.BasicAcksAsync += (_, _) =>
+        {
+            acknowledged.TrySetResult();
+            return serializing.Task.WaitAsync(token);
+        };
+        publisher.Channel.ChannelShutdownAsync += (_, _) =>
+        {
+            closed.Set();
+            return Task.CompletedTask;
+        };
+        connection.ConnectionShutdownAsync += (_, reason) =>
+        {
+            shutdown.TrySetResult(reason);
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            var first = publisher.Channel.BasicPublishAsync("", "orders", true, new BasicProperties(), new byte[] { 1 }, token);
+            await acknowledged.Task.WaitAsync(token);
+            await Assert.That(async () => await Send(new("absent:key", new byte[] { 2 }),
+                new("orders", late.Body))).Throws<OperationInterruptedException>();
+            await first;
+            var reason = await shutdown.Task.WaitAsync(token);
+            await Assert.That(reason.ReplyCode).IsEqualTo(Constants.ChannelError);
+
+            await Send(new OutgoingMessage("orders", new byte[] { 4 }));
+            await Assert.That((await reader.BasicGetAsync("orders", true, token))!.Body.Span[0]).IsEqualTo((byte)1);
+            await Assert.That((await reader.BasicGetAsync("orders", true, token))!.Body.Span[0]).IsEqualTo((byte)4);
+            await Assert.That(await reader.BasicGetAsync("orders", true, token)).IsNull();
+        }
+        finally
+        {
+            await publisher.Channel.DisposeAsync();
+        }
+
+        ValueTask Send(params OutgoingMessage[] batch)
+        {
+            return pool.Rent().StartBatch(transport, batch, connection, publishers, token, traceMessages: false);
+        }
+    }
+
+    private sealed class LateBody(TaskCompletionSource serializing, ManualResetEventSlim closed, CancellationToken token)
+        : System.Buffers.MemoryManager<byte>
+    {
+        private readonly byte[] _bytes = [3];
+
+        internal ReadOnlyMemory<byte> Body => CreateMemory(1);
+
+        public override Span<byte> GetSpan()
+        {
+            serializing.TrySetResult();
+            closed.Wait(token);
+            return _bytes;
+        }
+
+        public override System.Buffers.MemoryHandle Pin(int elementIndex = 0)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
     }
 
     private static string Header(BasicGetResult message, string name)
