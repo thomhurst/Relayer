@@ -1,19 +1,18 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
-using Npgsql;
 
 namespace Relayer.Outbox.PostgreSql;
 
-// One operation per scoped store. Native task/command allocations stay in Npgsql;
+// One operation per scoped store. Native task allocations stay in Npgsql;
 // asynchronous result conversion reuses this source rather than allocating an async state machine per row.
 internal sealed class ScalarOperation<T>(Func<object?, T> convert) : IValueTaskSource<T>
 {
     private ManualResetValueTaskSourceCore<T> _source;
     private ConfiguredTaskAwaitable<object?>.ConfiguredTaskAwaiter _pending;
-    private NpgsqlCommand? _command;
+    private DispatchCommand? _command;
     private Action? _continuation;
 
-    internal ValueTask<T> Start(NpgsqlCommand command, CancellationToken cancellationToken)
+    internal ValueTask<T> Start(DispatchCommand command, CancellationToken cancellationToken)
     {
         if (_command is not null)
         {
@@ -25,7 +24,7 @@ internal sealed class ScalarOperation<T>(Func<object?, T> convert) : IValueTaskS
 
         try
         {
-            _pending = command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false).GetAwaiter();
+            _pending = command.Native.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false).GetAwaiter();
 
             if (_pending.IsCompleted)
             {

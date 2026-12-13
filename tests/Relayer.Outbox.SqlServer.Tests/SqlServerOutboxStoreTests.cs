@@ -11,6 +11,50 @@ namespace Relayer.Outbox.SqlServer.Tests;
 public sealed class SqlServerOutboxStoreTests(SqlServerFixture database)
 {
     [Test]
+    public async Task Dispatch_rebinds_after_failure_and_rollback_with_different_batch_sizes()
+    {
+        var data = new StoreData(database);
+        await data.Create();
+        var store = data.Store();
+        var sql = store.CreateDispatchClaimSql(TimeSpan.FromMinutes(1));
+        var now = DateTimeOffset.UtcNow;
+        OutboxClaim[] claims = [new(Guid.CreateVersion7(), Guid.NewGuid()), new(Guid.CreateVersion7(), Guid.NewGuid())];
+        var results = new bool[2];
+
+        foreach (var claim in claims)
+        {
+            await data.Insert(claim.MessageId, now);
+        }
+
+        foreach (var size in new[] { 2, 1, 2 })
+        {
+            await using var connection = new SqlConnection(database.ConnectionString);
+            await connection.OpenAsync();
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            store.UseDispatchTransaction(connection, transaction);
+            Array.Reverse(claims);
+            claims[0] = new(claims[0].MessageId, Guid.NewGuid());
+            var batch = claims.AsMemory(0, size);
+            await store.ClaimBatchAsync(batch, results.AsMemory(0, size), sql, default);
+            await Assert.That(results.Take(size).All(static value => value)).IsTrue();
+            await Assert.That(await store.GetPendingCountAsync(now, default)).IsEqualTo(2L - size);
+
+            var stale = batch.ToArray();
+            stale[0] = new(stale[0].MessageId, Guid.NewGuid());
+            await Assert.That(await store.CompleteBatchAsync(stale, default)).IsEqualTo(size - 1L);
+            await Assert.That(await store.CompleteBatchAsync(batch, default)).IsEqualTo(1L);
+            await Assert.That(await store.CompleteBatchAsync(batch, default)).IsEqualTo(0L);
+            await transaction.RollbackAsync();
+            await connection.CloseAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await store.ClaimBatchAsync(batch, results.AsMemory(0, size), sql, default));
+        }
+
+        store.UseDispatchTransaction(null, null);
+        await Assert.That(await store.GetPendingCountAsync(now, default)).IsEqualTo(2L);
+    }
+
+    [Test]
     public async Task Binary_ids_use_uuid_order_instead_of_uniqueidentifier_order_and_preserve_payloads()
     {
         var data = new StoreData(database, new()

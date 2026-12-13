@@ -7,10 +7,9 @@ namespace Relayer.Outbox.PostgreSql;
 
 internal sealed class PostgreSqlOrderedLane : IDisposable
 {
-    private readonly NpgsqlDataSource _source;
     private readonly PostgreSqlOutboxStore _reader;
-    private readonly string _read;
-    private readonly string _ready;
+    private readonly NpgsqlCommand _read;
+    private readonly NpgsqlCommand _ready;
     private readonly List<int> _assigned = [];
     private readonly NpgsqlCommand _claim;
     private readonly NpgsqlCommand _complete;
@@ -21,14 +20,16 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
 
     internal PostgreSqlOrderedLane(NpgsqlDataSource source, PostgreSqlOutboxOptions options, TimeSpan duration)
     {
-        _source = source;
         _reader = new(source, options);
         var table = PostgreSqlOutboxSchema.QuoteIdentifier(options.Schema ?? "public") + "." +
             PostgreSqlOutboxSchema.QuoteIdentifier(options.TablePrefix + "outbox");
         // Read scheduled and claimed heads too. Parked keys are excluded without parking the rest of the lane.
-        _read = $"SELECT id, transport, message_type, destination, body, headers, ordering_key, deliver_at, created_at, lane, attempts, last_error, tenant_id, seq FROM {table} AS pending WHERE lane = @lane AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = @lane AND parked.status = 'parked' AND parked.ordering_key = pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq LIMIT @limit";
+        _read = new($"SELECT id, transport, message_type, destination, body, headers, ordering_key, deliver_at, created_at, lane, attempts, last_error, tenant_id, seq FROM {table} AS pending WHERE lane = @lane AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = @lane AND parked.status = 'parked' AND parked.ordering_key = pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq LIMIT @limit");
+        _read.Parameters.Add(new NpgsqlParameter<int>("lane", NpgsqlDbType.Integer));
+        _read.Parameters.Add(new NpgsqlParameter<int>("limit", NpgsqlDbType.Integer));
         // Probe only each assigned lane's first non-parked head. Re-read under the lease lock before sending.
-        _ready = $"SELECT requested.lane FROM unnest(@lanes) AS requested(lane) CROSS JOIN LATERAL (SELECT deliver_at, claim_expires_at FROM {table} AS pending WHERE pending.lane = requested.lane AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = requested.lane AND parked.status = 'parked' AND parked.ordering_key = pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq LIMIT 1) AS head WHERE (head.deliver_at IS NULL OR head.deliver_at <= clock_timestamp()) AND (head.claim_expires_at IS NULL OR head.claim_expires_at <= clock_timestamp())";
+        _ready = source.CreateCommand($"SELECT requested.lane FROM unnest(@lanes) AS requested(lane) CROSS JOIN LATERAL (SELECT deliver_at, claim_expires_at FROM {table} AS pending WHERE pending.lane = requested.lane AND status = 'pending' AND NOT EXISTS (SELECT 1 FROM {table} AS parked WHERE parked.lane = requested.lane AND parked.status = 'parked' AND parked.ordering_key = pending.ordering_key AND parked.seq < pending.seq) ORDER BY seq LIMIT 1) AS head WHERE (head.deliver_at IS NULL OR head.deliver_at <= clock_timestamp()) AND (head.claim_expires_at IS NULL OR head.claim_expires_at <= clock_timestamp())");
+        _ready.Parameters.Add(new NpgsqlParameter<List<int>>("lanes", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _assigned });
         var fenced = "id = @id AND claim_token = @token AND claim_expires_at > clock_timestamp()";
         _claim = CreateMutation($"UPDATE {table} SET claim_token = @token, claim_expires_at = clock_timestamp() + @duration WHERE id = @id AND status = 'pending' AND (deliver_at IS NULL OR deliver_at <= clock_timestamp()) AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())");
         _claim.Parameters.Add(new NpgsqlParameter<TimeSpan>("duration", NpgsqlDbType.Interval) { TypedValue = PostgreSqlInterval.RoundLeaseUp(duration) });
@@ -77,9 +78,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
             return;
         }
 
-        using var command = _source.CreateCommand(_ready);
-        command.Parameters.Add(new NpgsqlParameter<List<int>>("lanes", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _assigned });
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var reader = await _ready.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -92,10 +91,20 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
     internal async ValueTask<int> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         int lane, Memory<OutboxRecord> rows, CancellationToken cancellationToken)
     {
-        using var command = new NpgsqlCommand(_read, connection, transaction);
-        command.Parameters.AddWithValue("lane", lane);
-        command.Parameters.AddWithValue("limit", rows.Length);
-        return await _reader.ReadRowsAsync(command, rows, cancellationToken, includeOrderedSequence: true).ConfigureAwait(false);
+        ((NpgsqlParameter<int>)_read.Parameters[0]).TypedValue = lane;
+        ((NpgsqlParameter<int>)_read.Parameters[1]).TypedValue = rows.Length;
+        _read.Connection = connection;
+        _read.Transaction = transaction;
+
+        try
+        {
+            return await _reader.ReadRowsAsync(_read, rows, cancellationToken, includeOrderedSequence: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _read.Transaction = null;
+            _read.Connection = null;
+        }
     }
 
     internal ValueTask<bool> ClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -177,6 +186,8 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
 
     public void Dispose()
     {
+        _ready.Dispose();
+        _read.Dispose();
         _claim.Dispose();
         _complete.Dispose();
         _retry.Dispose();

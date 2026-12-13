@@ -45,6 +45,10 @@ public sealed class SqlServerOutboxStore : IOutboxStore
     private readonly object _expires = default(DateTimeOffset);
     private readonly object _lane = 0;
     private readonly object _limit = 0;
+    private readonly object _countLimit = 0L;
+    private readonly object _attempts = 0;
+    private readonly Dictionary<string, DispatchCommand> _commands = new(ReferenceEqualityComparer.Instance);
+    private SqlBatch? _batch;
     private readonly List<RowBuffer> _rows = [];
     private readonly List<ClaimBuffer> _batchClaims = [];
 
@@ -148,27 +152,27 @@ public sealed class SqlServerOutboxStore : IOutboxStore
 
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        using var command = new SqlCommand(_read, connection, _dispatchTransaction);
+        using var command = Bind(_read, connection);
         Unsafe.Unbox<DateTimeOffset>(_now) = request.Now.ToUniversalTime();
         Unsafe.Unbox<int>(_lane) = request.Lane.GetValueOrDefault();
         Unsafe.Unbox<int>(_limit) = destination.Length;
-        Add(command, "@now", SqlDbType.DateTimeOffset, _now);
-        Add(command, "@lane", SqlDbType.Int, request.Lane.HasValue ? _lane : null);
+        command.Set("@now", SqlDbType.DateTimeOffset, _now);
+        command.Set("@lane", SqlDbType.Int, request.Lane.HasValue ? _lane : null);
 
         if (request.AfterId is { } after)
         {
             after.TryWriteBytes(_id, bigEndian: true, out _);
         }
 
-        Add(command, "@after", SqlDbType.Binary, request.AfterId.HasValue ? _id : null, 16);
-        Add(command, "@limit", SqlDbType.Int, _limit);
+        command.Set("@after", SqlDbType.Binary, request.AfterId.HasValue ? _id : null, 16);
+        command.Set("@limit", SqlDbType.Int, _limit);
 
         if (ownedConnection is not null)
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var reader = await command.Native.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await ReadRowsAsync(reader, destination, false, cancellationToken).ConfigureAwait(false);
     }
 
@@ -355,26 +359,27 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         claim.Token.TryWriteBytes(_token, bigEndian: true, out _);
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        using var command = new SqlCommand(sql, connection, _dispatchTransaction);
-        Add(command, "@id", SqlDbType.Binary, _id, 16);
-        Add(command, "@token", SqlDbType.Binary, _token, 16);
+        using var command = Bind(sql, connection, dispatchClaim: now is null && error is null);
+        command.Set("@id", SqlDbType.Binary, _id, 16);
+        command.Set("@token", SqlDbType.Binary, _token, 16);
 
         if (now.HasValue)
         {
             Unsafe.Unbox<DateTimeOffset>(_now) = now.Value.ToUniversalTime();
-            Add(command, "@now", SqlDbType.DateTimeOffset, _now);
+            command.Set("@now", SqlDbType.DateTimeOffset, _now);
         }
 
         if (expiresAt.HasValue)
         {
             Unsafe.Unbox<DateTimeOffset>(_expires) = expiresAt.Value.ToUniversalTime();
-            Add(command, "@expires", SqlDbType.DateTimeOffset, _expires);
+            command.Set("@expires", SqlDbType.DateTimeOffset, _expires);
         }
 
         if (error is not null)
         {
-            Add(command, "@error", SqlDbType.NVarChar, error, -1);
-            Add(command, "@maxAttempts", SqlDbType.Int, failureLimit ?? _failureLimit);
+            command.Set("@error", SqlDbType.NVarChar, error, -1);
+            Unsafe.Unbox<int>(_attempts) = failureLimit ?? _failureLimit;
+            command.Set("@maxAttempts", SqlDbType.Int, _attempts);
         }
 
         if (ownedConnection is not null)
@@ -384,7 +389,7 @@ public sealed class SqlServerOutboxStore : IOutboxStore
 
         try
         {
-            return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+            return await command.Native.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
         }
         // SqlClient can report an attention acknowledgement after a blocked mutation as two synthetic errors.
         // Preserve cancellation without masking numbered database errors or matching localized messages.
@@ -417,29 +422,41 @@ public sealed class SqlServerOutboxStore : IOutboxStore
 
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        await using var batch = new SqlBatch(connection, _dispatchTransaction);
-        PrepareBatch(batch, claims.Span, claimSql);
+        var batch = _batch ??= new();
 
-        if (ownedConnection is not null)
+        try
         {
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            PrepareBatch(batch, claims.Span, claimSql);
+
+            if (ownedConnection is not null)
+            {
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            batch.Connection = connection;
+            batch.Transaction = _dispatchTransaction;
+            await using var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+            for (var i = 0; i < claims.Length; i++)
+            {
+                if (i != 0 && !await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidDataException("SQL Server did not return every batched claim result.");
+                }
+
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidDataException("SQL Server returned an empty batched claim result.");
+                }
+
+                claimed.Span[i] = reader.GetBoolean(0);
+            }
         }
-
-        await using var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-
-        for (var i = 0; i < claims.Length; i++)
+        finally
         {
-            if (i != 0 && !await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
-            {
-                throw new InvalidDataException("SQL Server did not return every batched claim result.");
-            }
-
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                throw new InvalidDataException("SQL Server returned an empty batched claim result.");
-            }
-
-            claimed.Span[i] = reader.GetBoolean(0);
+            batch.Transaction = null;
+            batch.Connection = null;
+            batch.BatchCommands.Clear();
         }
     }
 
@@ -457,39 +474,51 @@ public sealed class SqlServerOutboxStore : IOutboxStore
 
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        await using var batch = new SqlBatch(connection, _dispatchTransaction);
-        PrepareBatch(batch, claims.Span, _batchComplete);
+        var batch = _batch ??= new();
 
-        if (ownedConnection is not null)
+        try
         {
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            PrepareBatch(batch, claims.Span, _batchComplete);
+
+            if (ownedConnection is not null)
+            {
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            batch.Connection = connection;
+            batch.Transaction = _dispatchTransaction;
+            await using var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            long completed = 0;
+
+            for (var i = 0; i < claims.Length; i++)
+            {
+                if (i != 0 && !await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidDataException("SQL Server did not return every batched completion result.");
+                }
+
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidDataException("SQL Server returned an empty batched completion result.");
+                }
+
+                var outcome = reader.GetInt64(0);
+                completed += outcome;
+
+                if (settled is not null && outcome == 1)
+                {
+                    settled.Add(claims.Span[i].MessageId);
+                }
+            }
+
+            return completed;
         }
-
-        await using var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        long completed = 0;
-
-        for (var i = 0; i < claims.Length; i++)
+        finally
         {
-            if (i != 0 && !await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
-            {
-                throw new InvalidDataException("SQL Server did not return every batched completion result.");
-            }
-
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                throw new InvalidDataException("SQL Server returned an empty batched completion result.");
-            }
-
-            var outcome = reader.GetInt64(0);
-            completed += outcome;
-
-            if (settled is not null && outcome == 1)
-            {
-                settled.Add(claims.Span[i].MessageId);
-            }
+            batch.Transaction = null;
+            batch.Connection = null;
+            batch.BatchCommands.Clear();
         }
-
-        return completed;
     }
 
     private void PrepareBatch(SqlBatch batch, ReadOnlySpan<OutboxClaim> claims, string sql)
@@ -500,17 +529,14 @@ public sealed class SqlServerOutboxStore : IOutboxStore
 
             if (_batchClaims.Count == i)
             {
-                _batchClaims.Add(new());
+                _batchClaims.Add(new(sql));
             }
 
             var slot = _batchClaims[i];
             claims[i].MessageId.TryWriteBytes(slot.Id, bigEndian: true, out _);
             claims[i].Token.TryWriteBytes(slot.Token, bigEndian: true, out _);
-            var command = new SqlBatchCommand(sql);
-            command.Parameters.Add(new SqlParameter("@id", SqlDbType.Binary, 16) { Value = slot.Id });
-            command.Parameters.Add(new SqlParameter("@token", SqlDbType.Binary, 16) { Value = slot.Token });
-
-            batch.BatchCommands.Add(command);
+            slot.Command.CommandText = sql;
+            batch.BatchCommands.Add(slot.Command);
         }
     }
 
@@ -518,6 +544,14 @@ public sealed class SqlServerOutboxStore : IOutboxStore
     {
         internal readonly byte[] Id = new byte[16];
         internal readonly byte[] Token = new byte[16];
+        internal readonly SqlBatchCommand Command;
+
+        internal ClaimBuffer(string sql)
+        {
+            Command = new(sql);
+            Command.Parameters.Add(new SqlParameter("@id", SqlDbType.Binary, 16) { Value = Id });
+            Command.Parameters.Add(new SqlParameter("@token", SqlDbType.Binary, 16) { Value = Token });
+        }
     }
 
     /// <inheritdoc />
@@ -528,16 +562,16 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         CheckOperation(cancellationToken);
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        using var command = new SqlCommand(_count, connection, _dispatchTransaction);
+        using var command = Bind(_count, connection);
         Unsafe.Unbox<DateTimeOffset>(_now) = now.ToUniversalTime();
-        Add(command, "@now", SqlDbType.DateTimeOffset, _now);
+        command.Set("@now", SqlDbType.DateTimeOffset, _now);
 
         if (ownedConnection is not null)
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return (long)(await command.Native.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
     /// <inheritdoc />
@@ -547,16 +581,18 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         CheckOperation(cancellationToken);
         using var ownedConnection = _dispatchConnection is null ? new SqlConnection(_connectionString) : null;
         var connection = _dispatchConnection ?? ownedConnection!;
-        using var command = new SqlCommand(_boundedCount, connection, _dispatchTransaction);
-        Add(command, "@now", SqlDbType.DateTimeOffset, now.ToUniversalTime());
-        Add(command, "@countLimit", SqlDbType.BigInt, countLimit);
+        using var command = Bind(_boundedCount, connection);
+        Unsafe.Unbox<DateTimeOffset>(_now) = now.ToUniversalTime();
+        Unsafe.Unbox<long>(_countLimit) = countLimit;
+        command.Set("@now", SqlDbType.DateTimeOffset, _now);
+        command.Set("@countLimit", SqlDbType.BigInt, _countLimit);
 
         if (ownedConnection is not null)
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return (long)(await command.Native.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
     private static void CheckOperation(CancellationToken cancellationToken)
@@ -582,9 +618,55 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         }
     }
 
-    private static void Add(SqlCommand command, string name, SqlDbType type, object? value, int size = 0)
+    private DispatchCommand Bind(string sql, SqlConnection connection, bool dispatchClaim = false)
     {
-        command.Parameters.Add(new SqlParameter(name, type, size) { Value = value ?? DBNull.Value });
+        // Dispatch claim SQL embeds a configurable lease duration. Keep only the latest variant.
+        var key = dispatchClaim ? string.Empty : sql;
+
+        if (!_commands.TryGetValue(key, out var command))
+        {
+            command = new();
+            _commands.Add(key, command);
+        }
+
+        command.Native.CommandText = sql;
+        command.Native.Connection = connection;
+        command.Native.Transaction = _dispatchTransaction;
+        return command;
+    }
+
+    private sealed class DispatchCommand : IDisposable
+    {
+        internal readonly SqlCommand Native = new();
+        private int _next;
+        private SqlParameter? _error;
+
+        internal void Set(string name, SqlDbType type, object? value, int size = 0)
+        {
+            if (_next == Native.Parameters.Count)
+            {
+                var parameter = Native.Parameters.Add(name, type, size);
+
+                if (name == "@error")
+                {
+                    _error = parameter;
+                }
+            }
+
+            Native.Parameters[_next++].Value = value ?? DBNull.Value;
+        }
+
+        public void Dispose()
+        {
+            Native.Transaction = null;
+            Native.Connection = null;
+            _next = 0;
+
+            if (_error is not null)
+            {
+                _error.Value = DBNull.Value;
+            }
+        }
     }
 
     private static ReadOnlyMemory<byte> ReadBytes(SqlDataReader reader, int ordinal, ref byte[] buffer)
