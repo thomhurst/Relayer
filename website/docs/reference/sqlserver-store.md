@@ -441,8 +441,9 @@ unclassified send failures parks the
 original row, preserving its sequence and error. Later rows with exactly the same key remain behind that barrier, while other keys
 in the lane can proceed. After committing a park, the worker scans again immediately for other ready keys.
 SQL Server dead-letter inspection/redrive/purge APIs remain planned; operate on
-parked rows only with application-owned tooling that preserves the row and sequence. The worker records
-`relayer.outbox.poison` when parking; it does not add an unordered recovery or retention worker.
+parked rows only with application-owned tooling that preserves the row and sequence. The worker increments
+`relayer.outbox.dead_lettered` only after the transaction that parks the row commits.
+Ordered dispatch does not add an unordered recovery or retention worker.
 
 If your tooling makes a parked row pending again, it can retain any existing `outbox_dead` snapshot.
 When `SqlServerOutboxStore.RecordFailureAsync` parks that row again at the attempt limit, it updates
