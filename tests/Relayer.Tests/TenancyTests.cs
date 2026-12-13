@@ -127,7 +127,32 @@ public class TenancyTests
         var definition = new ConsumerDefinition<object>("source", new(), [typeof(BatchHandler)], 1, 2, TimeSpan.FromSeconds(1));
         await Assert.That(() => Builder(provider).BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, BatchHandler>(), definition))
             .Throws<InvalidOperationException>().WithMessageContaining("single-message");
-        await Assert.That(() => new ServiceCollection().AddRelayerTenancy(0)).Throws<ArgumentOutOfRangeException>();
+    }
+
+    [Test]
+    public async Task Registration_rejects_null_services()
+    {
+        var error = await Assert.That(() => TenantServiceCollectionExtensions.AddRelayerTenancy(null!)).Throws<ArgumentNullException>();
+        await Assert.That(error!.ParamName).IsEqualTo("services");
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(-1)]
+    public async Task Invalid_pool_capacity_leaves_services_unchanged_and_allows_registration(int capacity)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(new object());
+        var original = services.ToArray();
+
+        var error = await Assert.That(() => services.AddRelayerTenancy(capacity)).Throws<ArgumentOutOfRangeException>();
+        await Assert.That(error!.ParamName).IsEqualTo("contextPoolCapacity");
+        await Assert.That(services.SequenceEqual(original)).IsTrue();
+
+        services.AddRelayerTenancy(1);
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        await Assert.That(scope.ServiceProvider.GetRequiredService<TenantContext>().Id.IsEmpty).IsTrue();
     }
 
     [Test]

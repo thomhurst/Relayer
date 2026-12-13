@@ -114,19 +114,6 @@ public class BuilderTests
         await Assert.That(orders.SendOptions.HeaderNames.Id).IsEqualTo("cloudEvents:id");
         await Assert.That(cancellations.SendOptions.Source).IsEqualTo("/override");
         await Assert.That(cancellations.SendOptions.HeaderNames.Id).IsEqualTo("custom:id");
-
-        static string? RejectedParameter(Action assign)
-        {
-            try
-            {
-                assign();
-                return null;
-            }
-            catch (ArgumentNullException error)
-            {
-                return error.ParamName;
-            }
-        }
     }
 
     [Test]
@@ -325,6 +312,58 @@ public class BuilderTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Null_ordering_key_selector_preserves_the_configured_key(bool useGuid)
+    {
+        var services = new ServiceCollection();
+        string? parameter = null;
+        services.AddRelayer(relayer => relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", broker =>
+        {
+            broker.Send<OrderPlaced>("orders", route =>
+            {
+                if (useGuid)
+                {
+                    route.OrderingKey(static message => message.OrderId);
+                    parameter = RejectedParameter(() => route.OrderingKey<Guid>(null!));
+                }
+                else
+                {
+                    route.OrderingKey(static message => message.OrderId.ToString("N"));
+                    parameter = RejectedParameter(() => route.OrderingKey(null!));
+                }
+            });
+        }));
+
+        await Assert.That(parameter).IsEqualTo("selector");
+        await using var provider = services.BuildServiceProvider();
+        var built = (RouteDefinition<OrderPlaced>)provider.GetRequiredService<RelayerConfiguration>().Transports[0].Routes[0];
+        var order = new OrderPlaced(Guid.NewGuid());
+
+        if (useGuid)
+        {
+            await Assert.That(built.GetOrderingKeySelector<Guid>()!(order)).IsEqualTo(order.OrderId);
+        }
+        else
+        {
+            await Assert.That(built.GetOrderingKeySelector<string>()!(order)).IsEqualTo(order.OrderId.ToString("N"));
+        }
+    }
+
+    private static string? RejectedParameter(Action configure)
+    {
+        try
+        {
+            configure();
+            return null;
+        }
+        catch (ArgumentNullException error)
+        {
+            return error.ParamName;
+        }
+    }
+
+    [Test]
     public async Task String_key_and_unconfigured_key_remain_distinct()
     {
         var services = new ServiceCollection();
@@ -351,19 +390,6 @@ public class BuilderTests
     [Test]
     public async Task Consumer_rejects_null_arguments_and_accepts_valid_configuration()
     {
-        static string? RejectedParameter(Action configure)
-        {
-            try
-            {
-                configure();
-                return null;
-            }
-            catch (ArgumentNullException error)
-            {
-                return error.ParamName;
-            }
-        }
-
         var services = new ServiceCollection();
         var failures = FailureOptions.None;
         var classifier = new DefaultFailureClassifier();
