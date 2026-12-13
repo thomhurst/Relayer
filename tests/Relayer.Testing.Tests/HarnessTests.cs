@@ -22,6 +22,22 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Typed_reads_reject_null_arguments_even_for_a_logical_send()
+    {
+        await using var fixture = await Fixture.Start();
+        var sent = new Probe(42);
+        await fixture.Send(sent);
+        var observation = fixture.Harness.Sent.Single();
+
+        var missingObservation = await Assert.That(() => fixture.Harness.Read<Probe>(null!)).Throws<ArgumentNullException>();
+        await Assert.That(missingObservation?.ParamName).IsEqualTo("observation");
+
+        var missingSerializer = await Assert.That(() => observation.Read<Probe>(null!)).Throws<ArgumentNullException>();
+        await Assert.That(missingSerializer?.ParamName).IsEqualTo("serializer");
+        await Assert.That(fixture.Harness.Read<Probe>(observation)).IsSameReferenceAs(sent);
+    }
+
+    [Test]
     public async Task Typed_queries_filter_mixed_identities_and_keep_owned_results_after_reset()
     {
         await using var fixture = await Fixture.Start();
@@ -1325,6 +1341,23 @@ public class HarnessTests
         cancellation.Cancel();
         await Assert.That(context.CancellationToken.IsCancellationRequested).IsTrue();
         await Assert.That(() => new TestMessageContext(new("probe", 1), attempt: 0)).Throws<ArgumentOutOfRangeException>();
+    }
+
+    [Test]
+    [Arguments("")]
+    [Arguments(" \t ")]
+    public async Task Test_context_rejects_blank_message_ids(string messageId)
+    {
+        var error = await Assert.That(() => new TestMessageContext(new("probe", 1), messageId: messageId))
+            .Throws<ArgumentException>();
+        await Assert.That(error?.ParamName).IsEqualTo("messageId");
+    }
+
+    [Test]
+    public async Task Test_context_generates_a_message_id_for_null()
+    {
+        var context = new TestMessageContext(new("probe", 1), messageId: null);
+        await Assert.That(string.IsNullOrWhiteSpace(context.MessageId)).IsFalse();
     }
 
     [Test]
