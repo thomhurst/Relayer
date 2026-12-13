@@ -41,6 +41,9 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     private readonly ScalarOperation<bool> _mutation = new(static value => value is true);
     private readonly ScalarOperation<long?> _pendingCount = new(static value => (long?)value);
     private readonly ScalarOperation<long> _completedCount = new(static value => (long)value!);
+    // SQL strings are fixed per store. Data-source commands own their connection and cannot be rebound.
+    private readonly Dictionary<string, DispatchCommand> _standalone = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, DispatchCommand> _enlisted = new(ReferenceEqualityComparer.Instance);
     private readonly List<Guid> _batchIds = [];
     private readonly List<Guid> _batchTokens = [];
     private readonly List<DurableOutboxRowBuffer> _rows = [];
@@ -137,11 +140,11 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         }
 
         using var command = CreateCommand(_read);
-        Add(command, "now", NpgsqlDbType.TimestampTz, request.Now.ToUniversalTime());
-        Add(command, "lane", NpgsqlDbType.Integer, request.Lane);
-        Add(command, "after", NpgsqlDbType.Uuid, request.AfterId);
-        Add(command, "limit", NpgsqlDbType.Integer, destination.Length);
-        return await ReadRowsAsync(command, destination, cancellationToken).ConfigureAwait(false);
+        command.Set("now", NpgsqlDbType.TimestampTz, request.Now.ToUniversalTime());
+        command.Set("lane", NpgsqlDbType.Integer, request.Lane);
+        command.Set("after", NpgsqlDbType.Uuid, request.AfterId);
+        command.Set("limit", NpgsqlDbType.Integer, destination.Length);
+        return await ReadRowsAsync(command.Native, destination, cancellationToken).ConfigureAwait(false);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -180,7 +183,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     {
         Validate(claim, now, expiresAt);
         var command = CreateMutation(_claim, claim, now);
-        Add(command, "expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
+        command.Set("expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
         return _mutation.Start(command, cancellationToken);
     }
 
@@ -233,14 +236,14 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
 
         if (duration is { } claimDuration)
         {
-            Add(command, "duration", NpgsqlDbType.Interval, claimDuration);
+            command.Set("duration", NpgsqlDbType.Interval, claimDuration);
         }
         else
         {
-            Add(command, "expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
+            command.Set("expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
         }
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var reader = await command.Native.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -254,7 +257,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     {
         Validate(claim, now, expiresAt);
         var command = CreateMutation(_renew, claim, now);
-        Add(command, "expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
+        command.Set("expires", NpgsqlDbType.TimestampTz, expiresAt.ToUniversalTime());
         return _mutation.Start(command, cancellationToken);
     }
 
@@ -281,9 +284,9 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         cancellationToken.ThrowIfCancellationRequested();
         var connection = transaction.Connection
             ?? throw new InvalidOperationException("Outbox completion requires an active PostgreSQL transaction. Begin a new transaction before completing the row.");
-        var command = new NpgsqlCommand(_completeInTransaction, connection, transaction);
-        Add(command, "id", NpgsqlDbType.Uuid, claim.MessageId);
-        Add(command, "token", NpgsqlDbType.Uuid, claim.Token);
+        var command = BindCommand(_completeInTransaction, connection, transaction);
+        command.Set("id", NpgsqlDbType.Uuid, claim.MessageId);
+        command.Set("token", NpgsqlDbType.Uuid, claim.Token);
         return _mutation.Start(command, cancellationToken);
     }
 
@@ -327,14 +330,14 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
             : ReadCompletedIdsAsync(CreateBatchMutation(_observeDirectBatch, claims, null), settled, cancellationToken);
     }
 
-    private static async ValueTask<long> ReadCompletedIdsAsync(NpgsqlCommand command, List<Guid> settled,
+    private static async ValueTask<long> ReadCompletedIdsAsync(DispatchCommand command, List<Guid> settled,
         CancellationToken cancellationToken)
     {
         var start = settled.Count;
 
-        await using (command.ConfigureAwait(false))
+        using (command)
         {
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using var reader = await command.Native.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -352,7 +355,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         return CompleteDirectBatchAsync(_single, cancellationToken);
     }
 
-    private NpgsqlCommand CreateBatchMutation(string sql, ReadOnlyMemory<OutboxClaim> claims, DateTimeOffset? now)
+    private DispatchCommand CreateBatchMutation(string sql, ReadOnlyMemory<OutboxClaim> claims, DateTimeOffset? now)
     {
         _batchIds.Clear();
         _batchTokens.Clear();
@@ -364,12 +367,12 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         }
 
         var command = CreateCommand(sql);
-        Add(command, "ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, _batchIds);
-        Add(command, "tokens", NpgsqlDbType.Array | NpgsqlDbType.Uuid, _batchTokens);
+        command.Set("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, _batchIds);
+        command.Set("tokens", NpgsqlDbType.Array | NpgsqlDbType.Uuid, _batchTokens);
 
         if (now is { } timestamp)
         {
-            Add(command, "now", NpgsqlDbType.TimestampTz, timestamp.ToUniversalTime());
+            command.Set("now", NpgsqlDbType.TimestampTz, timestamp.ToUniversalTime());
         }
 
         return command;
@@ -393,7 +396,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
             ? permanent ? _failImmediately : retryable ? _retry : _fail
             : permanent ? _failDirectImmediately : retryable ? _retryDirect : _failDirect;
         var command = CreateMutation(sql, claim, now);
-        Add(command, "error", NpgsqlDbType.Text, error);
+        command.Set("error", NpgsqlDbType.Text, error);
         return _failure.Start(command, cancellationToken);
     }
 
@@ -404,9 +407,9 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         Validate(claim);
         ArgumentNullException.ThrowIfNull(error);
         var command = CreateMutation(_failLocal, claim, null);
-        Add(command, "error", NpgsqlDbType.Text, error);
-        Add(command, "limit", NpgsqlDbType.Integer, limit);
-        Add(command, "delay", NpgsqlDbType.Interval, delay);
+        command.Set("error", NpgsqlDbType.Text, error);
+        command.Set("limit", NpgsqlDbType.Integer, limit);
+        command.Set("delay", NpgsqlDbType.Interval, delay);
         return _failure.Start(command, cancellationToken);
     }
 
@@ -414,7 +417,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     public ValueTask<long?> GetPendingCountAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         var command = CreateCommand(_count);
-        Add(command, "now", NpgsqlDbType.TimestampTz, now.ToUniversalTime());
+        command.Set("now", NpgsqlDbType.TimestampTz, now.ToUniversalTime());
         return _pendingCount.Start(command, cancellationToken);
     }
 
@@ -424,8 +427,8 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(countLimit);
         cancellationToken.ThrowIfCancellationRequested();
         var command = CreateCommand(_boundedCount);
-        Add(command, "now", NpgsqlDbType.TimestampTz, now.ToUniversalTime());
-        Add(command, "countLimit", NpgsqlDbType.Bigint, countLimit);
+        command.Set("now", NpgsqlDbType.TimestampTz, now.ToUniversalTime());
+        command.Set("countLimit", NpgsqlDbType.Bigint, countLimit);
         return _pendingCount.Start(command, cancellationToken);
     }
 
@@ -436,30 +439,37 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
         _dispatchTransaction = transaction;
     }
 
-    private NpgsqlCommand CreateCommand(string sql)
+    private DispatchCommand CreateCommand(string sql)
     {
-        return _dispatchConnection is { } connection
-                ? new NpgsqlCommand(sql, connection, _dispatchTransaction)
-                : _dataSource.CreateCommand(sql);
+        return BindCommand(sql, _dispatchConnection, _dispatchTransaction);
     }
 
-    private NpgsqlCommand CreateMutation(string sql, OutboxClaim claim, DateTimeOffset? now)
+    private DispatchCommand BindCommand(string sql, NpgsqlConnection? connection, NpgsqlTransaction? transaction)
     {
-        var command = CreateCommand(sql);
-        Add(command, "id", NpgsqlDbType.Uuid, claim.MessageId);
-        Add(command, "token", NpgsqlDbType.Uuid, claim.Token);
+        var commands = connection is null ? _standalone : _enlisted;
 
-        if (now is { } timestamp)
+        if (!commands.TryGetValue(sql, out var command))
         {
-            Add(command, "now", NpgsqlDbType.TimestampTz, timestamp.ToUniversalTime());
+            command = new(connection is null ? _dataSource.CreateCommand(sql) : new NpgsqlCommand(sql));
+            commands.Add(sql, command);
         }
 
+        command.Bind(connection, transaction);
         return command;
     }
 
-    private static void Add<T>(NpgsqlCommand command, string name, NpgsqlDbType type, T value)
+    private DispatchCommand CreateMutation(string sql, OutboxClaim claim, DateTimeOffset? now)
     {
-        command.Parameters.Add(new NpgsqlParameter<T>(name, type) { TypedValue = value });
+        var command = CreateCommand(sql);
+        command.Set("id", NpgsqlDbType.Uuid, claim.MessageId);
+        command.Set("token", NpgsqlDbType.Uuid, claim.Token);
+
+        if (now is { } timestamp)
+        {
+            command.Set("now", NpgsqlDbType.TimestampTz, timestamp.ToUniversalTime());
+        }
+
+        return command;
     }
 
     private static void Validate(OutboxClaim claim, DateTimeOffset? now = null, DateTimeOffset? expiresAt = null)

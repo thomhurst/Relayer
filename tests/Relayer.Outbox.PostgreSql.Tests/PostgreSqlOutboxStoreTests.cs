@@ -11,6 +11,51 @@ namespace Relayer.Outbox.PostgreSql.Tests;
 public class PostgreSqlOutboxStoreTests
 {
     [Test]
+    public async Task Dispatch_rebinds_after_failure_and_rollback_with_different_batch_sizes()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        var options = new PostgreSqlOutboxOptions();
+        await CreateSchema(source, options);
+        var store = new PostgreSqlOutboxStore(source, options);
+        var now = DateTimeOffset.UtcNow;
+        OutboxClaim[] claims = [new(Guid.CreateVersion7(), Guid.NewGuid()), new(Guid.CreateVersion7(), Guid.NewGuid())];
+        var results = new bool[2];
+
+        foreach (var claim in claims)
+        {
+            await Insert(source, options, claim.MessageId, now);
+        }
+
+        foreach (var size in new[] { 2, 1, 2 })
+        {
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            store.UseDispatchTransaction(connection, transaction);
+            Array.Reverse(claims);
+            claims[0] = new(claims[0].MessageId, Guid.NewGuid());
+            var batch = claims.AsMemory(0, size);
+            await store.ClaimBatchAsync(batch, results.AsMemory(0, size), now, now.AddMinutes(1), default);
+            await Assert.That(results.Take(size).All(static value => value)).IsTrue();
+            await Assert.That(await store.GetPendingCountAsync(now, default)).IsEqualTo(2L - size);
+
+            var stale = batch.ToArray();
+            stale[0] = new(stale[0].MessageId, Guid.NewGuid());
+            await Assert.That(await store.CompleteBatchAsync(stale, now, default)).IsEqualTo(size - 1L);
+            await Assert.That(await store.CompleteBatchAsync(batch, now, default)).IsEqualTo(1L);
+            await Assert.That(await store.CompleteBatchAsync(batch, now, default)).IsEqualTo(0L);
+            await transaction.RollbackAsync();
+            await connection.CloseAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await store.ClaimBatchAsync(batch, results.AsMemory(0, size), now, now.AddMinutes(1), default));
+        }
+
+        store.UseDispatchTransaction(null, null);
+        await Assert.That(await store.GetPendingCountAsync(now, default)).IsEqualTo(2L);
+    }
+
+    [Test]
     public async Task Reads_reuse_distinct_bounded_row_buffers()
     {
         var now = DateTimeOffset.UtcNow;
