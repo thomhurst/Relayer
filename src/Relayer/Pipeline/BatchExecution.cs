@@ -475,11 +475,22 @@ internal sealed class BatchExecution
 
             try
             {
-                _flushRegistrations[registered++] = Register(cancellationToken);
+                if (cancellationToken.CanBeCanceled)
+                {
+                    _flushRegistrations[registered++] = Register(cancellationToken);
+                }
+
+                var previous = cancellationToken;
 
                 for (var i = 0; i < count; i++)
                 {
-                    _flushRegistrations[registered++] = Register(Active[i].CancellationToken);
+                    var token = Active[i].CancellationToken;
+
+                    if (token.CanBeCanceled && token != cancellationToken && token != previous)
+                    {
+                        _flushRegistrations[registered++] = Register(token);
+                        previous = token;
+                    }
                 }
 
                 await buffer.FlushAsync(_flushCancellation.Token).ConfigureAwait(false);

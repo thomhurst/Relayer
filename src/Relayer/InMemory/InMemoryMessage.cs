@@ -6,6 +6,9 @@ namespace Relayer.InMemory;
 /// <summary>Owned native message storage. Do not retain it beyond the receive callback or native configurator.</summary>
 public sealed class InMemoryMessage
 {
+    private const int MaxRetainedBytes = 64 * 1024;
+    private const int MaxRetainedHeaders = 256;
+
     internal InMemoryMessage(bool isWakeup = false)
     {
         IsWakeup = isWakeup;
@@ -17,6 +20,8 @@ public sealed class InMemoryMessage
     }
     private byte[] _buffer = [];
     private KeyValuePair<string, WireString>[] _headers = [];
+    private byte[] _retainedBuffer = [];
+    private KeyValuePair<string, WireString>[] _retainedHeaders = [];
     private int _bodyLength;
     private int _headerCount;
     internal ReadOnlyMemory<KeyValuePair<string, WireString>> RedeliveryHeaders;
@@ -44,7 +49,7 @@ public sealed class InMemoryMessage
         get; set;
     }
 
-    internal void Copy(in OutgoingMessage outgoing)
+    internal void Copy(in OutgoingMessage outgoing, bool measureSize = true)
     {
         RedeliveryHeaders = default;
         QueueAttempt = 1;
@@ -54,10 +59,14 @@ public sealed class InMemoryMessage
         foreach (var header in outgoing.Headers.Span)
         {
             length = checked(length + header.Value.Utf8.Length);
-            Size += System.Text.Encoding.UTF8.GetByteCount(header.Key) + ByteCount(header.Value);
+
+            if (measureSize)
+            {
+                Size += System.Text.Encoding.UTF8.GetByteCount(header.Key) + ByteCount(header.Value);
+            }
         }
 
-        if (outgoing.OrderingKey is { } sizeKey)
+        if (measureSize && outgoing.OrderingKey is { } sizeKey)
         {
             Size += ByteCount(sizeKey);
         }
@@ -69,12 +78,28 @@ public sealed class InMemoryMessage
 
         if (_buffer.Length < length)
         {
-            _buffer = new byte[Math.Max(length, 256)];
+            if (length > MaxRetainedBytes)
+            {
+                _buffer = ArrayPool<byte>.Shared.Rent(length);
+            }
+            else
+            {
+                _buffer = new byte[Math.Max(length, 256)];
+                _retainedBuffer = _buffer;
+            }
         }
 
         if (_headers.Length < outgoing.Headers.Length)
         {
-            _headers = new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
+            if (outgoing.Headers.Length > MaxRetainedHeaders)
+            {
+                _headers = ArrayPool<KeyValuePair<string, WireString>>.Shared.Rent(outgoing.Headers.Length);
+            }
+            else
+            {
+                _headers = new KeyValuePair<string, WireString>[Math.Max(outgoing.Headers.Length, 16)];
+                _retainedHeaders = _headers;
+            }
         }
 
         outgoing.Body.Span.CopyTo(_buffer);
@@ -112,7 +137,20 @@ public sealed class InMemoryMessage
 
     internal void Clear()
     {
+        if (_buffer.Length > MaxRetainedBytes)
+        {
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = _retainedBuffer;
+        }
+
         Array.Clear(_headers, 0, _headerCount);
+
+        if (_headers.Length > MaxRetainedHeaders)
+        {
+            ArrayPool<KeyValuePair<string, WireString>>.Shared.Return(_headers);
+            _headers = _retainedHeaders;
+        }
+
         RedeliveryHeaders = default;
         _headerCount = 0;
         _bodyLength = 0;

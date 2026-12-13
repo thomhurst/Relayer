@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Relayer;
 
 internal sealed class RequestClient<TRequest, TResponse>(SendPipeline pipeline, RequestReplies<TRequest, TResponse> replies, TenantContext? tenant = null)
@@ -5,6 +7,8 @@ internal sealed class RequestClient<TRequest, TResponse>(SendPipeline pipeline, 
 {
     private readonly SendRoute<TRequest> _route = pipeline.GetRoute<TRequest>();
 
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<TResponse> RequestAsync(TRequest request, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -29,9 +33,19 @@ internal sealed class RequestClient<TRequest, TResponse>(SendPipeline pipeline, 
 
         try
         {
-            var timerDelay = clock == TimeProvider.System ? SystemTimerDelay.RoundUp(timeout) : timeout;
-            using var deadline = new CancellationTokenSource(timerDelay, clock);
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            // CancelAfter uses the system clock. Only custom clocks need a separate timer when linking.
+            using var deadline = clock != TimeProvider.System && cancellationToken.CanBeCanceled
+                ? new CancellationTokenSource(timeout, clock) : null;
+            using var cancellation = deadline is not null
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token)
+                : cancellationToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                    : new CancellationTokenSource(clock == TimeProvider.System ? SystemTimerDelay.RoundUp(timeout) : timeout, clock);
+
+            if (clock == TimeProvider.System && cancellationToken.CanBeCanceled)
+            {
+                cancellation.CancelAfter(SystemTimerDelay.RoundUp(timeout));
+            }
 
             try
             {
@@ -45,7 +59,7 @@ internal sealed class RequestClient<TRequest, TResponse>(SendPipeline pipeline, 
             {
                 throw new OperationCanceledException(cancellationToken);
             }
-            catch (OperationCanceledException error) when (deadline.IsCancellationRequested)
+            catch (OperationCanceledException error) when (cancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 throw new TimeoutException("The request exceeded its timeout while sending or waiting for a reply.", error);
             }

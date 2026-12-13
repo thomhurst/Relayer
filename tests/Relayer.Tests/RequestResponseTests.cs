@@ -31,6 +31,20 @@ public class RequestResponseTests
     private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task System_deadline_expires_during_send(bool cancellable)
+    {
+        await using var fixture = new Fixture();
+        using var caller = new CancellationTokenSource();
+        fixture.Transport.Send = token => new(Task.Delay(Timeout.Infinite, token));
+        var request = fixture.Client.RequestAsync(new(1), TimeSpan.FromMilliseconds(20), cancellable ? caller.Token : default);
+        await Assert.That(async () => await request.AsTask().WaitAsync(s_limit)).Throws<TimeoutException>()
+            .WithMessage("The request exceeded its timeout while sending or waiting for a reply.");
+        await Assert.That(caller.IsCancellationRequested).IsFalse();
+    }
+
+    [Test]
     public async Task Request_configuration_preserves_native_builders_and_composes_callbacks()
     {
         var services = new ServiceCollection();

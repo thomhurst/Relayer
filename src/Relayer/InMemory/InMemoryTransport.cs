@@ -14,7 +14,7 @@ public delegate ValueTask<Disposition> InMemoryReceiveDelegate(InMemoryDelivery 
 public sealed class InMemoryTransport : ITransport, ITransportSendTracing
 {
     private readonly FrozenDictionary<string, InMemoryEndpoint> _endpoints;
-    private readonly FrozenDictionary<string, SendTracing>? _sendTracing;
+    private readonly bool _tracingEnabled;
     private CancellationTokenSource? _stop;
     private CancellationTokenSource? _abort;
     private bool _frozen;
@@ -44,20 +44,19 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
 
         if (tracing is not null)
         {
-            var operations = new Dictionary<string, SendTracing>(StringComparer.Ordinal);
+            _tracingEnabled = true;
             var logger = loggerFactory?.CreateLogger<InMemoryTransport>();
 
-            foreach (var endpoint in endpoints.Keys)
+            foreach (var (destination, endpoint) in _endpoints)
             {
-                operations.Add(endpoint, new(tracing, new()
+                endpoint.SendTracing = new(tracing, new()
                 {
                     System = MessagingSystem,
-                    Destination = endpoint
+                    Destination = destination
                 },
-                    SendCoreAsync, SendBatchCoreAsync, logger));
+                    (message, token) => SendCoreAsync(message.Destination == destination ? endpoint : Endpoint(message.Destination), message, token),
+                    SendBatchCoreAsync, logger);
             }
-
-            _sendTracing = operations.ToFrozenDictionary(StringComparer.Ordinal);
         }
     }
 
@@ -95,13 +94,7 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
     /// <inheritdoc />
     public SendTracing? GetSendTracing(string destination)
     {
-        if (_sendTracing is null)
-        {
-            return null;
-        }
-
-        return _sendTracing.TryGetValue(destination, out var tracing) ? tracing
-            : throw new InvalidOperationException($"In-memory transport '{Name}' has no endpoint '{destination}'. Declare it before building the transport.");
+        return _tracingEnabled ? Endpoint(destination).SendTracing : null;
     }
 
     /// <inheritdoc />
@@ -146,29 +139,68 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
         return Endpoint(endpoint).GetCommittedPosition(group, partition);
     }
 
+    /// <inheritdoc />
+    public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    {
+        var endpoint = Endpoint(message.Destination);
+        return endpoint.SendTracing is { } tracing ? tracing.SendAsync(message, cancellationToken) : SendCoreAsync(endpoint, message, cancellationToken);
+    }
+
+    private ValueTask SendCoreAsync(InMemoryEndpoint endpoint, OutgoingMessage message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (message.IsTombstone)
+            {
+                throw new NotSupportedException($"Endpoint '{message.Destination}': in-memory endpoints cannot preserve native null values.");
+            }
+
+            var reservation = endpoint.ReserveAsync(cancellationToken);
+
+            // Run user callbacks inside an async method to isolate changes to the execution context.
+            if (!reservation.IsCompletedSuccessfully || message.HasNativeConfigurators)
+            {
+                return AwaitReservationAsync(reservation, endpoint, message, cancellationToken);
+            }
+
+            reservation.GetAwaiter().GetResult();
+            return PublishAsync(endpoint, message, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return ValueTask.FromException(error);
+        }
+    }
+
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendCoreAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    private static async ValueTask AwaitReservationAsync(ValueTask<byte> reservation, InMemoryEndpoint endpoint,
+        OutgoingMessage message, CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        cancellationToken.ThrowIfCancellationRequested();
-        var endpoint = Endpoint(message.Destination);
+        await reservation.ConfigureAwait(false);
+        await PublishAsync(endpoint, message, cancellationToken).ConfigureAwait(false);
+    }
 
-        if (message.IsTombstone)
-        {
-            throw new NotSupportedException($"Endpoint '{message.Destination}': in-memory endpoints cannot preserve native null values.");
-        }
-
-        await endpoint.ReserveAsync(cancellationToken).ConfigureAwait(false);
+    private static ValueTask PublishAsync(InMemoryEndpoint endpoint, in OutgoingMessage message, CancellationToken cancellationToken)
+    {
         var native = endpoint.Rent();
 
         try
         {
-            native.Copy(message);
+            native.Copy(message, endpoint.Capabilities.MaxMessageBytes.HasValue);
             message.ApplyNative(native);
             endpoint.ValidateSend(native);
-            GetSendTracing(message.Destination)?.RecordNativeSend();
-            await endpoint.EnqueueAsync(native, cancellationToken).ConfigureAwait(false);
+            endpoint.SendTracing?.RecordNativeSend();
+            var write = endpoint.EnqueueAsync(native, cancellationToken);
+
+            return write.IsCompletedSuccessfully ? write : AwaitWriteAsync(write, endpoint, native);
         }
         catch
         {
@@ -177,10 +209,19 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
         }
     }
 
-    /// <inheritdoc />
-    public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AwaitWriteAsync(ValueTask write, InMemoryEndpoint endpoint, InMemoryMessage native)
     {
-        return GetSendTracing(message.Destination) is { } tracing ? tracing.SendAsync(message, cancellationToken) : SendCoreAsync(message, cancellationToken);
+        try
+        {
+            await write.ConfigureAwait(false);
+        }
+        catch
+        {
+            endpoint.Release(native);
+            throw;
+        }
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -191,7 +232,7 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
         // Native batches preserve input order and allow partial completion, as specified by ITransport.
         for (var i = 0; i < messages.Length; i++)
         {
-            await SendCoreAsync(messages.Span[i], cancellationToken).ConfigureAwait(false);
+            await SendCoreAsync(Endpoint(messages.Span[i].Destination), messages.Span[i], cancellationToken).ConfigureAwait(false);
         }
     }
 

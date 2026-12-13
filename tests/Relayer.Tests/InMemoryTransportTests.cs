@@ -11,6 +11,39 @@ public class InMemoryTransportTests
 {
     private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
 
+    [Test]
+    public async Task Clearing_a_large_delivery_drops_oversized_storage()
+    {
+        var native = new InMemoryMessage();
+        var headers = Enumerable.Repeat(new KeyValuePair<string, WireString>("key", new("value")), 257).ToArray();
+        native.Copy(new("orders", new byte[65537], headers), measureSize: false);
+        await Assert.That(native.Size).IsEqualTo(65537L);
+        native.Clear();
+
+        System.Runtime.InteropServices.MemoryMarshal.TryGetArray(native.Body, out var body);
+        System.Runtime.InteropServices.MemoryMarshal.TryGetArray(native.Headers, out var entries);
+        await Assert.That(body.Array!.Length).IsEqualTo(0);
+        await Assert.That(entries.Array!.Length).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Header_limit_counts_utf8_and_failed_send_returns_capacity()
+    {
+        await using var transport = Transport(new()
+        {
+            Capacity = 1,
+            Capabilities = new()
+            {
+                MaxMessageBytes = 4
+            }
+        });
+        KeyValuePair<string, WireString>[] headers = [new("id", new("€"))];
+        await Assert.That(async () => await transport.SendAsync(new("orders", default, headers), default)).Throws<InvalidOperationException>();
+        var send = Send(transport, 1);
+        await Assert.That(send.IsCompletedSuccessfully).IsTrue();
+        await send;
+    }
+
     private static TaskCompletionSource Signal()
     {
         return new(TaskCreationOptions.RunContinuationsAsynchronously);
