@@ -208,27 +208,48 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal override async ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(DbConnection connection,
+    internal override async ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
         DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken)
     {
         var sql = captureTransactionId ? _inboxInsertWithTransactionIdSql : InboxInsertSql;
-        await using var command = new NpgsqlCommand(sql, (NpgsqlConnection)connection, (NpgsqlTransaction)transaction);
+        var command = (NpgsqlCommand?)commands.TryRent() ?? CreateInboxCommand(consumer);
+
+        try
+        {
+            // The current delivery selects both the tenant table and the RETURNING clause.
+            command.CommandText = sql;
+            command.Connection = (NpgsqlConnection)connection;
+            command.Transaction = (NpgsqlTransaction)transaction;
+            ((NpgsqlParameter<Guid>)command.Parameters[1]).TypedValue = id;
+
+            if (!captureTransactionId)
+            {
+                return (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0, 0);
+            }
+
+            var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+
+            await using (reader.ConfigureAwait(false))
+            {
+                return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                    ? (true, reader.GetFieldValue<ulong>(0))
+                    : (false, 0);
+            }
+        }
+        finally
+        {
+            command.Transaction = null;
+            command.Connection = null;
+            commands.TryReturn(command);
+        }
+    }
+
+    private static NpgsqlCommand CreateInboxCommand(string consumer)
+    {
+        var command = new NpgsqlCommand();
         command.Parameters.Add(new NpgsqlParameter<string>("consumer", consumer));
-        command.Parameters.Add(new NpgsqlParameter<Guid>("id", id));
-
-        if (!captureTransactionId)
-        {
-            return (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0, 0);
-        }
-
-        var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
-
-        await using (reader.ConfigureAwait(false))
-        {
-            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                ? (true, reader.GetFieldValue<ulong>(0))
-                : (false, 0);
-        }
+        command.Parameters.Add(new NpgsqlParameter<Guid>("id", Guid.Empty));
+        return command;
     }
 
     [RuntimeAsyncMethodGeneration(false)]

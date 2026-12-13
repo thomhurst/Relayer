@@ -98,7 +98,7 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract IExecutionStrategy CreateConflictStrategy(DbContext context);
 
-    internal abstract ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(DbConnection connection,
+    internal abstract ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
         DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken);
 
     internal abstract ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,

@@ -23,6 +23,27 @@ public class InboxTests(SqlServerFixture server) : InboxContractTests
     }
 
     [Test]
+    public async Task Failed_insert_then_concurrent_deliveries_preserve_native_message_ids()
+    {
+        await using var database = new Database(server.ConnectionString);
+        await database.Start();
+        await using var consumer = new Consumer(database, "orders");
+        var table = database.Table("inbox");
+        var id = Guid.CreateVersion7();
+        await database.Execute($"ALTER TABLE {table} ADD CONSTRAINT [reject_{database.Prefix}] CHECK (1 = 0)");
+        await Assert.That(async () => await consumer.DeliverAsync(id)).Throws<SqlException>();
+        await database.Execute($"ALTER TABLE {table} DROP CONSTRAINT [reject_{database.Prefix}]");
+
+        await Task.WhenAll(consumer.DeliverAsync(id), consumer.DeliverAsync(id));
+        var other = Guid.CreateVersion7();
+        await consumer.DeliverAsync(other);
+        await Assert.That(consumer.Invocations).IsEqualTo(2);
+        await using var connection = new SqlConnection(database.ConnectionString);
+        var ids = await connection.QueryAsync<Guid>($"SELECT message_id FROM {table}");
+        await Assert.That(ids).IsEquivalentTo(new[] { id, other });
+    }
+
+    [Test]
     public async Task Inbox_is_opt_in()
     {
         await using var database = new Database(server.ConnectionString);

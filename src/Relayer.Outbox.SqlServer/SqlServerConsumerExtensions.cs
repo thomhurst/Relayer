@@ -39,7 +39,7 @@ public static class SqlServerConsumerExtensions
             var outbox = services.GetRequiredService<SqlServerOutbox>();
             var options = services.GetRequiredService<IOptionsSnapshot<SqlServerOutboxOptions>>().Value;
             var table = SqlServerOutboxSchema.InboxTable(options);
-            var insert = inbox ? $"INSERT INTO {table} (consumer, message_id) SELECT @consumer, @id WHERE NOT EXISTS (SELECT 1 FROM {table} WITH (UPDLOCK, HOLDLOCK) WHERE consumer = @consumer AND message_id = @id); SELECT @@ROWCOUNT" : null;
+            var insert = inbox ? $"INSERT INTO {table} (consumer, message_id) SELECT @consumer, CONVERT(uniqueidentifier, @id) WHERE NOT EXISTS (SELECT 1 FROM {table} WITH (UPDLOCK, HOLDLOCK) WHERE consumer = @consumer AND message_id = CONVERT(uniqueidentifier, @id)); SELECT @@ROWCOUNT" : null;
             return new Boundary(consumer, connectionString, outbox.Table, insert, services.GetRequiredService<RelayerInstrumentation>());
         });
     }
@@ -47,6 +47,8 @@ public static class SqlServerConsumerExtensions
     private sealed class Boundary(string consumer, string connectionString, string outboxTable, string? insert,
         RelayerInstrumentation instrumentation) : IConsumeTransactionMiddleware, IConsumeInbox
     {
+        private readonly SlotPool<SqlCommand>? _commands = insert is null ? null : new();
+
         public bool Inbox => insert is not null;
 
         [RuntimeAsyncMethodGeneration(false)]
@@ -77,20 +79,8 @@ public static class SqlServerConsumerExtensions
                 // Native serializable key-range locking waits for an overlapping owner before checking its committed key.
                 // UPDLOCK prevents two absent-key readers from taking shared ranges and then deadlocking on insert.
                 var native = transaction.Unwrap(transaction.Connection);
-                await using var command = new SqlCommand(insert, native.Connection, native);
-                var consumerParameter = command.CreateParameter();
-                consumerParameter.ParameterName = "@consumer";
-                consumerParameter.DbType = DbType.String;
-                consumerParameter.Size = 256;
-                consumerParameter.Value = consumer;
-                command.Parameters.Add(consumerParameter);
-                var idParameter = command.CreateParameter();
-                idParameter.ParameterName = "@id";
-                idParameter.DbType = DbType.Guid;
-                idParameter.Value = id;
-                command.Parameters.Add(idParameter);
-                // Explicit SQL result remains available when the session suppresses affected-row tokens with NOCOUNT.
-                if ((int)(await command.ExecuteScalarAsync(cancellation).ConfigureAwait(false))! == 0)
+
+                if (!await TryInsertAsync(native, id, cancellation).ConfigureAwait(false))
                 {
                     RequestCompletion(context);
                     transaction.ConsumerOwned = false;
@@ -118,6 +108,48 @@ public static class SqlServerConsumerExtensions
                 RequestCompletion(context);
                 await transaction.CommitAsync(cancellation).ConfigureAwait(false);
             }
+        }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<bool> TryInsertAsync(SqlTransaction transaction, Guid id, CancellationToken cancellation)
+        {
+            var command = _commands!.TryRent() ?? CreateCommand();
+
+            try
+            {
+                command.Connection = transaction.Connection;
+                command.Transaction = transaction;
+                // SqlClient takes object values. SQL Server's binary UUID layout matches Guid.TryWriteBytes.
+                id.TryWriteBytes((byte[])command.Parameters[1].Value);
+
+                // Read @@ROWCOUNT without boxing, even when NOCOUNT suppresses affected-row tokens.
+                var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellation).ConfigureAwait(false);
+
+                await using (reader.ConfigureAwait(false))
+                {
+                    if (!await reader.ReadAsync(cancellation).ConfigureAwait(false))
+                    {
+                        throw new InvalidOperationException("The SQL Server inbox insert returned no row count.");
+                    }
+
+                    return reader.GetInt32(0) != 0;
+                }
+            }
+            finally
+            {
+                command.Transaction = null;
+                command.Connection = null;
+                _commands.TryReturn(command);
+            }
+        }
+
+        private SqlCommand CreateCommand()
+        {
+            var command = new SqlCommand(insert!);
+            command.Parameters.Add("@consumer", SqlDbType.NVarChar, 256).Value = consumer;
+            command.Parameters.Add("@id", SqlDbType.Binary, 16).Value = new byte[16];
+            return command;
         }
 
         private static void RequestCompletion(MessageContext context)
