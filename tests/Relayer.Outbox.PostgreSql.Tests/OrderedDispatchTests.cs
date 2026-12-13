@@ -676,6 +676,58 @@ public class OrderedDispatchTests
     }
 
     [Test]
+    public async Task Independent_lane_sends_while_first_key_is_blocked()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        await Insert(source, Id(1), 0, "a");
+        await Insert(source, Id(2), 0, "a");
+        await Insert(source, Id(3), 1, "b");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var other = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new ScanClock();
+        var transport = new RecordingTransport(async (message, token) =>
+        {
+            if (HeaderId(message) == Id(1))
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+            }
+            else if (HeaderId(message) == Id(3))
+            {
+                await entered.Task.WaitAsync(token);
+                other.SetResult();
+            }
+        });
+        using var worker = new PostgreSqlOrderedDispatcher(source, new()
+        {
+            Lanes = 2
+        }, [transport],
+            NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await worker.StartAsync(timeout.Token);
+
+        try
+        {
+            await other.Task.WaitAsync(timeout.Token);
+            await Assert.That(transport.Ids.Contains(Id(2))).IsFalse();
+            release.SetResult();
+            await clock.Polls.Reader.ReadAsync(timeout.Token);
+            await Assert.That(transport.Ids.Where(id => id != Id(3)).SequenceEqual([Id(1), Id(2)])).IsTrue();
+            await using var remaining = source.CreateCommand("SELECT count(*) FROM relayer_outbox");
+            await Assert.That((long)(await remaining.ExecuteScalarAsync(timeout.Token))!).IsEqualTo(0);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await worker.StopAsync(default);
+        }
+    }
+
+    [Test]
     public async Task Hosted_worker_refreshes_membership_after_a_slow_lane_before_renewing_another()
     {
         await using var fixture = new PostgreSqlFixture();
@@ -684,9 +736,26 @@ public class OrderedDispatchTests
         await PostgreSqlOutboxStoreTests.CreateSchema(source);
         await Insert(source, Id(1), 0);
         await Insert(source, Id(2), 1);
+        await Insert(source, Id(3), 2);
+        await Insert(source, Id(4), 3);
+        await Insert(source, Id(5), 5);
         var clock = new ScanClock();
-        var transport = new RecordingTransport(async (_, _) =>
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        var transport = new RecordingTransport(async (message, token) =>
         {
+            if (Interlocked.Increment(ref started) == 4)
+            {
+                admitted.SetResult();
+            }
+
+            if (HeaderId(message) != Id(1))
+            {
+                return;
+            }
+
+            // Advance past the admission budget only once all four sends have started.
+            await admitted.Task.WaitAsync(token);
             // This member sorts after the worker, so the worker retains only even lanes after refreshing.
             await using var join = source.CreateCommand("INSERT INTO relayer_leases (name, owner, expires_at) VALUES ('member:zzzz', 'member:zzzz', clock_timestamp() + interval '1 day')");
             await join.ExecuteNonQueryAsync();
@@ -694,7 +763,7 @@ public class OrderedDispatchTests
         });
         using var worker = new PostgreSqlOrderedDispatcher(source, new()
         {
-            Lanes = 2
+            Lanes = 6
         }, [transport],
             NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -703,8 +772,8 @@ public class OrderedDispatchTests
         try
         {
             await clock.Polls.Reader.ReadAsync(timeout.Token);
-            await Assert.That(transport.Ids.SequenceEqual([Id(1)])).IsTrue();
-            await using var lane = source.CreateCommand("SELECT count(*) FROM relayer_leases WHERE name = 'lane:1'");
+            await Assert.That(transport.Ids.Order().SequenceEqual([Id(1), Id(2), Id(3), Id(4)])).IsTrue();
+            await using var lane = source.CreateCommand("SELECT count(*) FROM relayer_leases WHERE name = 'lane:5'");
             await Assert.That((long)(await lane.ExecuteScalarAsync(timeout.Token))!).IsEqualTo(0);
         }
         finally
@@ -962,12 +1031,13 @@ public class OrderedDispatchTests
         return Guid.Parse(message.Headers.Span[0].Value.ToString());
     }
 
-    private static async Task Insert(NpgsqlDataSource source, Guid id, int? lane)
+    private static async Task Insert(NpgsqlDataSource source, Guid id, int? lane, string key = "customer-é")
     {
         var headers = new ArrayBufferWriter<byte>();
         OutboxHeaderCodec.Write(headers, [new("ce_id", new(id.ToString()))]);
-        await using var command = source.CreateCommand("INSERT INTO relayer_outbox (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at) VALUES (@id, @lane, 'customer-é', 'events', 'orders', 'order.placed;v=1', @headers, @body, clock_timestamp(), clock_timestamp())");
+        await using var command = source.CreateCommand("INSERT INTO relayer_outbox (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at) VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, clock_timestamp(), clock_timestamp())");
         command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("key", key);
         command.Parameters.AddWithValue("lane", NpgsqlDbType.Integer, (object?)lane ?? DBNull.Value);
         command.Parameters.AddWithValue("headers", headers.WrittenMemory.ToArray());
         command.Parameters.AddWithValue("body", new byte[] { 7, 8, 9 });

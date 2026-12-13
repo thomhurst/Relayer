@@ -3,7 +3,7 @@ using Relayer.Transports;
 
 namespace Relayer;
 
-// Owned exclusively by the ordered dispatch worker's sequential lane loop.
+// Owned exclusively by one ordered dispatch slot.
 internal sealed class OrderedDispatchCapabilityCache
 {
     internal const int Capacity = 256;

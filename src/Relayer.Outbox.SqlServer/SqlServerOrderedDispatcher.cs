@@ -113,7 +113,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
         return _coordinator.RebalanceAsync(token);
     }
 
-    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, CancellationToken token)
+    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, int slot, CancellationToken token)
     {
         return DispatchLaneAsync(lane, token);
     }

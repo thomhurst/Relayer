@@ -53,8 +53,8 @@ membership, lane lease and row claim deadlines.
 
 Normal route registration validates native ordering support. Persisted rows referencing missing adapters,
 missing ordering keys or endpoints without `OrderedByKey` fail dispatch with actionable errors. Destination
-capabilities are retained for at most 256 successful `(transport, destination)` lookups per worker,
-shared across its lanes. FIFO eviction removes the oldest inserted entry; hits do not change eviction
+capabilities are retained for at most 256 successful `(transport, destination)` lookups per dispatch slot.
+A hosted PostgreSQL worker uses up to four independent caches. Other workers use one. FIFO eviction removes the oldest inserted entry; hits do not change eviction
 order. Before sending to an evicted destination again, the worker resolves and validates its native
 `OrderedByKey` capability. Failed lookups and endpoints without native ordering are never cached and
 can recover on a later attempt without restarting the worker. Retained entries remain snapshots;
@@ -83,6 +83,11 @@ A worker scans its assigned lanes and sends one bounded batch per lane per cycle
 immediately after any committed progress, including when it parks a failed row or the time budget shortens a batch.
 The worker waits for `PollInterval` only after a scan makes no progress. PostgreSQL, SQL Server and
 MySQL round fractional idle poll intervals up to the next whole millisecond.
+
+A hosted PostgreSQL worker starts up to four ready lanes together. Each uses its own connection,
+transaction and deadline. Allow room in the connection pool for these connections alongside writers
+and other workers. The worker waits for the group to finish and checks membership before starting
+the next group. Sends within one lane remain sequential. Tenant catalog passes visit one lane at a time.
 
 A commit can also end an idle wait early. When the direct dispatcher and the ordered worker run in the
 committing process under the same store name and tables, a commit that writes an unscheduled keyed row to a

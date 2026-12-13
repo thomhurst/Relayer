@@ -796,8 +796,11 @@ the lane transaction lock, so a stale probe cannot authorize a send or skip a he
 when one third of the lease duration has elapsed on the monotonic clock, including between slow lane
 batches, rather than once for every lane. The database clock still decides expiry and ownership.
 Round persisted membership, lane and row claim durations up to a whole microsecond before binding.
-Mutation commands and their typed parameters belong to the single dispatch loop and are reused across
-rows and batches. Per-row claim and completion statements deliberately remain: each send checks the
+A hosted PostgreSQL worker admits groups of up to four ready lanes to overlap independent database and
+broker waits while bounding connection demand. Each slot reuses its own mutation commands, typed
+parameters, row buffer and capability cache. All admitted turns drain before membership refresh,
+slot reuse or release. Tenant catalog passes retain sequential admission within their turn budget.
+Per-row claim and completion statements deliberately remain: each send checks the
 head's eligibility, and each outcome checks its live token before advancing. Removing these fences or
 batching outcomes would require a separate protocol change; command reuse removes their construction
 allocations without weakening that boundary. Native execution, materialization and I/O costs remain

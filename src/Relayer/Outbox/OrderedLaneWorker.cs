@@ -3,7 +3,7 @@ using Microsoft.Extensions.Hosting;
 
 namespace Relayer;
 
-// Provider callbacks run only between batches. Native row admission, fencing, transactions and
+// Only DispatchLaneAsync can overlap, on distinct lanes and slots. Native row admission, fencing, transactions and
 // completion remain in each provider's DispatchLaneAsync implementation.
 internal interface IOrderedLaneWorker
 {
@@ -11,6 +11,8 @@ internal interface IOrderedLaneWorker
     {
         get;
     }
+
+    int Concurrency => 1;
 
     bool StopRequested
     {
@@ -25,7 +27,7 @@ internal interface IOrderedLaneWorker
 
     ValueTask RebalanceAsync(CancellationToken cancellationToken);
 
-    ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken);
+    ValueTask<int> DispatchLaneAsync(int lane, int slot, CancellationToken cancellationToken);
 
     ValueTask ReleaseAsync(CancellationToken cancellationToken);
 
@@ -34,7 +36,7 @@ internal interface IOrderedLaneWorker
     void ReleaseFailed(Exception error);
 }
 
-// Shared ownership cadence, sequential lane traversal, batch deadlines and drain-before-release.
+// Shared ownership cadence, bounded lane traversal, batch deadlines and drain-before-release.
 internal static class OrderedLaneWorker
 {
     internal static TimeSpan HalfLeaseTimeout(TimeSpan leaseDuration)
@@ -73,7 +75,14 @@ internal static class OrderedLaneWorker
         var idleDelay = TimeSpan.FromMilliseconds(pollMilliseconds + (remainingPollTicks > 0 ? 1 : 0));
 
         // Reuse the deadline source across successful batches. Cancellation is an exceptional path.
-        var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var deadlines = new CancellationTokenSource[worker.Concurrency];
+        var pending = new ValueTask<int>[deadlines.Length];
+
+        for (var slot = 0; slot < deadlines.Length; slot++)
+        {
+            deadlines[slot] = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        }
+
         long? lastRebalance = null;
 
         try
@@ -87,47 +96,63 @@ internal static class OrderedLaneWorker
                     await RebalanceIfDueAsync().ConfigureAwait(false);
                     await worker.FindReadyAsync(stoppingToken).ConfigureAwait(false);
 
-                    for (var lane = 0; lane < worker.Lanes; lane++)
+                    var lane = 0;
+
+                    while (lane < worker.Lanes && !worker.StopRequested && !stoppingToken.IsCancellationRequested)
                     {
-                        if (worker.StopRequested)
-                        {
-                            break;
-                        }
-
-                        if (!worker.IsReady(lane) || !worker.IsAssigned(lane))
-                        {
-                            continue;
-                        }
-                        // A preceding slow batch can consume the heartbeat interval. Refresh before renewing another lane.
-                        await RebalanceIfDueAsync().ConfigureAwait(false);
-
-                        if (!worker.IsAssigned(lane))
-                        {
-                            continue;
-                        }
-
-                        ScheduleTimeout(deadline, laneTimeout, scheduleTimeout);
+                        var count = 0;
 
                         try
                         {
-                            madeProgress |= await worker.DispatchLaneAsync(lane, deadline.Token).ConfigureAwait(false) > 0;
-                        }
-                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception error)
-                        {
-                            worker.DispatchFailed(error);
+                            // Drain this group before refreshing membership or reusing any slot.
+                            await RebalanceIfDueAsync().ConfigureAwait(false);
+
+                            for (; lane < worker.Lanes && count < pending.Length; lane++)
+                            {
+                                if (worker.StopRequested || stoppingToken.IsCancellationRequested)
+                                {
+                                    break;
+                                }
+
+                                if (!worker.IsReady(lane) || !worker.IsAssigned(lane))
+                                {
+                                    continue;
+                                }
+
+                                var deadline = deadlines[count];
+                                ScheduleTimeout(deadline, laneTimeout, scheduleTimeout);
+                                pending[count] = worker.DispatchLaneAsync(lane, count, deadline.Token);
+                                count++;
+                            }
                         }
                         finally
                         {
-                            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
-
-                            if (!deadline.TryReset())
+                            for (var slot = 0; slot < count; slot++)
                             {
-                                deadline.Dispose();
-                                deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                                try
+                                {
+                                    madeProgress |= await pending[slot].ConfigureAwait(false) > 0;
+                                }
+                                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                                {
+                                    // Other admitted turns may still be draining native sends.
+                                }
+                                catch (Exception error)
+                                {
+                                    worker.DispatchFailed(error);
+                                }
+                                finally
+                                {
+                                    pending[slot] = default;
+                                    var deadline = deadlines[slot];
+                                    deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+
+                                    if (!deadline.TryReset())
+                                    {
+                                        deadline.Dispose();
+                                        deadlines[slot] = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                                    }
+                                }
                             }
                         }
                     }
@@ -152,7 +177,11 @@ internal static class OrderedLaneWorker
         }
         finally
         {
-            deadline.Dispose();
+            foreach (var deadline in deadlines)
+            {
+                deadline.Dispose();
+            }
+
             using var cleanup = new CancellationTokenSource();
 
             try
