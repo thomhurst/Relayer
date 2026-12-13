@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS {{schema}}.{{outbox_dead}} (
     tenant_id text,
     failed_at timestamptz NOT NULL
 );
+CREATE INDEX IF NOT EXISTS {{dead_retention_idx}} ON {{schema}}.{{outbox_dead}} (failed_at, id);
 
 CREATE TABLE IF NOT EXISTS {{schema}}.{{inbox}} (
     consumer text NOT NULL,
@@ -53,7 +54,7 @@ CREATE TABLE IF NOT EXISTS {{schema}}.{{inbox}} (
     processed_at timestamptz NOT NULL,
     PRIMARY KEY (consumer, message_id)
 );
-CREATE INDEX IF NOT EXISTS {{inbox_processed_idx}} ON {{schema}}.{{inbox}} (processed_at);
+CREATE INDEX IF NOT EXISTS {{inbox_processed_idx}} ON {{schema}}.{{inbox}} (processed_at, consumer, message_id);
 
 CREATE TABLE IF NOT EXISTS {{schema}}.{{leases}} (
     name text PRIMARY KEY,

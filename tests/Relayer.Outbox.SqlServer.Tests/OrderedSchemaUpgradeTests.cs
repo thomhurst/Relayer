@@ -14,6 +14,7 @@ public sealed class OrderedSchemaUpgradeTests(SqlServerFixture database)
         await using var connection = new SqlConnection(database.ConnectionString);
         await connection.OpenAsync();
         await AssertParkedIndex(connection, data.Options);
+        await AssertIncludedColumn(connection, data.Options, "outbox_pending_idx", "created_at");
     }
 
     [Test]
@@ -108,7 +109,7 @@ public sealed class OrderedSchemaUpgradeTests(SqlServerFixture database)
 
         await using (var old = new SqlCommand($"""
             CREATE TABLE {table} (id binary(16) NOT NULL PRIMARY KEY, lane int NULL,
-                deliver_at datetimeoffset(7) NULL, claim_expires_at datetimeoffset(7) NULL,
+                ordering_key nvarchar(max) NULL, deliver_at datetimeoffset(7) NULL, claim_expires_at datetimeoffset(7) NULL,
                 status varchar(7) NOT NULL DEFAULT 'pending');
             INSERT INTO {table} (id, lane) VALUES (0x01900000000070008000000000000002, 0), (0x01900000000070008000000000000001, 0);
             """, connection))
@@ -153,8 +154,24 @@ public sealed class OrderedSchemaUpgradeTests(SqlServerFixture database)
         await Assert.That(await reader.ReadAsync()).IsFalse();
     }
 
+    private static async Task AssertIncludedColumn(SqlConnection connection, SqlServerOutboxOptions options,
+        string index, string column)
+    {
+        await using var command = new SqlCommand("""
+            SELECT COUNT(*) FROM sys.indexes AS i
+            JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+            WHERE i.object_id = OBJECT_ID(@table) AND i.name = @index AND ic.is_included_column = 1
+                AND COL_NAME(ic.object_id, ic.column_id) = @column
+            """, connection);
+        command.Parameters.AddWithValue("table", SqlServerOutboxSchema.Table(options));
+        command.Parameters.AddWithValue("index", options.TablePrefix + index);
+        command.Parameters.AddWithValue("column", column);
+        await Assert.That((int)(await command.ExecuteScalarAsync())!).IsEqualTo(1);
+    }
+
     private static async Task AssertParkedIndex(SqlConnection connection, SqlServerOutboxOptions options)
     {
+        await AssertIncludedColumn(connection, options, "outbox_parked_idx", "ordering_key");
         await using var command = new SqlCommand("""
             SELECT c.name, i.filter_definition
             FROM sys.indexes AS i

@@ -77,7 +77,11 @@ do not implement [fencing](outbox-stores.md#claims-and-outcomes).
 The outbox has a partial `(lane, ordering_key, seq)` index for parked-key barriers, a partial `(lane, seq)` index for `status = 'pending'` and a partial `deliver_at` index for non-null
 schedules. The pending sequence index covers ordered rows (`lane IS NOT NULL`); a separate partial `id` index
 covers unordered pending rows (`lane IS NULL`) for recovery without changing UUID scan cursors.
-The inbox has a `processed_at` retention index. Primary keys create their normal unique indexes.
+Retention cleanup reads dead rows in `(failed_at, id)` order and inbox rows in
+`(processed_at, consumer, message_id)` order. The `dead_retention_idx` and `inbox_processed_idx` indexes
+match these orders. On an existing store, rerun the creation script to add the missing dead-row index.
+If the inbox index covers only `processed_at`, replace it in your own migration using the new definition
+and your configured prefix.
 
 Creation uses `IF NOT EXISTS` for schemas, tables and indexes. Running the script again preserves existing data.
 It creates missing objects; it does **not** repair incompatible tables or upgrade an older schema. Review existing
