@@ -289,7 +289,7 @@ public sealed class ConsumePipelineBuilder
 
         using (var scope = _scopes.CreateScope())
         {
-            if (scope.ServiceProvider.GetService<UpcasterRegistry>() is { } upcasters)
+            if (scope.ServiceProvider.GetService<UpcasterRegistry>() is { HasSteps: true } upcasters)
             {
                 foreach (var descriptor in _handlers)
                 {
@@ -311,16 +311,19 @@ public sealed class ConsumePipelineBuilder
 
         AddAcceptedIdentities();
 
-        foreach (var identity in _dispatch.Keys.Union(_tombstones.Keys).ToArray())
+        if (_tombstones.Count != 0)
         {
-            _dispatch.TryGetValue(identity, out var value);
-            _tombstones.TryGetValue(identity, out var tombstone);
-            _dispatch[identity] = new NativeValueDispatch(value, tombstone).InvokeAsync;
+            foreach (var identity in _dispatch.Keys.Union(_tombstones.Keys).ToArray())
+            {
+                _dispatch.TryGetValue(identity, out var value);
+                _tombstones.TryGetValue(identity, out var tombstone);
+                _dispatch[identity] = new NativeValueDispatch(value, tombstone).InvokeAsync;
+            }
         }
 
         _built = true;
         return new ConsumePipeline(_scopes, _dispatch.ToFrozenDictionary(), _middleware, _failure, _classifier,
-            contextPoolCapacity, _failures, _telemetry, _settlement, _tracing, SingletonHandlerServices(), _validateSettlementRequest);
+            contextPoolCapacity, _failures, _telemetry, _settlement, _tracing, SingletonHandlerServices(), _validateSettlementRequest, _tombstones.Count != 0);
     }
 
     // The final registration of a service wins, matching how the container resolves it. Applications that
@@ -330,31 +333,10 @@ public sealed class ConsumePipelineBuilder
         // This scope lives as long as the consumer. It only resolves singletons, which the root owns.
         var scope = _scopes.CreateScope();
 
-        if (scope.ServiceProvider.GetService<IRelayerBuilder>() is { } builder)
+        if (scope.ServiceProvider.GetService<SingletonServices>() is { } singletons &&
+            _handlers.TrueForAll(handler => singletons.Contains(handler.HandlerType)))
         {
-            var singletons = new HashSet<Type>();
-
-            foreach (var service in builder.Services)
-            {
-                if (service.IsKeyedService)
-                {
-                    continue;
-                }
-
-                if (service.Lifetime == ServiceLifetime.Singleton)
-                {
-                    singletons.Add(service.ServiceType);
-                }
-                else
-                {
-                    singletons.Remove(service.ServiceType);
-                }
-            }
-
-            if (_handlers.TrueForAll(handler => singletons.Contains(handler.HandlerType)))
-            {
-                return scope.ServiceProvider;
-            }
+            return scope.ServiceProvider;
         }
 
         scope.Dispose();
@@ -401,8 +383,7 @@ public sealed class ConsumePipelineBuilder
 
             if (dispatch is null)
             {
-                throw new MessageDeserializationException(context.MessageType,
-                new InvalidOperationException("No handler is registered for this native value kind. Register IHandler<Tombstone<T>> for null values and IHandler<T> for non-null values."));
+                return ConsumePipeline.MissingValueHandler(context);
             }
 
             return dispatch(context);

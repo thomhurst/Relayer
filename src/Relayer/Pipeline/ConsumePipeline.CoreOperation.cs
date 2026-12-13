@@ -147,7 +147,7 @@ public sealed partial class ConsumePipeline
 
                             _stage = Stage.Handler;
                             _context.Dispatch = _owner.ResolveDispatch(_context);
-                            _pending = _owner._pipeline(_context).ConfigureAwait(false).GetAwaiter();
+                            _pending = (_owner._pipeline ?? _context.Dispatch)(_context).ConfigureAwait(false).GetAwaiter();
                             goto case Stage.Handler;
                         case Stage.PolicyAttempt:
                             _stage = Stage.PolicyAttempt;
@@ -187,7 +187,7 @@ public sealed partial class ConsumePipeline
                             }
 
                             _context.Dispatch = _owner.ResolveDispatch(_context);
-                            _pending = _owner._pipeline(_context).ConfigureAwait(false).GetAwaiter();
+                            _pending = (_owner._pipeline ?? _context.Dispatch)(_context).ConfigureAwait(false).GetAwaiter();
                             goto case Stage.PolicyHandler;
                         case Stage.PolicyHandler:
                             if (!AwaitPending())

@@ -61,7 +61,7 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
     public override IServiceProvider Services => _services ?? OpenDemandedScope();
 
     // Singleton handlers resolve without forcing a delivery scope.
-    internal IServiceProvider HandlerServices => _owner.SingletonHandlerServices ?? Services;
+    internal IServiceProvider? SingletonHandlerServices => _owner.SingletonHandlerServices;
 
     /// <inheritdoc />
     public override MessageFeatures Features

@@ -8,6 +8,8 @@ public sealed class UpcasterRegistry
     private readonly Dictionary<Type, UpcasterDescriptor> _steps = [];
     private bool _frozen;
 
+    internal bool HasSteps => _steps.Count != 0;
+
     /// <summary>Registers one upgrade from a contract to a newer version of the same stable name.</summary>
     /// <remarks>Each source contract has one upgrade. Register every contract in MessageTypes, including intermediate versions.</remarks>
     public UpcasterRegistry Add<TFrom, TTo>(IUpcaster<TFrom, TTo> upcaster)

@@ -37,7 +37,20 @@ public class ReceivePipelineTests
     }
 
     [Test]
-    public async Task Wire_match_retains_the_correct_delegate_across_pooled_deliveries()
+    public async Task Value_only_consumer_rejects_native_tombstones_before_deserialization()
+    {
+        await using var provider = Provider();
+        var receive = Pipeline(provider);
+        var error = await Assert.That(async () => await receive.ProcessAsync(new Incoming { Tombstone = true }))
+            .Throws<MessageDeserializationException>();
+        await Assert.That(error!.InnerException!.Message).Contains("native value kind");
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(0);
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(97)]
+    public async Task Wire_match_retains_the_correct_delegate_across_pooled_deliveries(int extraIdentities)
     {
         await using var provider = Provider();
         var calls = new List<int>();
@@ -60,6 +73,12 @@ public class ReceivePipelineTests
                 return default;
             }
         };
+
+        for (var i = 0; i < extraIdentities; i++)
+        {
+            dispatch.Add(new($"extra-{i}", 1), static _ => throw new InvalidOperationException());
+        }
+
         var consumer = new ConsumePipeline(provider.GetRequiredService<IServiceScopeFactory>(),
             dispatch.ToFrozenDictionary(), [], (_, error, _) =>
             {
