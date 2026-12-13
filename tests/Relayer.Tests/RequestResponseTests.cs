@@ -28,6 +28,8 @@ public sealed class RequestEchoHandler : IHandler<RpcRequest>
 
 public class RequestResponseTests
 {
+    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]
@@ -41,8 +43,6 @@ public class RequestResponseTests
             .WithMessage("The request exceeded its timeout while sending or waiting for a reply.");
         await Assert.That(caller.IsCancellationRequested).IsFalse();
     }
-
-    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
 
     [Test]
     public async Task Request_configuration_preserves_native_builders_and_composes_callbacks()
