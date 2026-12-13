@@ -258,8 +258,6 @@ if (((Get-ReasonReferences 'blocked by #12; run #45983690868' 7) -join ',') -ne 
     throw 'Workflow run IDs must not become issue references.'
 }
 
-Write-Host 'Issue/PR loop survey and fingerprint tests passed.'
-
 function Invoke-Locks($Arguments) { @{ ExitCode = 0; Output = $script:busy } }
 $TriageBatch = 1
 $pool = @(@{Kind='pr'; Number=1}, @{Kind='issue'; Number=2})
@@ -295,9 +293,15 @@ try {
     $failed = New-Item -ItemType Directory -Path (Join-Path $fixture 'failed')
     $broken = Join-Path $scriptDir 'broken.ps1'
     Set-Content $broken 'exit 1'
-    Invoke-LoopMaintenance $failed $broken (Join-Path $failed 'first.log') 'test/repo' 3>$null
+    $previousExitCode = $LASTEXITCODE
+    # Run the failing sweep in its own session like the driver. Actions exits with the last native exit code.
+    $job = Start-ThreadJob -ScriptBlock ${function:Invoke-LoopMaintenance} -ArgumentList $failed.FullName,$broken,(Join-Path $failed 'first.log'),'test/repo'
+    Receive-Job $job -Wait -AutoRemoveJob 3>$null
+    Assert-Equal $LASTEXITCODE $previousExitCode 'Expected sweep failure must not change the caller exit code'
     Invoke-LoopMaintenance $failed $sweep (Join-Path $failed 'second.log') 'test/repo'
-    Assert-Equal @(Get-Content (Join-Path $failed 'maintenance.jsonl')).Count 1 'A completed failure also consumes one maintenance interval'
+    $records = @(Get-Content (Join-Path $failed 'maintenance.jsonl') | ConvertFrom-Json)
+    Assert-Equal $records[0].success $false 'Record the failed sweep'
+    Assert-Equal $records.Count 1 'A completed failure also consumes one maintenance interval'
     $active = [IO.File]::Open((Join-Path $fixture 'issue-pr-loop.maintenance'), 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         Invoke-LoopMaintenance $fixture $sweep $log 'test/repo'
@@ -311,3 +315,5 @@ try {
     Invoke-LoopMaintenance $fixture $sweep $log 'test/repo'
     Assert-Equal @(Get-Content (Join-Path $fixture 'maintenance.jsonl')).Count 1 'Share a completed scan across drivers'
 } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
+
+Write-Host 'Issue/PR loop survey and fingerprint tests passed.'

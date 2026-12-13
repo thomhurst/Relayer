@@ -8,6 +8,7 @@ $publisher = Join-Path $testRoot 'publisher'
 $checkout = Join-Path $testRoot 'checkout'
 $report = Join-Path $testRoot 'report.txt'
 $previous = $env:RELAYER_GATE_SCRIPTS_COMMIT
+$previousExitCode = $LASTEXITCODE
 
 function Invoke-Git {
     git @args 2>&1 | Out-Null
@@ -88,4 +89,6 @@ finally {
     $env:RELAYER_GATE_SCRIPTS_COMMIT = $previous
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
+# The outside-checkout probe deliberately makes git fail. Keep its status out of the Actions wrapper.
+$global:LASTEXITCODE = $previousExitCode
 Write-Output 'OK gate scripts run from the base branch.'
