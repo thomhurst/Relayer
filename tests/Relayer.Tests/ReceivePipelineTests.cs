@@ -221,7 +221,7 @@ public class ReceivePipelineTests
         };
         var ordinary = Pipeline(provider);
         await Assert.That(async () => await ordinary.ProcessAsync(new Incoming())).Throws<ApplicationException>();
-        var optedIn = new ReceivePipeline<Incoming, Binding>(PipelineConsumer(provider), new HeaderNames(), 1, preserveSettledFailures: true);
+        var optedIn = new ReceivePipeline<Incoming, Binding>(ConsumerBuilder(provider).Build(1), new HeaderNames(), 1, preserveSettledFailures: true);
         SettledReceiveException? signal = null;
 
         try
@@ -410,6 +410,92 @@ public class ReceivePipelineTests
     }
 
     [Test]
+    public async Task ProcessSettledAsync_preserves_pre_cancelled_token_and_skips_handler_and_settlement()
+    {
+        await using var provider = Provider();
+        var settlements = 0;
+        var pipeline = SettledPipeline(provider, _ =>
+        {
+            settlements++;
+            return default;
+        });
+        var token = new CancellationToken(canceled: true);
+
+        var pending = pipeline.ProcessSettledAsync(new Incoming(), token);
+        await Assert.That(pending.IsCanceled).IsTrue();
+        var error = await Assert.That(async () => await pending).Throws<OperationCanceledException>();
+
+        await Assert.That(error!.CancellationToken).IsEqualTo(token);
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(0);
+        await Assert.That(settlements).IsEqualTo(0);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ProcessSettledAsync_waits_for_settlement_and_reuses_clean_state(bool suspend, bool fail)
+    {
+        await using var provider = Provider();
+        var first = new Incoming();
+        var second = new Incoming();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new InvalidOperationException("Settlement failed");
+        var calls = new List<(NativeMessage<Incoming> Feature, Incoming Message)>();
+        var pipeline = SettledPipeline(provider, context =>
+        {
+            var feature = context.Features.GetRequired<NativeMessage<Incoming>>();
+            calls.Add((feature, feature.Message));
+
+            if (calls.Count != 1)
+            {
+                return default;
+            }
+
+            if (suspend)
+            {
+                return new ValueTask(gate.Task);
+            }
+
+            return fail ? throw failure : default;
+        });
+
+        var pending = pipeline.ProcessSettledAsync(first);
+        await Assert.That(calls.Count).IsEqualTo(1);
+        await Assert.That(calls[0].Message).IsSameReferenceAs(first);
+        await Assert.That(pending.IsCompleted).IsEqualTo(!suspend);
+
+        if (suspend && fail)
+        {
+            gate.SetException(failure);
+        }
+        else if (suspend)
+        {
+            gate.SetResult();
+        }
+
+        if (fail)
+        {
+            var thrown = await Assert.That(async () => await pending).Throws<InvalidOperationException>();
+            await Assert.That(thrown).IsSameReferenceAs(failure);
+        }
+        else
+        {
+            await pending;
+        }
+
+        await Assert.That(calls[0].Feature.Message).IsNull();
+        await pipeline.ProcessSettledAsync(second);
+
+        await Assert.That(calls.Count).IsEqualTo(2);
+        await Assert.That(calls[1].Feature).IsSameReferenceAs(calls[0].Feature);
+        await Assert.That(calls[1].Message).IsSameReferenceAs(second);
+        await Assert.That(calls[1].Feature.Message).IsNull();
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(2);
+    }
+
+    [Test]
     public async Task Warmed_receive_state_and_feature_reuse_add_no_allocations_beyond_native_DI_scope()
     {
         await using var provider = Provider();
@@ -523,16 +609,21 @@ public class ReceivePipelineTests
 
     private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, ConsumeFailureDelegate? failure = null)
     {
-        return new(PipelineConsumer(provider, failure), new HeaderNames(), 1);
+        return new(ConsumerBuilder(provider, failure).Build(1), new HeaderNames(), 1);
     }
 
-    private static ConsumePipeline PipelineConsumer(ServiceProvider provider, ConsumeFailureDelegate? failure = null)
+    private static ReceivePipeline<Incoming, Binding> SettledPipeline(ServiceProvider provider, ConsumeDelegate settle)
+    {
+        return new(ConsumerBuilder(provider).Settle(settle).Build(1), new HeaderNames(), 1);
+    }
+
+    private static ConsumePipelineBuilder ConsumerBuilder(ServiceProvider provider, ConsumeFailureDelegate? failure = null)
     {
         var control = provider.GetRequiredService<Control>();
         return new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<MessageTypeRegistry>(), new Serializer(control),
             failure ?? (static (_, error, _) => ValueTask.FromException(error)))
-            .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>()).Build(1);
+            .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>());
     }
 
     [Message("payload")]
