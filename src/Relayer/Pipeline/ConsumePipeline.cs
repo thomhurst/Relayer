@@ -329,13 +329,7 @@ public sealed partial class ConsumePipeline
 
     internal void Return(DefaultMessageContext context)
     {
-        if (IsBatch)
-        {
-            _contexts.TryReturn(context, context.PoolSlot);
-        }
-        else
-        {
-            _contexts.TryReturn(context);
-        }
+        // Every pooled context owns a fixed slot; overflow contexts (slot -1) are left for collection.
+        _contexts.TryReturn(context, context.PoolSlot);
     }
 }

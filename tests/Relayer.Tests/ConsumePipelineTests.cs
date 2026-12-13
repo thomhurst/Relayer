@@ -221,6 +221,24 @@ public class ConsumePipelineTests
     }
 
     [Test]
+    public async Task Single_message_pool_keeps_its_own_contexts_when_an_overflow_context_returns_first()
+    {
+        await using var provider = Provider();
+        var pipeline = Builder(provider).Handler(Descriptor(provider)).Build(contextPoolCapacity: 1);
+        var pooled = pipeline.RentContext(Message());
+        var overflow = pipeline.RentContext(Message());
+        await pipeline.ProcessAsync(pooled);
+        await pipeline.ProcessAsync(overflow);
+
+        overflow.Dispose();
+        pooled.Dispose();
+
+        using var next = pipeline.RentContext(Message());
+        await Assert.That(next).IsSameReferenceAs(pooled);
+        await pipeline.ProcessAsync(next);
+    }
+
+    [Test]
     public async Task Concurrent_deliveries_have_distinct_contexts_scopes_and_handlers()
     {
         await using var provider = Provider();

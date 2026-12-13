@@ -102,9 +102,9 @@ public class SlotPoolTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task Concurrent_renters_have_exclusive_ownership(bool guarded)
+    public async Task Concurrent_renters_have_exclusive_ownership(bool singlePage)
     {
-        var pool = guarded ? new SlotPool<Lease>(16, 16) : new SlotPool<Lease>(pageSize: 2);
+        var pool = singlePage ? new SlotPool<Lease>(16, 16) : new SlotPool<Lease>(pageSize: 2);
 
         for (var i = 0; i < 16; i++)
         {
@@ -118,7 +118,7 @@ public class SlotPoolTests
 
             for (var i = 0; i < 1000; i++)
             {
-                var item = (guarded ? pool.TryRentGuarded() : pool.TryRent()) ?? new();
+                var item = pool.TryRent() ?? new();
 
                 if (Interlocked.Exchange(ref item.InUse, 1) != 0)
                 {
@@ -132,14 +132,7 @@ public class SlotPoolTests
                     throw new InvalidOperationException("Ownership changed while rented.");
                 }
 
-                if (guarded)
-                {
-                    pool.TryReturnGuarded(item);
-                }
-                else
-                {
-                    pool.TryReturn(item);
-                }
+                pool.TryReturn(item);
             }
         }).ToArray();
         start.SetResult();

@@ -36,7 +36,8 @@ internal sealed class RequestReplies<TRequest, TResponse>(string transport, stri
 
         for (var i = 0; i < _pending.Length; i++)
         {
-            if (Interlocked.CompareExchange(ref _pending[i], pending, null) is null)
+            if (Volatile.Read(ref _pending[i]) is null &&
+                Interlocked.CompareExchange(ref _pending[i], pending, null) is null)
             {
                 // No reply can know the new identity until the request is sent.
                 pending.SetSlot(i);

@@ -16,7 +16,8 @@ public sealed class SagaExecution<TState, TMessage> where TState : SagaData
         {
             for (var i = 0; i < segment.Items.Length; i++)
             {
-                if (Interlocked.Exchange(ref segment.Items[i], null) is { } operation)
+                if (Volatile.Read(ref segment.Items[i]) is not null &&
+                    Interlocked.Exchange(ref segment.Items[i], null) is { } operation)
                 {
                     return operation.Start(handler, message, context, cancellation);
                 }
@@ -34,7 +35,8 @@ public sealed class SagaExecution<TState, TMessage> where TState : SagaData
         {
             for (var i = 0; i < segment.Items.Length; i++)
             {
-                if (Interlocked.CompareExchange(ref segment.Items[i], operation, null) is null)
+                if (Volatile.Read(ref segment.Items[i]) is null &&
+                    Interlocked.CompareExchange(ref segment.Items[i], operation, null) is null)
                 {
                     return;
                 }

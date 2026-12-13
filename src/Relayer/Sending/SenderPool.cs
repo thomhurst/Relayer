@@ -27,7 +27,7 @@ internal sealed class SenderPool(SendPipeline pipeline)
             return new Sender(_pipeline, outbox) { Tenant = tenant };
         }
 
-        var sender = first.TryRentGuarded() ?? new PooledSender(this, _pipeline);
+        var sender = first.TryRent() ?? new PooledSender(this, _pipeline);
         sender.Outbox = outbox;
         sender.Tenant = tenant;
         return sender;
@@ -35,7 +35,7 @@ internal sealed class SenderPool(SendPipeline pipeline)
 
     private void Return(PooledSender sender)
     {
-        _senders!.TryReturnGuarded(sender);
+        _senders!.TryReturn(sender);
     }
 
     private SlotPool<PooledSender> CreatePool()

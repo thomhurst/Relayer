@@ -212,13 +212,13 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
     private Operation Rent()
     {
-        return _operations.TryRentGuarded() ?? new Operation(this);
+        return _operations.TryRent() ?? new Operation(this);
     }
 
     private void Return(Operation operation)
     {
         // Large messages and bursts cannot permanently enlarge the idle pool (D52).
-        if (operation.CanRetain && _operations.TryReturnGuarded(operation))
+        if (operation.CanRetain && _operations.TryReturn(operation))
         {
             return;
         }

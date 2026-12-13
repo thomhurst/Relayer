@@ -24,7 +24,9 @@ internal sealed class SlotPool<T> where T : class
         {
             for (var i = 0; i < page.Slots.Length; i++)
             {
-                if (Interlocked.Exchange(ref page.Slots[i], null) is { } item)
+                // Plain reads skip unavailable slots without taking the cache line exclusively.
+                if (Volatile.Read(ref page.Slots[i]) is not null &&
+                    Interlocked.Exchange(ref page.Slots[i], null) is { } item)
                 {
                     return Unsafe.As<T>(item);
                 }
@@ -43,7 +45,8 @@ internal sealed class SlotPool<T> where T : class
         {
             for (var i = 0; i < page.Slots.Length; i++)
             {
-                if (Interlocked.CompareExchange(ref page.Slots[i], item, null) is null)
+                if (Volatile.Read(ref page.Slots[i]) is null &&
+                    Interlocked.CompareExchange(ref page.Slots[i], item, null) is null)
                 {
                     return true;
                 }
@@ -68,41 +71,6 @@ internal sealed class SlotPool<T> where T : class
         }
     }
 
-    // Fixed sender pools avoid atomic writes to slots already known to be unavailable.
-    internal T? TryRentGuarded()
-    {
-        System.Diagnostics.Debug.Assert(_pageSize == _capacity);
-        var slots = _first.Slots;
-
-        for (var i = 0; i < slots.Length; i++)
-        {
-            if (Volatile.Read(ref slots[i]) is not null &&
-                Interlocked.Exchange(ref slots[i], null) is { } item)
-            {
-                return Unsafe.As<T>(item);
-            }
-        }
-
-        return null;
-    }
-
-    internal bool TryReturnGuarded(T item)
-    {
-        System.Diagnostics.Debug.Assert(_pageSize == _capacity);
-        var slots = _first.Slots;
-
-        for (var i = 0; i < slots.Length; i++)
-        {
-            if (Volatile.Read(ref slots[i]) is null &&
-                Interlocked.CompareExchange(ref slots[i], item, null) is null)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     // Indexed owners use one fixed page so slot identity remains stable through a batch.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal T? TryRent(ref int cursor)
@@ -120,7 +88,8 @@ internal sealed class SlotPool<T> where T : class
                 index -= slots.Length;
             }
 
-            if (Interlocked.Exchange(ref slots[index], null) is not { } item)
+            if (Volatile.Read(ref slots[index]) is null ||
+                Interlocked.Exchange(ref slots[index], null) is not { } item)
             {
                 continue;
             }
