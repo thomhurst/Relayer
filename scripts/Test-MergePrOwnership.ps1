@@ -56,6 +56,7 @@ try {
         Invoke-TestGit -C $repo config user.email 'merge-owner@example.invalid'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Merge-Pr.ps1') -Destination (Join-Path $repo 'scripts/Merge-Pr.ps1')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'WorktreeCleanup.ps1') -Destination (Join-Path $repo 'scripts/WorktreeCleanup.ps1')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'FilesystemPath.ps1') -Destination (Join-Path $repo 'scripts/FilesystemPath.ps1')
         if ($scenario -eq 'cleanup-failure') {
             # Inject an inspection failure after ownership has been acquired. The
             # real wrapper must report merge success, preserve branches and release
