@@ -6,6 +6,19 @@ namespace Relayer.Nats.Tests;
 public class NatsSendOperationTests
 {
     [Test]
+    public async Task Synchronous_success_returns_the_operation_without_a_completion_source()
+    {
+        var pool = new NatsNativeTransport.Endpoint(null!, false);
+        var operation = pool.Rent();
+        operation.Headers["ce-id"] = "original";
+        var send = operation.Track(ValueTask.FromResult(new PubAckResponse { Stream = "events", Seq = 1 }));
+        await Assert.That(send.Equals(ValueTask.CompletedTask)).IsTrue();
+        await send;
+        await Assert.That(operation.Headers.Count).IsEqualTo(0);
+        await Assert.That(ReferenceEquals(pool.Rent(), operation)).IsTrue();
+    }
+
+    [Test]
     public async Task Cancelled_native_publication_returns_the_operation_after_observation()
     {
         var pool = new NatsNativeTransport.Endpoint(null!, false);
@@ -13,6 +26,7 @@ public class NatsSendOperationTests
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         var send = operation.Track(ValueTask.FromCanceled<PubAckResponse>(cancellation.Token));
+        await Assert.That(send.IsCanceled).IsTrue();
         await Assert.ThrowsAsync<OperationCanceledException>(async () => await send);
         await Assert.That(ReferenceEquals(pool.Rent(), operation)).IsTrue();
     }

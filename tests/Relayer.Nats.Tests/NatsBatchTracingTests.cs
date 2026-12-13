@@ -11,6 +11,37 @@ namespace Relayer.Nats.Tests;
 public class NatsBatchTracingTests
 {
     [Test]
+    public async Task Untraced_batch_drains_admitted_sends_after_a_rejection_and_stops_before_next_window()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        var subject = TestContext.Current!.Isolation.GetIsolatedName("batch_rejection");
+        await using var native = new NatsConnection(broker.Options());
+        var jetStream = new NatsJSContext(native);
+        await jetStream.CreateStreamAsync(new(subject, [subject]), token);
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.Nats("nats", nats =>
+        {
+            nats.Options.Configure(options => options.ConnectionOptions = broker.Options());
+            nats.Send<ExecutionMessage>(subject);
+        }));
+        await using var provider = services.BuildServiceProvider();
+        var transport = provider.GetRequiredService<ITransport>();
+        await transport.StartAsync(token);
+        await Assert.That(transport.GetCapabilities(subject).MaxBatchSize).IsEqualTo(64);
+        var options = new SendOptions();
+        options.Nats(headers => headers["Nats-Expected-Stream"] = "wrong");
+        var messages = new OutgoingMessage[65];
+        Array.Fill(messages, new OutgoingMessage(subject, "payload"u8.ToArray()));
+        messages[0] = new(subject, "reject"u8.ToArray(), options: options);
+
+        await Assert.ThrowsAsync<NatsJSApiException>(async () => await transport.SendBatchAsync(messages, token));
+        var stream = await jetStream.GetStreamAsync(subject, cancellationToken: token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(63L);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Batch_tracing_preserves_confirmed_publications_in_input_order(bool mixedSubjects)

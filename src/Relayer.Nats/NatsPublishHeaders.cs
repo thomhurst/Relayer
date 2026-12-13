@@ -1,6 +1,7 @@
 using System.Buffers;
 using Microsoft.Extensions.Primitives;
 using NATS.Client.Core;
+using Relayer.Transports;
 
 namespace Relayer.Nats;
 
@@ -11,9 +12,38 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
     : NatsHeaders(new Dictionary<string, StringValues>(16, caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase)),
       INatsSerializeWithContext<ReadOnlyMemory<byte>>
 {
+    private readonly StringComparison _comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    private int _expectedCount;
     internal bool IsFailureCopy;
     internal StringValues TraceParent;
     internal StringValues TraceState;
+
+    internal void Prepare(in OutgoingMessage message)
+    {
+        foreach (var header in message.Headers.Span)
+        {
+            var value = header.Value.ToString();
+            this[header.Key] = value;
+
+            if (header.Key.Equals("traceparent", _comparison))
+            {
+                TraceParent = value;
+            }
+            else if (header.Key.Equals("tracestate", _comparison))
+            {
+                TraceState = value;
+            }
+        }
+
+        if (message.HasNativeConfigurators)
+        {
+            message.ApplyNative(this);
+            TryGetValue("traceparent", out TraceParent);
+            TryGetValue("tracestate", out TraceState);
+        }
+
+        _expectedCount = Count;
+    }
 
     public void Serialize(IBufferWriter<byte> writer, ReadOnlyMemory<byte> value)
     {
@@ -34,6 +64,11 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
             headers.Remove("Nats-Expected-Last-Sequence");
             headers.Remove("Nats-Expected-Last-Subject-Sequence");
             headers.Remove("Nats-Expected-Last-Subject-Sequence-Subject");
+        }
+        else if (TraceParent.Count == 0 && TraceState.Count == 0 && headers.Count == _expectedCount)
+        {
+            Serialize(writer, value);
+            return;
         }
 
         if (TraceParent.Count > 0)
@@ -60,6 +95,7 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
     internal void Reset()
     {
         Clear();
+        _expectedCount = 0;
         IsFailureCopy = false;
         TraceParent = default;
         TraceState = default;

@@ -42,7 +42,7 @@ internal sealed class NatsSendOperation : IValueTaskSource
         }
         catch (Exception error)
         {
-            Finish(error);
+            Signal(Reset(error));
         }
 
         return new(this, version);
@@ -51,19 +51,26 @@ internal sealed class NatsSendOperation : IValueTaskSource
     internal ValueTask Track(ValueTask<PubAckResponse> pending, SendTracing.NativeSendOperation duration = default)
     {
         _duration = duration;
-        _context = ExecutionContext.Capture();
         var version = _completion.Version;
         _pending = pending.ConfigureAwait(false).GetAwaiter();
 
         if (_pending.IsCompleted)
         {
-            Complete();
-        }
-        else
-        {
-            _pending.UnsafeOnCompleted(_complete);
+            var failure = Consume();
+
+            if (failure is not null)
+            {
+                // Preserve cancellation status and the native exception until observed.
+                _completion.SetException(failure);
+                return new(this, version);
+            }
+
+            _pool.Return(this);
+            return ValueTask.CompletedTask;
         }
 
+        _context = duration.IsEnabled ? ExecutionContext.Capture() : null;
+        _pending.UnsafeOnCompleted(_complete);
         return new(this, version);
     }
 
@@ -81,6 +88,11 @@ internal sealed class NatsSendOperation : IValueTaskSource
 
     private void Complete()
     {
+        Signal(Consume());
+    }
+
+    private Exception? Consume()
+    {
         Exception? failure = null;
 
         try
@@ -92,10 +104,10 @@ internal sealed class NatsSendOperation : IValueTaskSource
             failure = error;
         }
 
-        Finish(failure);
+        return Reset(failure);
     }
 
-    private void Finish(Exception? failure)
+    private Exception? Reset(Exception? failure)
     {
         _pending = default;
         _context = null;
@@ -111,6 +123,12 @@ internal sealed class NatsSendOperation : IValueTaskSource
         {
             failure = error;
         }
+
+        return failure;
+    }
+
+    private void Signal(Exception? failure)
+    {
         // Completion can run the caller inline, returning this object and starting another
         // publication. Do not access any operation fields after publishing the result.
         if (failure is null)
