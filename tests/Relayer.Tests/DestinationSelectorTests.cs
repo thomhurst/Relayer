@@ -157,6 +157,50 @@ public class DestinationSelectorTests
     }
 
     [Test]
+    public async Task Null_arguments_fail_before_configuration_and_leave_no_partial_declarations()
+    {
+        string? singleDestination = null;
+        string? destinations = null;
+        string? selector = null;
+        string? source = null;
+        string? configure = null;
+        bool callbackRan = false;
+
+        using var host = Host(t =>
+        {
+            Action<RouteBuilder<RegionalOrder>> configureRoute = _ => callbackRan = true;
+            singleDestination = Assert.Throws<ArgumentNullException>(() =>
+                t.Send<RegionalOrder>((string)null!, configureRoute))!.ParamName;
+            destinations = Assert.Throws<ArgumentNullException>(() =>
+                t.Send<RegionalOrder>(null!, static order => order.Topic, configureRoute))!.ParamName;
+            selector = Assert.Throws<ArgumentNullException>(() =>
+                t.Send<RegionalOrder>(["regional-us"], null!, configureRoute))!.ParamName;
+            source = Assert.Throws<ArgumentNullException>(() =>
+                t.Consume(null!, c =>
+                {
+                    callbackRan = true;
+                    c.Handler<UsHandler>();
+                }))!.ParamName;
+            configure = Assert.Throws<ArgumentNullException>(() =>
+                t.Consume("regional-us", null!))!.ParamName;
+
+            t.Send<RegionalOrder>("regional-eu");
+            t.Consume("regional-eu", c => c.Handler<EuHandler>());
+        });
+
+        await Assert.That(singleDestination).IsEqualTo("destination");
+        await Assert.That(destinations).IsEqualTo("destinations");
+        await Assert.That(selector).IsEqualTo("destination");
+        await Assert.That(source).IsEqualTo("source");
+        await Assert.That(configure).IsEqualTo("configure");
+        await Assert.That(callbackRan).IsFalse();
+
+        var transport = host.Services.GetRequiredService<RelayerConfiguration>().Transports.Single();
+        await Assert.That(transport.Routes.Single().Destination).IsEqualTo("regional-eu");
+        await Assert.That(transport.Consumers.Single().Source).IsEqualTo("regional-eu");
+    }
+
+    [Test]
     public async Task Outbox_rows_store_the_selected_destination()
     {
         var outbox = new RecordingOutbox();
