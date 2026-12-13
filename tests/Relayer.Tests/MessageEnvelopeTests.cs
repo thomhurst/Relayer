@@ -127,6 +127,31 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Partial_trace_context_writes_only_CloudEvents_attributes(bool missingTraceId)
+    {
+        var names = new HeaderNames();
+        var envelope = new MessageEnvelope(new MessageType("orders", 1), "/orders", names);
+        var context = new ActivityContext(
+            missingTraceId ? default : ActivityTraceId.CreateRandom(),
+            missingTraceId ? ActivitySpanId.CreateRandom() : default,
+            ActivityTraceFlags.Recorded, "vendor=value");
+        var metadata = MessageEnvelopeMetadata.Create(context);
+        var message = new NativeMessage(false);
+        message.Values[names.TraceParent] = new WireString("stale");
+        message.Values[names.TraceState] = new WireString("stale");
+        var headers = new SendHeaders();
+
+        envelope.Write<NativeMessage, NativeBinding>(message, metadata);
+        envelope.WriteToEmpty(headers, metadata);
+
+        string[] expected = [names.Id, names.Type, names.Source, names.Time, names.SpecVersion];
+        await Assert.That(message.Values.Keys).IsEquivalentTo(expected);
+        await Assert.That(headers.Written.ToArray().Select(header => header.Key)).IsEquivalentTo(expected);
+    }
+
+    [Test]
     public async Task Writer_uses_creation_context_instead_of_ambient_activity()
     {
         var names = new HeaderNames();
