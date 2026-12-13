@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Relayer.InMemory;
+using Relayer.Pipeline;
 
 namespace Relayer.Tests;
 
@@ -295,19 +296,73 @@ public class BuilderTests
     }
 
     [Test]
+    public async Task Consumer_rejects_null_arguments_and_accepts_valid_configuration()
+    {
+        static string? RejectedParameter(Action configure)
+        {
+            try
+            {
+                configure();
+                return null;
+            }
+            catch (ArgumentNullException error)
+            {
+                return error.ParamName;
+            }
+        }
+
+        var services = new ServiceCollection();
+        var failures = FailureOptions.None;
+        var classifier = new DefaultFailureClassifier();
+        string? pipelineParameter = null;
+        string? failureParameter = null;
+        string? classifierParameter = null;
+        services.AddRelayer(relayer => relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", transport =>
+            transport.Consume("orders", consumer =>
+            {
+                pipelineParameter = RejectedParameter(() => consumer.ConfigurePipeline(null!));
+                consumer.ConfigurePipeline(_ =>
+                {
+                });
+                failureParameter = RejectedParameter(() => consumer.Failures(null!));
+                consumer.Failures(failures);
+                classifierParameter = RejectedParameter(() => consumer.Classify(null!));
+                consumer.Classify(classifier);
+            })));
+
+        await Assert.That(pipelineParameter).IsEqualTo("configure");
+        await Assert.That(failureParameter).IsEqualTo("options");
+        await Assert.That(classifierParameter).IsEqualTo("classifier");
+
+        await using var provider = services.BuildServiceProvider();
+        var registered = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0];
+        await Assert.That(registered.PipelineConfiguration.Count).IsEqualTo(1);
+        await Assert.That(registered.Failure).IsSameReferenceAs(failures);
+        await Assert.That(registered.FailureClassifier).IsSameReferenceAs(classifier);
+    }
+
+    [Test]
     public async Task Captured_builders_cannot_add_declarations_after_registration()
     {
         IRelayerBuilder? root = null;
         TransportBuilder<BrokerOptions, ConsumerOptions>? transport = null;
         ConsumerBuilder<ConsumerOptions>? consumer = null;
         RouteBuilder<OrderPlaced>? route = null;
-        new ServiceCollection().AddRelayer(relayer =>
+        var services = new ServiceCollection();
+        services.AddRelayer(relayer =>
         {
             root = relayer;
             relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", b =>
             {
                 transport = b;
-                b.Send<OrderPlaced>("orders", r => route = r);
+                b.Send<OrderPlaced>("orders", r =>
+                {
+                    route = r;
+                    r.SendOptions = new()
+                    {
+                        Source = "/original"
+                    };
+                });
                 b.Consume("orders", c => consumer = c);
             });
         });
@@ -321,8 +376,14 @@ public class BuilderTests
         var serviceCount = root!.Services.Count;
         await Assert.That(() => consumer!.Handler<OrderHandler>()).Throws<InvalidOperationException>();
         await Assert.That(root.Services.Count).IsEqualTo(serviceCount);
-        await Assert.That(() => route!.OrderingKey(_ => "late")).Throws<InvalidOperationException>();
         await Assert.That(() => root!.TopologyMode = TopologyMode.None).Throws<InvalidOperationException>();
+        await Assert.That(() => route!.OrderingKey(_ => "late")).Throws<InvalidOperationException>();
+        await Assert.That(() => route!.SendOptions = new() { Source = "/late" }).Throws<InvalidOperationException>();
+        await Assert.That(route!.SendOptions.Source).IsEqualTo("/original");
+
+        await using var provider = services.BuildServiceProvider();
+        var registered = provider.GetRequiredService<RelayerConfiguration>().Transports[0].Routes[0];
+        await Assert.That(registered.SendOptions.Source).IsEqualTo("/original");
     }
 
     [Test]
