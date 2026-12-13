@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Frozen;
 using BenchmarkDotNet.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.Pipeline;
@@ -59,33 +58,18 @@ public class ReceivePipelineBenchmarks
             new ConsumerBuilder<object>(r.Services, r.Infrastructure().Handlers, "manual").Handler<Handler>().Handler<TombstoneHandler>();
         });
         _provider = services.BuildServiceProvider();
-        _consumer = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
+        var builder = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
                 _provider.GetRequiredService<MessageTypeRegistry>(), _serializer,
                 static (_, error, _) => ValueTask.FromException(error))
             .Handler(_provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>())
-            .Handler(_provider.GetRequiredService<HandlerRegistry>().GetHandler<Tombstone<Payload>, TombstoneHandler>()).Build(1);
-        // Alias identities reuse the same dispatch work to isolate wire matching at scale.
-        using (var context = _consumer.RentContext(new ConsumeMessage
+            .Handler(_provider.GetRequiredService<HandlerRegistry>().GetHandler<Tombstone<Payload>, TombstoneHandler>());
+        // Exercise the same composed delegates and singleton policy at every table size.
+        for (var i = 1; i < HandledIdentityCount; i++)
         {
-            MessageId = "setup",
-            MessageType = new("benchmark.payload", 1),
-            Body = ReadOnlySequence<byte>.Empty
-        }))
-        {
-            var dispatch = _consumer.ResolveDispatch(context);
-            var identities = new Dictionary<MessageType, ConsumeDelegate>();
-            identities.Add(new("benchmark.payload", 1), dispatch);
-
-            for (var i = 1; i < HandledIdentityCount; i++)
-            {
-                identities.Add(new($"benchmark.padding-{i}", 1), dispatch);
-            }
-
-            _consumer = new ConsumePipeline(_provider.GetRequiredService<IServiceScopeFactory>(),
-                identities.ToFrozenDictionary(), [], static (_, error, _) => ValueTask.FromException(error),
-                new DefaultFailureClassifier(), 1, null, null, null, null);
+            builder.Accepts<Payload>(new MessageType($"benchmark.padding-{i}", 1));
         }
 
+        _consumer = builder.Build(1);
         _receive = new(_consumer, new HeaderNames(), 1);
         _incoming = new Incoming(Utf8Headers ? new WireString("benchmark.payload;v=1"u8.ToArray()) : new("benchmark.payload;v=1"));
         _tombstone = new Incoming(_incoming.Type, tombstone: true);

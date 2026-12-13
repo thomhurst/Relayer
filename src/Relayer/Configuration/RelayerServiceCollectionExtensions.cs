@@ -62,6 +62,7 @@ public static class RelayerServiceCollectionExtensions
         services.AddSingleton(builder.Handlers);
         services.AddSingleton(builder.Upcasters);
         services.AddSingleton<IRelayerBuilder>(builder);
+        services.AddSingleton<SingletonServices>();
         services.AddSingleton(new RelayerConfiguration(builder.TopologyMode, builder.Transports.ToArray()));
         services.AddSingleton<ITopology, Topology>();
         services.AddSingleton<RelayerConfigurationValidator>();
@@ -72,4 +73,34 @@ public static class RelayerServiceCollectionExtensions
     }
 
     private sealed class RegistrationInProgress;
+}
+
+internal sealed class SingletonServices
+{
+    private readonly HashSet<Type> _types = [];
+
+    public SingletonServices(IRelayerBuilder builder)
+    {
+        foreach (var service in builder.Services)
+        {
+            if (service.IsKeyedService)
+            {
+                continue;
+            }
+
+            if (service.Lifetime == ServiceLifetime.Singleton)
+            {
+                _types.Add(service.ServiceType);
+            }
+            else
+            {
+                _types.Remove(service.ServiceType);
+            }
+        }
+    }
+
+    internal bool Contains(Type type)
+    {
+        return _types.Contains(type);
+    }
 }

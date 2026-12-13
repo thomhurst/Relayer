@@ -68,18 +68,43 @@ public abstract class HandlerDescriptor<TMessage>(Type handlerType)
         return new UpcastDispatch((UpcastReader<TMessage>)reader, this).InvokeAsync;
     }
 
+    // Descriptors can be shared by several providers. Keep the cache on the composed delegate.
+    internal abstract class HandlerDispatch(HandlerDescriptor<TMessage> descriptor)
+    {
+        private volatile IHandlerMarker? _singleton;
+
+        protected ValueTask InvokeHandlerAsync(DefaultMessageContext context, TMessage message)
+        {
+            var handler = _singleton ?? ResolveHandler(context);
+            return descriptor.DispatchAsync(handler, message, context, context.CancellationToken);
+        }
+
+        private IHandlerMarker ResolveHandler(DefaultMessageContext context)
+        {
+            if (context.SingletonHandlerServices is not { } services)
+            {
+                return descriptor.Resolve(context.Services);
+            }
+
+            // Concurrent first deliveries can resolve the same DI singleton. Publish only after success.
+            _singleton = descriptor.Resolve(services);
+            return _singleton;
+        }
+    }
+
     private sealed class UpcastDispatch(UpcastReader<TMessage> reader, HandlerDescriptor<TMessage> descriptor)
+        : HandlerDispatch(descriptor)
     {
         public ValueTask InvokeAsync(MessageContext context)
         {
             var incoming = (DefaultMessageContext)context;
             var message = reader.Read(incoming);
-            var handler = descriptor.Resolve(incoming.HandlerServices);
-            return descriptor.DispatchAsync(handler, message, context, context.CancellationToken);
+            return InvokeHandlerAsync(incoming, message);
         }
     }
 
     private sealed class Dispatch(Func<ReadOnlySequence<byte>, TMessage> deserialize, HandlerDescriptor<TMessage> descriptor)
+        : HandlerDispatch(descriptor)
     {
         public ValueTask InvokeAsync(MessageContext context)
         {
@@ -99,8 +124,7 @@ public abstract class HandlerDescriptor<TMessage>(Type handlerType)
                 throw new MessageDeserializationException(context.MessageType, error);
             }
 
-            var handler = descriptor.Resolve(incoming.HandlerServices);
-            return descriptor.DispatchAsync(handler, message, context, context.CancellationToken);
+            return InvokeHandlerAsync(incoming, message);
         }
     }
 }
@@ -127,13 +151,16 @@ public abstract class TombstoneHandlerDescriptor<T>(Type handlerType) : HandlerD
 
     internal sealed override ConsumeDelegate CreateConsumeDelegate(IMessageSerializer serializer)
     {
-        return InvokeAsync;
+        return new TombstoneDispatch(this).InvokeAsync;
     }
 
-    private ValueTask InvokeAsync(MessageContext context)
+    private sealed class TombstoneDispatch(TombstoneHandlerDescriptor<T> descriptor) : HandlerDispatch(descriptor)
     {
-        var incoming = (DefaultMessageContext)context;
-        var key = incoming.TombstoneKey ?? throw new MessageEnvelopeException("A typed tombstone requires a non-null native key.");
-        return DispatchAsync(Resolve(incoming.HandlerServices), Tombstone.For<T>(key), context, context.CancellationToken);
+        internal ValueTask InvokeAsync(MessageContext context)
+        {
+            var incoming = (DefaultMessageContext)context;
+            var key = incoming.TombstoneKey ?? throw new MessageEnvelopeException("A typed tombstone requires a non-null native key.");
+            return InvokeHandlerAsync(incoming, Tombstone.For<T>(key));
+        }
     }
 }

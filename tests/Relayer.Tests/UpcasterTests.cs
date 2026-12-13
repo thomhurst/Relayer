@@ -10,6 +10,56 @@ namespace Relayer.Tests;
 public class UpcasterTests
 {
     [Test]
+    public async Task Singleton_resolution_is_lazy_and_cached_for_direct_and_upcast_dispatch()
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(r =>
+        {
+            r.AddMessageTypesFromThisAssembly();
+            r.Infrastructure().Upcasters.Add(new SecondUpgrade());
+        });
+        services.AddSingleton<OldHandler>();
+        var descriptor = new CountingDescriptor();
+        await using var provider = services.BuildServiceProvider();
+        var pipeline = Builder(provider).Handler(descriptor).Build(1);
+        await Assert.That(descriptor.Resolutions).IsEqualTo(0);
+
+        foreach (var version in new[] { 2, 3, 2, 3 })
+        {
+            using var context = pipeline.RentContext(Message(provider, version));
+            await pipeline.ProcessAsync(context);
+        }
+
+        await Assert.That(descriptor.Resolutions).IsEqualTo(2);
+        await Assert.That(descriptor.Calls).IsEqualTo(4);
+    }
+
+    private sealed class CountingDescriptor() : HandlerDescriptor<V3>(typeof(OldHandler))
+    {
+        internal int Resolutions
+        {
+            get; private set;
+        }
+
+        internal int Calls
+        {
+            get; private set;
+        }
+
+        public override IHandlerMarker Resolve(IServiceProvider services)
+        {
+            Resolutions++;
+            return services.GetRequiredService<OldHandler>();
+        }
+
+        public override ValueTask DispatchAsync(IHandlerMarker handler, V3 message, MessageContext context, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return default;
+        }
+    }
+
+    [Test]
     public async Task Single_and_chained_upcasts_deserialize_the_wire_contract_and_keep_metadata()
     {
         await using var provider = Provider();

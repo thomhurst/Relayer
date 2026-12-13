@@ -72,7 +72,9 @@ public sealed partial class ConsumePipeline
     private readonly ConsumeFailureDelegate _failure;
     private readonly IFailureClassifier _classifier;
     private readonly FailurePipeline? _failures;
-    private readonly ConsumeDelegate _pipeline;
+    private readonly ConsumeDelegate? _pipeline;
+    private readonly bool _hasTombstoneHandlers;
+    private readonly Dictionary<WireString, int>? _wireIndex;
     private readonly SlotPool<DefaultMessageContext> _contexts;
     private readonly WireIdentity[] _wireIdentities;
     private readonly ConsumeDelegate? _settlement;
@@ -117,7 +119,8 @@ public sealed partial class ConsumePipeline
     internal ConsumePipeline(IServiceScopeFactory scopes, FrozenDictionary<MessageType, ConsumeDelegate> dispatch,
         IReadOnlyList<IConsumeMiddleware> middleware, ConsumeFailureDelegate failure, IFailureClassifier classifier,
         int capacity, FailurePipeline? failures, EndpointTelemetry? telemetry, ConsumeDelegate? settlement, ConsumeTracing? tracing,
-        IServiceProvider? singletonHandlerServices = null, Action<Disposition>? validateSettlementRequest = null)
+        IServiceProvider? singletonHandlerServices = null, Action<Disposition>? validateSettlementRequest = null,
+        bool hasTombstoneHandlers = false)
     {
         _scopes = scopes;
 
@@ -133,6 +136,7 @@ public sealed partial class ConsumePipeline
         _failures = failures;
         ReceiveEndpoint = failures?.ReceiveEndpoint;
         _dispatch = dispatch;
+        _hasTombstoneHandlers = hasTombstoneHandlers;
         _failure = failure;
         _classifier = classifier;
         Telemetry = telemetry;
@@ -143,13 +147,22 @@ public sealed partial class ConsumePipeline
         _logger = telemetry?.Logger ?? tracing?.Logger;
         _contexts = new(capacity, capacity);
         _wireIdentities = new WireIdentity[dispatch.Count];
+        // Small tables are cheaper to scan. Index both native representations without transcoding on receive.
+        if (dispatch.Count > 8)
+        {
+            _wireIndex = new(dispatch.Count * 2, new WireComparer());
+        }
+
         var identityIndex = 0;
 
         foreach (var pair in dispatch)
         {
             var identity = pair.Key;
             var text = identity.ToString();
-            _wireIdentities[identityIndex++] = new(identity, text, Encoding.UTF8.GetBytes(text), pair.Value);
+            var utf8 = Encoding.UTF8.GetBytes(text);
+            _wireIndex?.Add(new(text), identityIndex);
+            _wireIndex?.TryAdd(new(utf8), identityIndex);
+            _wireIdentities[identityIndex++] = new(identity, text, utf8, pair.Value);
         }
 
         for (var i = 0; i < capacity; i++)
@@ -157,12 +170,10 @@ public sealed partial class ConsumePipeline
             _contexts.TryReturn(new DefaultMessageContext(this, i), i);
         }
 
-        _pipeline = InvokeHandlerAsync;
-
         for (var i = middleware.Count - 1; i >= 0; i--)
         {
             var step = middleware[i];
-            var next = _pipeline;
+            var next = _pipeline ?? InvokeHandlerAsync;
             _pipeline = context => step.InvokeAsync(context, next);
         }
     }
@@ -191,12 +202,24 @@ public sealed partial class ConsumePipeline
 
     internal MessageType ResolveWireIdentity(WireString wire, out ConsumeDelegate? dispatch)
     {
-        foreach (var identity in _wireIdentities)
+        if (_wireIndex is not null)
         {
-            if (wire.Text is { } text ? text == identity.Text : wire.Utf8.Span.SequenceEqual(identity.Utf8))
+            if (_wireIndex.TryGetValue(wire, out var index))
             {
-                dispatch = identity.Dispatch;
-                return identity.Identity;
+                ref readonly var match = ref _wireIdentities[index];
+                dispatch = match.Dispatch;
+                return match.Identity;
+            }
+        }
+        else
+        {
+            foreach (var identity in _wireIdentities)
+            {
+                if (wire.Text is { } text ? text == identity.Text : wire.Utf8.Span.SequenceEqual(identity.Utf8))
+                {
+                    dispatch = identity.Dispatch;
+                    return identity.Identity;
+                }
             }
         }
 
@@ -214,20 +237,43 @@ public sealed partial class ConsumePipeline
         return new(unknown[..separator], version);
     }
 
+    private sealed class WireComparer : IEqualityComparer<WireString>
+    {
+        public bool Equals(WireString x, WireString y)
+        {
+            return x.Text is { } text ? text == y.Text : y.Text is null && x.Utf8.Span.SequenceEqual(y.Utf8.Span);
+        }
+
+        public int GetHashCode(WireString wire)
+        {
+            if (wire.Text is { } text)
+            {
+                return text.GetHashCode();
+            }
+
+            var hash = new HashCode();
+            hash.AddBytes(wire.Utf8.Span);
+            return hash.ToHashCode();
+        }
+    }
+
+    internal static ValueTask MissingValueHandler(MessageContext context)
+    {
+        throw new MessageDeserializationException(context.MessageType,
+            new InvalidOperationException("No handler is registered for this native value kind. Register IHandler<Tombstone<T>> for null values and IHandler<T> for non-null values."));
+    }
+
     internal ConsumeDelegate ResolveDispatch(DefaultMessageContext context)
     {
         // Native receive already selected the delegate while decoding the wire identity.
-        if (context.ResolvedDispatch is { } resolved)
+        var dispatch = context.ResolvedDispatch;
+
+        if (dispatch is null && !_dispatch.TryGetValue(context.MessageType, out dispatch))
         {
-            return resolved;
+            throw new UnknownMessageTypeException(context.MessageType);
         }
 
-        if (_dispatch.TryGetValue(context.MessageType, out var dispatch))
-        {
-            return dispatch;
-        }
-
-        throw new UnknownMessageTypeException(context.MessageType);
+        return !_hasTombstoneHandlers && context.IsTombstone ? MissingValueHandler : dispatch;
     }
 
     internal string GetWireIdentityText(MessageType messageType)
