@@ -151,3 +151,65 @@ data source configuration and source-generated message serializers.
 With `AddRelayerTenancy`, provide a scoped `PostgreSqlOutboxOptions.TenantBinding` from your authorized
 native store factory. Relayer validates scope/header agreement and populates durable tenant metadata;
 see [durable tenant binding](tenant-stores.md#durable-tenant-binding).
+
+## Compare commit and RabbitMQ delivery
+
+How soon can the caller return, and when can another application see the order? Download
+`rabbitmq-outbox-<sha>` from a successful [transactional outbox run](https://github.com/thomhurst/Relayer/actions/workflows/rabbitmq-outbox.yml).
+The measurements describe that revision and host. They are separate from the native regression gate and performance targets.
+
+| Path | Transaction and dispatch | Native AOT |
+| --- | --- | --- |
+| Relayer at the run SHA | PostgreSQL named writer, direct dispatch with maintenance recovery, default exchange and tracked confirms | Untested |
+| CAP 10.1.0 | [PostgreSQL transaction](https://github.com/dotnetcore/CAP/blob/601a52ac251dc971391b0c0da68b5897226563a5/src/DotNetCore.CAP.PostgreSql/ICapTransaction.PostgreSql.cs), sequential flush and topic exchange. [Publisher confirms](https://github.com/dotnetcore/CAP/blob/601a52ac251dc971391b0c0da68b5897226563a5/src/DotNetCore.CAP.RabbitMQ/IConnectionChannelPool.Default.cs) enabled without per-publish tracking | Untested |
+| MassTransit 8.5.13 | EF Core [bus outbox](https://github.com/MassTransit/MassTransit/blob/74a143bdf21c491de30066ee6645a8c6f6097925/src/Persistence/MassTransit.EntityFrameworkCoreIntegration/EntityFrameworkCoreIntegration/BusOutboxDeliveryService.cs), one-second query delay, fanout exchange and publisher confirms | Untested |
+| RabbitMQ.Client direct send | Excluded. A broker confirmation cannot enlist a send in the database transaction. | Outside workload |
+| Wolverine, Brighter, Rebus | No verified configuration in this fixture. No inference about library support. | Untested |
+
+Each fresh process uses Npgsql 10.0.4 and RabbitMQ.Client 7.3.0. One writer inserts a unique integer key
+and enlists one message in the same read-committed transaction. PostgreSQL uses default synchronous commits
+and fsync. The next transaction waits for both commit and receipt. There is no batching, injected failure
+or application retry. RabbitMQ.Client automatic recovery is disabled on the verifier, Relayer and CAP connections.
+Framework dispatch retry policies remain at their defaults. Compare only
+healthy runs. These rows measure successful delivery, with different confirmation and recovery semantics
+if a broker fails. The MassTransit row includes EF Core change tracking for outbox records.
+
+A common auto-ack consumer checks every persistent delivery from a fresh durable classic queue against
+the exact compact System.Text.Json bytes for orders 1 through 1,101 with customer `customer-1`.
+An extra transaction for ID 0 rolls back before warmup. Missing, duplicate, unexpected or leftover messages
+and mismatched committed keys fail the run. Verification covers the sample through shutdown, excluding later recovery.
+
+### Reproduce the run
+
+From the repository root with Docker, PowerShell and the repository SDK, use disposable services.
+The database account needs permission to create and drop databases.
+
+```powershell
+$pg = docker run --rm -d --cpus 2 --memory 1g -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=comparison postgres@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+try {
+    $mq = docker run --rm -d --cpus 2 --memory 1g -p 127.0.0.1:5672:5672 rabbitmq@sha256:b736d649308e1b3e1a116c3f36986b605ee3d03e88f10166be2900083d2e63f2
+    $env:RELAYER_POSTGRES = 'Host=127.0.0.1;Database=postgres;Username=postgres;Password=comparison'
+    $env:RELAYER_RABBITMQ_URI = 'amqp://guest:guest@127.0.0.1:5672'
+    docker exec $mq rabbitmqctl await_startup --timeout 60
+    if ($LASTEXITCODE) { throw 'RabbitMQ startup failed.' }
+    docker exec $pg pg_isready -U postgres
+    if ($LASTEXITCODE) { throw 'PostgreSQL startup failed.' }
+    pwsh scripts/Compare-RabbitMqOutbox.ps1 -OutputDirectory (Join-Path ([IO.Path]::GetTempPath()) 'outbox')
+} finally {
+    if ($mq) { docker stop $mq }
+    if ($pg) { docker stop $pg }
+}
+```
+
+The workflow uses Ubuntu 24.04 with PostgreSQL 18.6 and RabbitMQ 4.1.4. Match the artifact's host,
+package, database and broker inventories for repeat runs. Hosted CPU models and disk latency vary.
+Each sender runs once in each position across three rounds.
+
+- `samples.csv` measures cold startup through first commit and first delivery in milliseconds, including schema
+  setup and host startup, excluding process launch, database creation and verifier setup.
+- After 100 warmups, 1,000 transactions determine nearest-rank p50/p95/p99 in microseconds. Both clocks start
+  before scope creation. Commit ends when the framework commit API returns, including any dispatch work it awaits.
+  Delivery ends at consumer callback entry and can precede commit return. Do not subtract percentiles.
+- Throughput includes disposal and verification. Allocated bytes per send, CPU seconds per million messages and
+  final working set in bytes include verifier, runtime and background work in the client process. Short runs make CPU estimates noisy.
+- `ranges.csv` reports minimum, median and maximum across three samples. Inspect variation before comparing rows.
