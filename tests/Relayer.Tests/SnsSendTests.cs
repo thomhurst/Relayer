@@ -8,6 +8,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Relayer.AmazonSqs;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -494,7 +495,7 @@ public class SnsSendTests
 
         try
         {
-            await Assert.That(client.Batches.Count).IsEqualTo(1);
+            await Assert.That(client.Batches.Single().Length).IsEqualTo(10);
             client.ListTopicsOverride = (_, _) => Task.FromResult(new ListTopicsResponse
             {
                 Topics = topicMissing ? [new() { TopicArn = SnsTestClient.Arn("orders") }]
@@ -509,7 +510,8 @@ public class SnsSendTests
             await pending;
         }
 
-        await Assert.That(client.Batches.Select(batch => batch.Length).ToArray()).IsEquivalentTo(new[] { 10, 2 });
+        await Assert.That(client.Batches.Select(batch => batch.Length).ToArray())
+            .IsEquivalentTo([10, 2], CollectionOrdering.Matching);
         await Assert.That(client.Batches.SelectMany(batch => batch).All(entry => entry.Message.Arn == originalArn)).IsTrue();
         await Assert.That(preparedArns).IsEquivalentTo(Enumerable.Repeat(originalArn, 12).ToArray());
 

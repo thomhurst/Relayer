@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Relayer.InMemory;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -208,8 +209,11 @@ public class DestinationSelectorTests
         using var scope = provider.CreateScope();
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         await sender.SendAsync(new RegionalOrder("regional-us", 1));
+        await Assert.That(outbox.Destinations).IsEquivalentTo(["regional-us"]);
+
         await sender.SendAsync(new RegionalOrder("regional-eu", 2));
-        await Assert.That(outbox.Destinations).IsEquivalentTo(new[] { "regional-us", "regional-eu" });
+        await Assert.That(outbox.Destinations)
+            .IsEquivalentTo(["regional-us", "regional-eu"], CollectionOrdering.Matching);
     }
 
     [Test]
