@@ -9,6 +9,7 @@ using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.InMemory;
 using Relayer.Serialization;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -236,9 +237,12 @@ public class AsyncApiTests
         serializer.Serialize(message, buffer);
         using var document = JsonDocument.Parse(buffer.WrittenMemory);
         await Assert.That(document.RootElement.GetProperty("customer_name").GetString()).IsEqualTo("Ada");
+        var items = document.RootElement.GetProperty("items").EnumerateArray().Select(item => item.GetInt32()).ToArray();
+        await Assert.That(items).IsEquivalentTo(new[] { 1, 2 }, CollectionOrdering.Matching);
+
         var roundTrip = serializer.Deserialize<ExportOrder>(new ReadOnlySequence<byte>(buffer.WrittenMemory));
         await Assert.That(roundTrip.CustomerName).IsEqualTo(message.CustomerName);
-        await Assert.That(roundTrip.Items).IsEquivalentTo(message.Items);
+        await Assert.That(roundTrip.Items).IsEquivalentTo(new[] { 1, 2 }, CollectionOrdering.Matching);
     }
 
     [Test]
