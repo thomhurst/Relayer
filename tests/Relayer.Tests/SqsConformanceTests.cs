@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using Amazon.Runtime;
+using Amazon.Runtime.Telemetry;
 using Amazon.SQS;
 using Amazon.SQS.Model;
 using DotNet.Testcontainers.Containers;
@@ -86,7 +87,7 @@ internal sealed class SqsBroker(IContainer container) : IAsyncDisposable
         }
     }
 
-    internal AmazonSQSClient Client(bool suppressSecondDelete = false)
+    internal AmazonSQSClient Client(bool suppressSecondDelete = false, TelemetryProvider? telemetry = null)
     {
         var credentials = new BasicAWSCredentials("test", "test");
         var config = new AmazonSQSConfig
@@ -96,6 +97,12 @@ internal sealed class SqsBroker(IContainer container) : IAsyncDisposable
             MaxErrorRetry = 0,
             Timeout = TimeSpan.FromSeconds(3)
         };
+
+        if (telemetry is not null)
+        {
+            config.TelemetryProvider = telemetry;
+        }
+
         return suppressSecondDelete ? new MissingDeleteClient(credentials, config) : new AmazonSQSClient(credentials, config);
     }
 
@@ -197,10 +204,10 @@ internal sealed class SqsConformanceFixture : ITransportConformanceFixture<SqsDe
         return error is AmazonServiceException or HttpRequestException or IOException or TimeoutException or TaskCanceledException;
     }
 
-    private SqsConformanceFixture(SqsBroker broker, MessageTracing tracing, bool fifo, bool suppressSecondDelete)
+    private SqsConformanceFixture(SqsBroker broker, MessageTracing tracing, bool fifo, bool suppressSecondDelete, TelemetryProvider? telemetry)
     {
         _broker = broker;
-        _client = broker.Client(suppressSecondDelete);
+        _client = broker.Client(suppressSecondDelete, telemetry);
         _logs = LoggerFactory.Create(builder => builder.AddProvider(Logs));
         Destination = TestContext.Current!.Isolation.GetIsolatedName("conformance-" + Guid.NewGuid().ToString("N")[..8]) + (fifo ? ".fifo" : "");
         DefaultOrderingKey = fifo ? new WireString("conformance") : null;
@@ -227,9 +234,9 @@ internal sealed class SqsConformanceFixture : ITransportConformanceFixture<SqsDe
         });
     }
 
-    internal static async ValueTask<ITransportConformanceFixture<SqsDelivery>> CreateAsync(SqsBroker broker, MessageTracing tracing, bool fifo, CancellationToken token, bool suppressSecondDelete = false)
+    internal static async ValueTask<ITransportConformanceFixture<SqsDelivery>> CreateAsync(SqsBroker broker, MessageTracing tracing, bool fifo, CancellationToken token, bool suppressSecondDelete = false, TelemetryProvider? telemetry = null)
     {
-        var fixture = new SqsConformanceFixture(broker, tracing, fifo, suppressSecondDelete);
+        var fixture = new SqsConformanceFixture(broker, tracing, fifo, suppressSecondDelete, telemetry);
 
         try
         {
