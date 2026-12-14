@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using Dekaf.Serialization;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Kafka.Tests;
 
@@ -128,7 +129,7 @@ public class KafkaSendTests
             Headers = native
         });
 
-        await Assert.That(output.WrittenMemory.ToArray()).IsEquivalentTo(body);
+        await Assert.That(output.WrittenMemory.ToArray()).IsEquivalentTo(body, CollectionOrdering.Matching);
         var offset = populated ? 1 : 0;
         await Assert.That(native.Count).IsEqualTo(offset + application.Count);
 

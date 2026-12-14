@@ -5,6 +5,7 @@ using Relayer.Outbox.SqlServer;
 using Relayer.Outbox.SqlServer.Tests;
 using Relayer.RabbitMQ;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -83,7 +84,7 @@ public sealed class OutboxDispatchShutdownTests(SqlServerFixture database)
         await using var pending = new SqlCommand($"SELECT COUNT_BIG(*) FROM [dbo].[{prefix}outbox]", sql);
         await Assert.That((long)(await pending.ExecuteScalarAsync(token))!).IsEqualTo(0L);
         var received = await channel.BasicGetAsync("orders", true, token);
-        await Assert.That(received?.Body.ToArray()).IsEquivalentTo("""{"Id":42}"""u8.ToArray());
+        await Assert.That(received?.Body.ToArray()).IsEquivalentTo("""{"Id":42}"""u8.ToArray(), CollectionOrdering.Matching);
 
         var rabbit = host.Services.GetServices<ITransport>().Single(transport => transport.Name == "rabbit");
         await Assert.That(async () => await rabbit.SendAsync(new OutgoingMessage("orders", new byte[] { 2 }), token))
