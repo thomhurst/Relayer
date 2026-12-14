@@ -309,7 +309,7 @@ The partition must be assigned to this local receiver when the command executes.
 
 ## Tracing and native feature reuse
 
-For consumer lag by group, topic and partition, collect `dekaf.consumer.lag` from the `Dekaf` meter. See [Kafka consumer lag](../guides/telemetry.md#kafka-consumer-lag).
+Use the [lag-only view](../guides/telemetry.md#kafka-consumer-lag) to collect `dekaf.consumer.lag` by group, topic and partition. Keep Relayer metrics for send attempts, send duration and application delivery. The native sent counter excludes terminal broker rejections. Relayer observes offset commits through Dekaf’s commit observer, so one commit span can cover multiple deliveries.
 
 Relayer emits `send {topic}` spans with `messaging.system = kafka`. Enable `Relayer` as an activity source; enabling Dekaf's source additionally produces native child spans. The record-header serializer installs the original CloudEvents and creation-context headers after native tracing starts, preserving `traceparent` and `tracestate` rather than propagating the native send span. Tombstones retain the supplied creation context as well. Outbox dispatch and failure copies preserve an absent creation context even when Dekaf records a send span.
 

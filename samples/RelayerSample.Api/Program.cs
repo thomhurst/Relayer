@@ -10,6 +10,7 @@ using Relayer.AzureServiceBus;
 using Relayer.HealthChecks;
 using Relayer.Kafka;
 using Relayer.Outbox.PostgreSql;
+using RelayerSample;
 
 var builder = WebApplication.CreateBuilder(args);
 var role = builder.Configuration["SampleRole"] ?? "api";
@@ -58,6 +59,7 @@ builder.Services.AddRelayer(relayer =>
 
 if (role == "api")
 {
+    builder.Services.AddOpenTelemetry().WithMetrics(KafkaMetrics.AddPartitionLag);
     builder.Services.AddRelayerKafkaHealthProviders("events");
     builder.Services.AddRelayerPostgreSqlOutbox();
     builder.Services.AddRelayerPostgreSqlOutboxStore("orders", database!);

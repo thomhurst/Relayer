@@ -56,6 +56,7 @@
     "ServiceBusSendAllocationTests",
     "ServiceBusSendEmulatorTests",
     "ServiceBusStartupDiagnosticsTests",
+    "KafkaTelemetryTests",
     "ServiceBusTelemetryTests",
     "SnsSendFlociTests",
     "SqsBatchFlociTests",
