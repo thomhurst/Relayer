@@ -213,6 +213,125 @@ public class RabbitMqSendTests
     }
 
     [Test]
+    public async Task Delivery_deadline_expiring_during_native_preparation_uses_immediate_routing()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        await using var connection = await factory.CreateConnectionAsync(token);
+        await using var reader = await connection.CreateChannelAsync(cancellationToken: token);
+        await reader.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
+        await reader.QueueDeclareAsync("scheduled", true, false, false, cancellationToken: token);
+        await reader.ExchangeDeclareAsync("delay-observer", "direct", cancellationToken: token);
+        await reader.QueueBindAsync("scheduled", "delay-observer", "orders", cancellationToken: token);
+        await using var publisherChannel = await connection.CreateChannelAsync(new(true, true), token);
+        await using var transport = new RabbitMqNativeTransport("rabbit", new()
+        {
+            ConnectionFactory = factory
+        }, ["orders"]);
+        var endpoint = new RabbitMqSendEndpoint("orders", factory, null, null,
+            static (_, _, _) => ValueTask.CompletedTask, static (_, _) => ValueTask.CompletedTask)
+        {
+            // Observe the routing choice and prepared delay with native confirms and no plugin timer.
+            DelayedExchange = new("delay-observer"),
+        };
+        var publishers = Channel.CreateBounded<RabbitMqPublisher>(1);
+        await publishers.Writer.WriteAsync(new(publisherChannel), token);
+        var deliverAt = DateTimeOffset.UtcNow.AddMilliseconds(500);
+        var initialDelay = 0L;
+        var options = new SendOptions().RabbitMQ(properties =>
+        {
+            initialDelay = endpoint.Delay(deliverAt);
+
+            while (endpoint.Delay(deliverAt) is var remaining && remaining > 0)
+            {
+                token.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(remaining));
+                token.ThrowIfCancellationRequested();
+            }
+
+            properties.Headers!["x-delay"] = 5000L;
+            properties.CorrelationId = "order-42";
+        });
+        var message = new OutgoingMessage("orders", new byte[] { 42 }, deliverAt: deliverAt, options: options);
+        await new RabbitMqSendPool().Rent().Start(transport, endpoint, message, connection, publishers, token);
+
+        await Assert.That(initialDelay).IsGreaterThan(0L);
+        await Assert.That(await reader.BasicGetAsync("scheduled", true, token)).IsNull();
+        var observed = (await reader.BasicGetAsync("orders", true, token))!;
+        await Assert.That(observed.Body.Span[0]).IsEqualTo((byte)42);
+        await Assert.That(observed.BasicProperties.CorrelationId).IsEqualTo("order-42");
+        await Assert.That(observed.BasicProperties.Headers?.ContainsKey("x-delay") == true).IsFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Stop_rejects_sends_after_overlapping_start(bool expired)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        await using var readerConnection = await factory.CreateConnectionAsync(token);
+        await using var reader = await readerConnection.CreateChannelAsync(cancellationToken: token);
+        await reader.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var resolve = factory.EndpointResolverFactory;
+        factory.EndpointResolverFactory = endpoints =>
+        {
+            connecting.TrySetResult();
+            release.Wait(token);
+            return resolve(endpoints);
+        };
+        await using var transport = new RabbitMqNativeTransport("rabbit", new()
+        {
+            ConnectionFactory = factory,
+            PublisherCount = 1,
+        }, ["orders"]);
+        var starting = Task.Run(() => transport.StartAsync(token), token);
+        await connecting.Task.WaitAsync(token);
+        var stopping = transport.StopAsync(expired ? new CancellationToken(canceled: true) : token);
+
+        try
+        {
+            if (expired)
+            {
+                await stopping.WaitAsync(token);
+                await Assert.That(starting.IsCompleted).IsFalse();
+            }
+            else
+            {
+                await Assert.That(stopping.IsCompleted).IsFalse();
+            }
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await stopping;
+
+        try
+        {
+            await starting;
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("not connected", StringComparison.Ordinal))
+        {
+            // Stop can close the connection before the consumer phase starts.
+        }
+
+        await Assert.That(transport.IsConnected).IsFalse();
+        await Assert.That(async () => await transport.SendAsync(new("orders", new byte[] { 42 }), token))
+            .Throws<InvalidOperationException>();
+
+        await transport.StartAsync(token);
+        await transport.SendAsync(new("orders", new byte[] { 43 }), token);
+        await Assert.That((await reader.BasicGetAsync("orders", true, token))!.Body.Span[0]).IsEqualTo((byte)43);
+    }
+
+    [Test]
     public async Task Confirmed_concurrent_sends_preserve_native_headers_configuration_and_channel_isolation()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));

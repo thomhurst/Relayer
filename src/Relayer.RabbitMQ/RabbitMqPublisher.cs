@@ -57,7 +57,7 @@ internal sealed class RabbitMqPublisher(IChannel channel)
     // The native field-table API requires a boxed integer. This publisher exclusively owns and reuses its box.
     private readonly object _delay = 0L;
 
-    internal void Prepare(OutgoingMessage message, long delay)
+    internal void Prepare(OutgoingMessage message)
     {
         Properties.Persistent = true;
         Properties.Headers = _headers;
@@ -86,7 +86,11 @@ internal sealed class RabbitMqPublisher(IChannel channel)
         }
         // Portable scheduling and durability cannot be disabled by native message configuration.
         Properties.Persistent = true;
+        _headers.PreserveContext = null;
+    }
 
+    internal void ApplyDelay(long delay)
+    {
         if (delay > 0)
         {
             Unsafe.Unbox<long>(_delay) = delay;
@@ -96,8 +100,6 @@ internal sealed class RabbitMqPublisher(IChannel channel)
         {
             _headers.Remove("x-delay");
         }
-
-        _headers.PreserveContext = null;
     }
 
     private object HeaderValue(WireString value)
