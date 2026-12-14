@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 15
     services:
       rabbitmq:
-        image: rabbitmq@sha256:b736d649308e1b3e1a116c3f36986b605ee3d03e88f10166be2900083d2e63f2
+        image: rabbitmq@sha256:101603b0ffd8ab0ccd537394aeb96521c5f35bc1ac794114658c430cbcde3fc1
         ports:
           - 5672:5672
         options: >-
