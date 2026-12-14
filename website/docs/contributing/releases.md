@@ -6,6 +6,45 @@ description: "Build, inspect and publish Relayer packages from version tags."
 Relayer publishes pre-1.0 packages to [NuGet](https://www.nuget.org/packages/Relayer) from published GitHub releases. Some transport
 packages still contain scaffolding. Check the [roadmap](../roadmap.md) before choosing a transport.
 
+## Proposed 1.0 compatibility checklist
+
+**Pending maintainer review in [#2116](https://github.com/thomhurst/Relayer/issues/2116).** This proposal sets no release date and changes no feature status.
+For a pre-1.0 upgrade, check the release notes, replay representative messages and test migrations on a copy of your database before deploying.
+
+### Stable candidates
+
+For each row, record the candidate commit, package and dependency versions, test results and unresolved failures in the release review.
+A link identifies where to check a contract. It does not certify that the candidate passed.
+Hold the affected promise until the checks pass or the maintainer explicitly narrows its scope.
+
+| Proposed contract | Required evidence and remaining checks |
+| --- | --- |
+| **Recovery and durability**. At-least-once delivery permits duplicates. Handler sends buffered during a failed attempt are discarded. A successful direct send has no database atomicity. | Check [failure handling](../guides/failure-handling.md) against the retry, outage, restart and dead-letter scenarios in [#2112](https://github.com/thomhurst/Relayer/issues/2112). Record what survives a crash before and after settlement and where duplicates can occur. |
+| **Outbox and inbox**. Enlisted writes commit with application data. Recovery can resend after a crash. Inbox deduplication depends on stable identity and retention. | Exercise [transaction rollback and recovery](../guides/outbox.md), including [Kafka inbox crash tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Outbox.PostgreSql.Tests/KafkaInboxCrashTests.cs). Verify concurrent claims, duplicate delivery and poison handling for each [supported store](../reference/outbox-stores.md). |
+| **Schema upgrades**. Cover persisted messages, headers, schedules, ordering and inbox records in PostgreSQL, SQL Server and MySQL. Applications own migrations. | Name supported starting versions. Test fresh installs and upgrades with pending rows using the [PostgreSQL](../reference/postgres-schema.md), [SQL Server](../reference/sqlserver-store.md#upgrade-pre-sequence-tables) and [MySQL](../reference/mysql-store.md) scripts. Verify dispatch and deduplication afterwards. Document required downtime and rollback limits per provider. |
+| **Wire identity**. Preserve the declared message name and version, CloudEvents attributes and native header mappings. Applications own payload evolution. | Replay older [envelopes](../transports/envelopes.md) through [explicit upcasters](../guides/messages.md#versioning-and-unknown-types). Verify unknown versions and malformed payloads take the documented failure path. Test [existing JSON producers](../transports/envelopes.md#existing-json-producers) with and without explicit mapping, including missing inbox identity ([#2111](https://github.com/thomhurst/Relayer/issues/2111)). |
+| **Public APIs and startup**. Cover explicit registration, `IHandler<T>`, `ISender`, context and native configuration access, including existing Terraform and Bicep export. | Review the [public surface](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/PublicApiSurfaceTests.cs) and [handler decision](https://github.com/thomhurst/Relayer/issues/2113). Compare public signatures against the previous packages. Compile representative consumers and verify [diagnostics](../reference/diagnostics.md) and startup rejection of unsupported routes and topology. |
+| **Broker support**. Cover documented capabilities of Kafka, Azure Service Bus, RabbitMQ, SQS with SNS publishing, NATS JetStream and Google Pub/Sub. In-memory remains a test and sample transport. | Run [conformance](../transports/conformance.md) per [adapter and native client](../transports/index.md). Record broker or emulator versions and justify capability skips. Investigate any skipped supported behavior. Track [Pub/Sub client verification](https://github.com/thomhurst/Relayer/issues/896) separately from [emulator coverage](https://github.com/thomhurst/Relayer/issues/876). |
+| **Native AOT**. Scope support to verified combinations of runtime, adapter, serializer and store. | Check the [CI publish and smoke jobs](https://github.com/thomhurst/Relayer/blob/main/.github/workflows/ci.yml) and run a generated handler round trip for each claimed combination. Record uncovered paths. [SQL Server warning-clean AOT](https://github.com/thomhurst/Relayer/issues/309) remains unresolved. |
+
+### Preview and deferred scope
+
+Keep [compile-time opt-in](../reference/diagnostics.md#preview-feature-opt-in) for sagas including diagrams, persistence and timeouts (`RLYEXP001`),
+PostgreSQL local transport (`RLYEXP002`), change capture (`RLYEXP003`) and tenant catalog dispatch (`RLYEXP004`).
+Require separate recovery and upgrade evidence before promotion. The standard PostgreSQL outbox and native scoped tenant selection stay stable.
+
+Evaluate additional transports such as [Pulsar](../transports/pulsar.md) and [RabbitMQ Streams](../transports/rabbitmq-streams.md)
+and stores such as [MongoDB](https://github.com/thomhurst/Relayer/issues/42) separately.
+Keep mediator dispatch, HTTP routing, CQRS conventions, event sourcing and general-purpose job scheduling outside the messaging contract.
+[Scheduled delivery](../guides/sending.md) concerns messages only. Register handlers and routes explicitly. There is no implicit handler discovery.
+
+### Separate adoption work
+
+Track [Aspire diagnostics](https://github.com/thomhurst/Relayer/issues/2107), [route inspection](https://github.com/thomhurst/Relayer/issues/2108),
+[dead-letter operations](https://github.com/thomhurst/Relayer/issues/2109) and [saga inspection](https://github.com/thomhurst/Relayer/issues/2110)
+alongside [migration examples](../roadmap.md#implemented) and [comparative benchmarks](https://github.com/thomhurst/Relayer/issues/2115).
+These help teams evaluate adoption. They do not gate the compatibility review or replace [performance checks](performance.md).
+
 ## Dependency updates
 
 Renovate opens dependency updates as draft pull requests. It cannot merge updates itself or arm
