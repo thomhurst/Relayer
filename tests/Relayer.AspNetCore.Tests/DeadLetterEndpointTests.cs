@@ -200,13 +200,28 @@ public sealed class DeadLetterEndpointTests
     [Arguments("/manage/messages")]
     [Arguments("/manage/messages?source=a&source=b")]
     [Arguments("/manage/messages?source=orders&cursor=a&cursor=b")]
-    [Arguments("/manage/messages?source=unknown")]
-    public async Task Invalid_queries_and_manager_validation_return_bad_request(string path)
+    [Arguments("/manage/messages?source=orders&maxMessages=1&maxMessages=100")]
+    public async Task Messages_rejects_invalid_queries_before_calling_manager(string path)
     {
         await using var fixture = await Fixture.Start();
-        var response = await fixture.Client.GetAsync(path);
+        using var response = await fixture.Client.GetAsync(path);
+
         await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
-        await Assert.That(await response.Content.ReadAsStringAsync()).Contains("error");
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await Assert.That(error.RootElement.GetProperty("error").GetString()).IsNotNullOrWhiteSpace();
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Messages_returns_bad_request_when_manager_rejects_unknown_source()
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Client.GetAsync("/manage/messages?source=unknown");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await Assert.That(error.RootElement.GetProperty("error").GetString()).IsNotNullOrWhiteSpace();
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(1);
     }
 
     [Test]
@@ -450,6 +465,8 @@ public sealed class DeadLetterEndpointTests
 
         private void Record(string source, int count)
         {
+            Calls++;
+
             if (source == "unknown")
             {
                 throw new ArgumentException("Unknown source; list configured sources.");
@@ -457,7 +474,6 @@ public sealed class DeadLetterEndpointTests
 
             Source = source;
             Count = count;
-            Calls++;
         }
     }
 }
