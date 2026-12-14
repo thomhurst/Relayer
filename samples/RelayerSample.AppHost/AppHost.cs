@@ -13,17 +13,31 @@ var api = AddRole("api")
     .WaitFor(outbox);
 
 // The API creates the demo schema before it reports ready.
-AddRole("dispatcher").WithReference(outbox).WaitFor(api);
-AddRole("billing");
+var dispatcher = AddRole("dispatcher").WithReference(outbox).WaitFor(api);
+var billing = AddRole("billing");
+
+if (builder.ExecutionContext.IsRunMode)
+{
+    api.WithEnvironment("DispatcherUrl", dispatcher.GetEndpoint("http"))
+        .WithEnvironment("BillingUrl", billing.GetEndpoint("http"))
+        .WithUrlForEndpoint("http", endpoint => new() { Url = "/routes", DisplayText = "Declared routes" });
+}
 
 builder.Build().Run();
 
 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource> AddRole(string name)
 {
-    return builder.AddDotnetProject(name, "../RelayerSample.Api/RelayerSample.Api.csproj")
+    var role = builder.AddDotnetProject(name, "../RelayerSample.Api/RelayerSample.Api.csproj")
         .WithEnvironment("SampleRole", name)
         .WithReference(serviceBus)
         .WaitFor(serviceBus)
         .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
         .WithHttpHealthCheck("/health");
+
+    if (builder.ExecutionContext.IsRunMode)
+    {
+        role.WithEnvironment("ShowDeclaredRoutes", "true");
+    }
+
+    return role;
 }

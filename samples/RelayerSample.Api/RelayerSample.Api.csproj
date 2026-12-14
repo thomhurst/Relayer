@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <ItemGroup>
+    <InternalsVisibleTo Include="Relayer.Aspire.Tests" />
     <ProjectReference Include="../../src/Relayer.Aspire/Relayer.Aspire.csproj" />
     <ProjectReference Include="../../src/Relayer.Outbox.PostgreSql/Relayer.Outbox.PostgreSql.csproj" />
     <ProjectReference Include="../../src/Relayer.Kafka.HealthChecks/Relayer.Kafka.HealthChecks.csproj" />

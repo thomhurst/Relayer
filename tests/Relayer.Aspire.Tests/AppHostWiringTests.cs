@@ -19,9 +19,19 @@ public class AppHostWiringTests
             Services = app.Services
         });
 
-        await CheckRole("api", "kafka", "servicebus", "outbox");
+        await CheckRole("api", "kafka", "servicebus", "outbox", "dispatcher", "billing");
         await CheckRole("dispatcher", "servicebus", "outbox");
         await CheckRole("billing", "servicebus");
+
+        var api = model.Resources.Single(resource => resource.Name == "api");
+        var urls = new List<ResourceUrlAnnotation>();
+
+        foreach (var annotation in api.Annotations.OfType<ResourceUrlsCallbackAnnotation>())
+        {
+            await annotation.Callback(new ResourceUrlsCallbackContext(context, api, urls, CancellationToken.None));
+        }
+
+        await Assert.That(urls.Any(url => url.Url == "/routes" && url.DisplayText == "Declared routes")).IsTrue();
 
         var dispatcher = model.Resources.Single(resource => resource.Name == "dispatcher");
         await Assert.That(dispatcher.Annotations.OfType<WaitAnnotation>().Select(wait => wait.Resource.Name)).Contains("api");
@@ -33,6 +43,14 @@ public class AppHostWiringTests
                 .WithEnvironmentVariablesConfig()
                 .BuildAsync(context);
             await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "SampleRole").Value).IsEqualTo(name);
+
+            await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "ShowDeclaredRoutes").Value).IsEqualTo("true");
+
+            if (name == "api")
+            {
+                await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "DispatcherUrl").Value.ToString()).Contains("dispatcher");
+                await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "BillingUrl").Value.ToString()).Contains("billing");
+            }
 
             var references = resource.Annotations.OfType<ResourceRelationshipAnnotation>()
                 .Where(annotation => annotation.Type == "Reference")
