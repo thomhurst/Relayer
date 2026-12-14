@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using System.Threading.Tasks.Sources;
@@ -45,7 +44,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
     private bool _borrowed;
     private bool _traceBatchMessages;
     private CancellationToken _token;
-    private long _started;
+    private SendTracing.NativeSendOperation _timer;
     private Stage _stage;
     private int _consumed;
 
@@ -275,7 +274,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
                         _token.ThrowIfCancellationRequested();
 
                         _endpoint.Telemetry?.RecordSent();
-                        _started = Stopwatch.GetTimestamp();
+                        _timer = new(_endpoint.Telemetry);
                         _context = null;
                         _stage = Stage.Publish;
                         _pending = _publisher.Channel.BasicPublishAsync(delay > 0 ? _endpoint.DelayedExchange! : _endpoint.Exchange,
@@ -309,7 +308,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
             {
                 if (_stage == Stage.Publish)
                 {
-                    _endpoint.Telemetry?.RecordDuration(Stopwatch.GetElapsedTime(_started), error is not null);
+                    _timer.Complete(error is not null);
                 }
             }
             catch (Exception telemetryError)
@@ -318,6 +317,7 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
             }
             finally
             {
+                _timer = default;
                 publisher.Clear();
                 _publisher = null;
 

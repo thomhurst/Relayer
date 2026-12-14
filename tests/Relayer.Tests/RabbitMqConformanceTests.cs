@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Relayer.RabbitMQ;
@@ -41,11 +40,6 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
     private readonly MessageTracing _tracing;
     private readonly RabbitMqSettlement _settlement;
     private readonly ConnectionFactory _factory;
-    private readonly ActivityListener _nativeTracing = new()
-    {
-        ShouldListenTo = static source => source.Name is "RabbitMQ.Client.Publisher" or "RabbitMQ.Client.Subscriber",
-        Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-    };
     private RabbitMqConsumer? _consumer;
     private int _settlements;
     private int _closed;
@@ -55,11 +49,14 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
         get;
     } = new();
 
-    public string Destination => "conformance";
+    public string Destination
+    {
+        get;
+    }
 
-    public string SendDestinationName => ":conformance";
+    public string SendDestinationName => ":" + Destination;
 
-    public string ProcessDestinationName => "conformance";
+    public string ProcessDestinationName => Destination;
 
     public string MessagingSystem => "rabbitmq";
 
@@ -79,10 +76,10 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
         return error is AlreadyClosedException or OperationInterruptedException or IOException;
     }
 
-    private RabbitMqFixture(RabbitMqTopologyTests.Broker broker, MessageTracing tracing)
+    private RabbitMqFixture(RabbitMqTopologyTests.Broker broker, MessageTracing tracing, string destination)
     {
         _broker = broker;
-        ActivitySource.AddActivityListener(_nativeTracing);
+        Destination = destination;
         _tracing = tracing;
         _factory = broker.Factory();
         _factory.NetworkRecoveryInterval = TimeSpan.FromMilliseconds(200);
@@ -91,7 +88,7 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
         {
             ConnectionFactory = _factory,
             PublisherCount = 1
-        }, [Destination], tracing);
+        }, [Destination], tracing, tracing.Instrumentation);
         _settlement = new(tracing, new()
         {
             System = "rabbitmq",
@@ -99,10 +96,11 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
         });
     }
 
-    internal static async ValueTask<ITransportConformanceFixture<RabbitMqDelivery>> CreateAsync(MessageTracing tracing, CancellationToken token, bool dedicated)
+    internal static async ValueTask<ITransportConformanceFixture<RabbitMqDelivery>> CreateAsync(MessageTracing tracing, CancellationToken token, bool dedicated,
+        string destination = "conformance")
     {
         var broker = await RabbitMqTopologyTests.Broker.StartAsync(token, dedicated: dedicated);
-        var fixture = new RabbitMqFixture(broker, tracing);
+        var fixture = new RabbitMqFixture(broker, tracing, destination);
 
         try
         {
@@ -188,7 +186,6 @@ internal sealed class RabbitMqFixture : ITransportConformanceFixture<RabbitMqDel
         }
         finally
         {
-            _nativeTracing.Dispose();
             await _broker.DisposeAsync();
         }
     }

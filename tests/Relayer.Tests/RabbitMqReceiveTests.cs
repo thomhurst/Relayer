@@ -86,6 +86,15 @@ public class RabbitMqReceiveTests
         await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
         var control = new RabbitMqReceiveControl();
         using var host = Host(broker.Factory(), control);
+        var source = host.Services.GetRequiredService<MessageTracing>().Source;
+        var spans = new System.Collections.Concurrent.ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
         await host.StartAsync(token);
         var transport = host.Services.GetRequiredService<ITransport>();
         var options = new SendOptions().RabbitMQ(properties =>
@@ -97,6 +106,14 @@ public class RabbitMqReceiveTests
         await transport.SendAsync(new("orders", "{\"Value\":42}"u8.ToArray(), Headers()), token);
         await Assert.That(await control.Values.Reader.ReadAsync(token)).IsEqualTo(42);
         await host.StopAsync(token);
+        var copy = spans.Single(span => span.OperationName == "send :orders.dead-letter");
+        var failed = spans.Single(span => span.OperationName == "process orders" && span.Status == ActivityStatusCode.Error);
+        await Assert.That(copy.Status).IsEqualTo(ActivityStatusCode.Unset);
+        await Assert.That(copy.ParentSpanId).IsEqualTo(failed.SpanId);
+        await Assert.That(copy.Links.Single().Context.SpanId.ToString()).IsEqualTo("0123456789abcdef");
+        var acks = spans.Where(span => span.OperationName == "ack orders").ToArray();
+        await Assert.That(acks.Length).IsEqualTo(2);
+        await Assert.That(acks.Count(span => span.ParentSpanId == failed.SpanId)).IsEqualTo(1);
         await using var native = await broker.Factory().CreateConnectionAsync(token);
         await using var channel = await native.CreateChannelAsync(cancellationToken: token);
         var poison = (await channel.BasicGetAsync("orders.dead-letter", true, token))!;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Relayer.Transports;
@@ -12,7 +13,8 @@ internal sealed class RabbitMqSendEndpoint
     internal readonly SendTracing? Tracing;
     private readonly MessageTracing? _tracing;
 
-    internal bool TraceEnabled => _tracing?.Source.HasListeners() == true;
+    internal bool TraceEnabled => _tracing is not null &&
+        (_tracing.Source.HasListeners() || Activity.Current is { IdFormat: ActivityIdFormat.W3C });
     internal readonly EndpointTelemetry? Telemetry;
     internal CachedString? DelayedExchange;
     internal TransportCapabilities Capabilities = RabbitMqCapabilities.GetCapabilities("endpoint");

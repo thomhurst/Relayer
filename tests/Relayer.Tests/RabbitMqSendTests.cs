@@ -689,6 +689,57 @@ public class RabbitMqSendTests
     }
 
     [Test]
+    public async Task Batch_propagates_ambient_context_and_starts_timing_only_subsequent_publishes()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        await using var native = await broker.Factory().CreateConnectionAsync(token);
+        await using var channel = await native.CreateChannelAsync(cancellationToken: token);
+        var queue = TestContext.Current!.Isolation.GetIsolatedName("ambient");
+        await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: token);
+        await using var provider = Provider(broker.Factory(), [queue]);
+        var tracing = provider.GetRequiredService<MessageTracing>();
+        tracing.Source.Dispose();
+        var transport = provider.GetRequiredService<ITransport>();
+        await transport.StartAsync(token);
+        var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
+        using var meter = new MeterListener();
+        var observations = 0;
+        meter.SetMeasurementEventCallback<double>((_, _, _, _) => Interlocked.Increment(ref observations));
+        meter.Start();
+
+        // The first publish has already entered RabbitMQ.Client when its activity starts.
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == RabbitMQActivitySource.PublisherSourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
+                options.Tags?.Any(tag => tag.Key == "messaging.destination.name" && Equals(tag.Value, queue)) == true
+                    ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.None,
+            ActivityStarted = span =>
+            {
+                if (Equals(span.GetTagItem("messaging.destination.name"), queue))
+                {
+                    meter.EnableMeasurementEvents(instrumentation.OperationDuration);
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var parent = new Activity("request").SetIdFormat(ActivityIdFormat.W3C);
+        parent.TraceStateString = "relayer=batch";
+        parent.Start();
+        await transport.SendBatchAsync(new[] { new OutgoingMessage(queue, default), new OutgoingMessage(queue, default) }, token);
+        await Assert.That(observations).IsEqualTo(1);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var message = (await channel.BasicGetAsync(queue, true, token))!;
+            await Assert.That(Header(message, "traceparent")).IsEqualTo(parent.Id);
+            await Assert.That(Header(message, "tracestate")).IsEqualTo(parent.TraceStateString);
+        }
+    }
+
+    [Test]
     public async Task Telemetry_uses_rabbitmq_destination_routing_tags_and_preserves_creation_context()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
@@ -696,8 +747,10 @@ public class RabbitMqSendTests
         await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
         await using var native = await broker.Factory().CreateConnectionAsync(token);
         await using var channel = await native.CreateChannelAsync(cancellationToken: token);
-        await channel.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
-        await using var provider = Provider(broker.Factory(), ["orders", "missing"]);
+        var queue = TestContext.Current!.Isolation.GetIsolatedName("orders");
+        var missing = TestContext.Current!.Isolation.GetIsolatedName("missing");
+        await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: token);
+        await using var provider = Provider(broker.Factory(), [queue, missing]);
         var tracing = provider.GetRequiredService<MessageTracing>();
         var spans = new ConcurrentQueue<Activity>();
         var instrumentation = provider.GetRequiredService<RelayerInstrumentation>();
@@ -737,32 +790,58 @@ public class RabbitMqSendTests
                 {
                     sampledRoutingKey = options.Tags?.FirstOrDefault(tag => tag.Key == "messaging.rabbitmq.destination.routing_key").Value as string;
                 }
+                else if (options.Tags?.Any(tag => tag.Key == "messaging.destination.name" &&
+                    (Equals(tag.Value, queue) || Equals(tag.Value, missing))) != true)
+                {
+                    return ActivitySamplingResult.None;
+                }
 
                 return ActivitySamplingResult.AllDataAndRecorded;
             },
-            ActivityStopped = spans.Enqueue,
+            ActivityStopped = span =>
+            {
+                if (ReferenceEquals(span.Source, tracing.Source) || Equals(span.GetTagItem("messaging.destination.name"), queue) ||
+                    Equals(span.GetTagItem("messaging.destination.name"), missing))
+                {
+                    spans.Enqueue(span);
+                }
+            },
         };
         ActivitySource.AddActivityListener(listener);
         var transport = provider.GetRequiredService<ITransport>();
         await transport.StartAsync(token);
         const string Original = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
-        await transport.SendAsync(new("orders", new byte[] { 1 }, new KeyValuePair<string, WireString>[] { new("traceparent", new(Original)) }), token);
-        var sent = (await channel.BasicGetAsync("orders", true, token))!;
+        await transport.SendAsync(new(queue, new byte[] { 1 }, new KeyValuePair<string, WireString>[] { new("traceparent", new(Original)) }), token);
+        var sent = (await channel.BasicGetAsync(queue, true, token))!;
         await Assert.That(Header(sent, "traceparent")).IsEqualTo(Original);
         var span = spans.Single(item => ReferenceEquals(item.Source, tracing.Source));
-        await Assert.That(span.DisplayName).IsEqualTo("send :orders");
+        await Assert.That(span.DisplayName).IsEqualTo($"send :{queue}");
         await Assert.That(span.Kind).IsEqualTo(ActivityKind.Client);
         await Assert.That(span.GetTagItem("messaging.system")).IsEqualTo("rabbitmq");
-        await Assert.That(sampledRoutingKey).IsEqualTo("orders");
+        await Assert.That(sampledRoutingKey).IsEqualTo(queue);
         await Assert.That(span.Links.Single().Context.TraceId.ToString()).IsEqualTo("0123456789abcdef0123456789abcdef");
-        await transport.SendAsync(new("orders", new byte[] { 2 }), token);
+        await transport.SendAsync(new(queue, new byte[] { 2 }), token);
         await Assert.That(spans.Count(item => ReferenceEquals(item.Source, tracing.Source))).IsEqualTo(2);
-        await transport.SendBatchAsync(new[] { new OutgoingMessage("orders", new byte[] { 4 }), new OutgoingMessage("orders", new byte[] { 5 }) }, token);
+        await transport.SendBatchAsync(new[] { new OutgoingMessage(queue, new byte[] { 4 }), new OutgoingMessage(queue, new byte[] { 5 }) }, token);
         await Assert.That(spans.Count(item => ReferenceEquals(item.Source, tracing.Source))).IsEqualTo(4);
-        await Assert.That(async () => await transport.SendAsync(new("missing", new byte[] { 3 }), token)).Throws<PublishException>();
+        await Assert.That(async () => await transport.SendAsync(new(missing, new byte[] { 3 }), token)).Throws<PublishException>();
         await Assert.That(durations.Count).IsEqualTo(5);
         await Assert.That(durations.Count(duration => duration.Failed)).IsEqualTo(1);
         await Assert.That(durations.All(duration => duration.Seconds > 0)).IsTrue();
+        var publishes = spans.Where(item => item.Source.Name == RabbitMQActivitySource.PublisherSourceName).ToArray();
+        await Assert.That(publishes.Length).IsEqualTo(5);
+
+        foreach (var publish in publishes)
+        {
+            var parent = spans.Single(item => item.SpanId == publish.ParentSpanId);
+            await Assert.That(parent.Source).IsSameReferenceAs(tracing.Source);
+            await Assert.That(parent.TraceId).IsEqualTo(publish.TraceId);
+            await Assert.That(publish.Status).IsEqualTo(parent.Status);
+            await Assert.That(publish.Status).IsEqualTo(publish.OperationName == $"publish {missing}" ? ActivityStatusCode.Error : ActivityStatusCode.Unset);
+        }
+
+        await Assert.That(publishes.Single(item => item.Status == ActivityStatusCode.Error).GetTagItem("error.type"))
+            .IsEqualTo(typeof(PublishReturnException).FullName);
         var failedSpan = spans.Last(item => ReferenceEquals(item.Source, tracing.Source));
         await Assert.That(failedSpan.Status).IsEqualTo(ActivityStatusCode.Error);
         await Assert.That(failedSpan.GetTagItem("error.type")).IsEqualTo("_OTHER");
