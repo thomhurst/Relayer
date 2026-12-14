@@ -248,6 +248,26 @@ public class HarnessTests
         await Assert.That(replay.Destination).IsNull();
     }
 
+    [Test]
+    public async Task Typed_tombstone_read_requires_a_native_key()
+    {
+        await using var provider = CreateTombstoneProvider();
+        var transport = provider.GetRequiredService<ITransport>();
+        var harness = provider.GetRequiredService<RelayerHarness>();
+        var serializer = provider.GetRequiredService<IMessageSerializer>();
+        KeyValuePair<string, WireString>[] headers = [new("ce_type", new("harness.probe;v=1")), new("ce_id", new("deletion"))];
+
+        await transport.SendAsync(new("probes", default, headers, isTombstone: true), default);
+
+        var deletion = harness.Dispatched.Single();
+        await Assert.That(deletion.IsTombstone).IsTrue();
+        await Assert.That(deletion.TombstoneKey).IsNull();
+        await Assert.That(() => deletion.Read<Tombstone<Probe>>(serializer)).Throws<InvalidOperationException>();
+
+        await transport.SendAsync(new("probes", default, headers, orderingKey: new WireString("tenant"), isTombstone: true), default);
+        await Assert.That(harness.Dispatched[1].Read<Tombstone<Probe>>(serializer).Key.Text).IsEqualTo("tenant");
+    }
+
     private static ReceivePipeline<OutgoingMessage, TombstoneBinding> CreateTombstoneReceiver(
         ServiceProvider provider, IMessageSerializer serializer)
     {
@@ -859,6 +879,55 @@ public class HarnessTests
 
         await Assert.That(harness.Dispatched[0].Read<Probe>(provider.GetRequiredService<IMessageSerializer>()).Value).IsEqualTo(1);
         await Assert.That(harness.Dispatched[1].Read<OtherProbe>(provider.GetRequiredService<IMessageSerializer>()).Value).IsEqualTo(2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Shared_destination_keeps_partial_identities_separate_and_prefers_a_complete_pair(bool customFirst)
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.InMemory("shared", transport =>
+            {
+                if (customFirst)
+                {
+                    transport.Send<OtherProbe>("probes", route => route.SendOptions = new() { HeaderNames = new("custom_") });
+                }
+
+                transport.Send<Probe>("probes");
+
+                if (!customFirst)
+                {
+                    transport.Send<OtherProbe>("probes", route => route.SendOptions = new() { HeaderNames = new("custom_") });
+                }
+            });
+        });
+        services.AddRelayerHarness();
+        await using var provider = services.BuildServiceProvider();
+        var transport = provider.GetRequiredService<ITransport>();
+        var harness = provider.GetRequiredService<RelayerHarness>();
+        const string CustomType = "harness.other;v=1";
+        KeyValuePair<string, WireString>[] headers =
+        [
+            new("ce_id", new("default-id")),
+            new("custom_type", new(CustomType)),
+            new("custom_id", new("custom-id"))
+        ];
+
+        await transport.SendAsync(new("probes", default, headers.AsMemory(0, 2)), default);
+
+        var partial = harness.Dispatched.Single();
+        await Assert.That(partial.MessageId).IsEqualTo(customFirst ? null : "default-id");
+        await Assert.That(partial.WireType).IsEqualTo(customFirst ? CustomType : null);
+
+        await transport.SendAsync(new("probes", default, headers), default);
+
+        await Assert.That(harness.Dispatched.Count).IsEqualTo(2);
+        await Assert.That(harness.Dispatched[1].MessageId).IsEqualTo("custom-id");
+        await Assert.That(harness.Dispatched[1].WireType).IsEqualTo(CustomType);
     }
 
     [Test]
