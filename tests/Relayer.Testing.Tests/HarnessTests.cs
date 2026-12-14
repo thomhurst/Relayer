@@ -120,16 +120,17 @@ public class HarnessTests
         var dispatched = harness.Dispatched.Single(item => item.IsTombstone);
         var consumed = harness.Consumed.Single(item => item.IsTombstone);
         Array.Clear(key);
+        var expectedKey = new byte[] { 0xff, 0x00, 0x80 };
         await Assert.That(harness.GetDispatched<Probe>().Single().Value).IsEqualTo(42);
         await Assert.That(harness.GetConsumed<Probe>().Single().Value).IsEqualTo(7);
-        await Assert.That(harness.GetDispatched<Tombstone<Probe>>().Single().Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
-        await Assert.That(harness.GetConsumed<Tombstone<Probe>>().Single().Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
+        await Assert.That(harness.GetDispatched<Tombstone<Probe>>().Single().Key.Utf8.Span.SequenceEqual(expectedKey)).IsTrue();
+        await Assert.That(harness.GetConsumed<Tombstone<Probe>>().Single().Key.Utf8.Span.SequenceEqual(expectedKey)).IsTrue();
         await Assert.That(() => harness.Read<Probe>(consumed)).Throws<InvalidOperationException>();
         await Assert.That(() => harness.Read<Tombstone<Probe>>(harness.Consumed[0])).Throws<InvalidOperationException>();
         await harness.WaitForIdleAsync().WaitAsync(s_limit);
         harness.Reset();
-        await Assert.That(harness.Read<Tombstone<Probe>>(consumed).Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
-        await Assert.That(dispatched.Read<Tombstone<Probe>>(serializer).Key.Utf8.ToArray()).IsEquivalentTo(new byte[] { 0xff, 0x00, 0x80 });
+        await Assert.That(harness.Read<Tombstone<Probe>>(consumed).Key.Utf8.Span.SequenceEqual(expectedKey)).IsTrue();
+        await Assert.That(dispatched.Read<Tombstone<Probe>>(serializer).Key.Utf8.Span.SequenceEqual(expectedKey)).IsTrue();
     }
 
     [Test]
