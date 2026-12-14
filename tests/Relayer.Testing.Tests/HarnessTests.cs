@@ -1712,6 +1712,28 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Wait_for_consumed_completes_both_matching_waits_after_the_middle_wait_is_canceled()
+    {
+        await using var fixture = await Fixture.Start();
+        using var cancellation = new CancellationTokenSource();
+        var first = fixture.Harness.WaitForConsumedAsync<Probe>();
+        var middle = fixture.Harness.WaitForConsumedAsync<Probe>(cancellationToken: cancellation.Token);
+        var last = fixture.Harness.WaitForConsumedAsync<Probe>(message => message.Value == 1);
+
+        cancellation.Cancel();
+        await Assert.That(async () => await middle.WaitAsync(s_limit)).Throws<OperationCanceledException>();
+        await Assert.That(first.IsCompleted).IsFalse();
+        await Assert.That(last.IsCompleted).IsFalse();
+
+        var probe = new Probe(1);
+        await fixture.Send(probe);
+        await Assert.That(await first.WaitAsync(s_limit)).IsEqualTo(probe);
+        await Assert.That(await last.WaitAsync(s_limit)).IsEqualTo(probe);
+        await fixture.Idle();
+        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_skips_the_history_predicate_when_already_canceled()
     {
         await using var fixture = await Fixture.Start();
