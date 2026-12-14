@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Wolverine runtime compilation needs a newer Roslyn than the repository generator. -->
+    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Relayer.RabbitMQ/Relayer.RabbitMQ.csproj" />
+    <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj"
+                      ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="RabbitMQ.Client" />
+    <PackageReference Include="MassTransit.RabbitMQ" VersionOverride="8.5.13" />
+    <PackageReference Include="Rebus.RabbitMq" VersionOverride="11.0.0" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" VersionOverride="7.1.1" />
+    <PackageReference Include="WolverineFx.RabbitMQ" VersionOverride="7.1.1" />
+    <PackageReference Include="Paramore.Brighter.MessagingGateway.RMQ.Async" VersionOverride="10.8.2" />
+  </ItemGroup>
+</Project>

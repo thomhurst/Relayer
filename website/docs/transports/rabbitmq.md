@@ -297,11 +297,46 @@ There is no retention option.
 512-operation bursts with `MemoryDiagnoser`. Measurements isolate pooling from broker I/O and do not
 establish whole-path throughput parity.
 
+## Compare receive throughput
+
+Open [RabbitMQ receive comparison](https://github.com/thomhurst/Relayer/actions/workflows/rabbitmq-receive.yml) and download `rabbitmq-receive-<sha>` from a successful run while signed in. Compare receivers from the **same run**. This measures how quickly one consumer drains a backlog with one delivery in flight. It cannot predict throughput with higher prefetch or concurrent handlers.
+
+| Receiver | Manual acknowledgement after processing |
+| --- | --- |
+| RabbitMQ.Client 7.3.0 | Async consumer callback, System.Text.Json and single-delivery `BasicAckAsync` |
+| Relayer at the recorded commit | Typed handler and native RabbitMQ settlement |
+| [MassTransit.RabbitMQ 8.5.13](https://github.com/MassTransit/MassTransit/blob/74a143bdf21c491de30066ee6645a8c6f6097925/src/Transports/MassTransit.RabbitMqTransport/RabbitMqTransport/RabbitMqReceiveLockContext.cs) | Raw JSON endpoint with one handler |
+| [Rebus.RabbitMq 11.0.0](https://github.com/rebus-org/Rebus.RabbitMq/blob/7e8933d9d242b9d972502f2796ef1303c4b0bc46/Rebus.RabbitMq/RabbitMq/RabbitMqTransport.cs#L559) with Rebus 8.10.0 | One TPL worker, one delivery attempt |
+| [WolverineFx.RabbitMQ 7.1.1](https://github.com/jasperfx/wolverine/blob/a5e99670a431b0f9bab07895ef745da6140d888f/src/Transports/RabbitMQ/Wolverine.RabbitMQ/Internal/RabbitMqListener.cs#L104) | Inline handler with runtime compilation |
+| [Brighter RMQ Async 10.8.2](https://github.com/BrighterCommand/Brighter/blob/d79d5cd70fe830d061f382ad5c416056c055d304/src/Paramore.Brighter.MessagingGateway.RMQ.Async/RmqMessageConsumer.cs#L177-L188) | Gateway only. The fixture deserializes the body, records completion and calls `AcknowledgeAsync`. It excludes command dispatch. |
+| CAP | Outside this workload. No database transaction or outbox participates. |
+
+Each process seeds a fresh durable classic queue with 1,101 persistent JSON messages and waits for mandatory publisher confirms before starting the receiver. Every row uses the same System.Text.Json payloads (`{"Value":1}` through `{"Value":1101}`), CloudEvents and Rebus headers, prefetch 1, concurrency 1, individual acknowledgements and no application retries. Use healthy runs only. Connection recovery policies differ. Brighter polls with a 25 ms receive timeout. Its [5 ms polling delay](https://github.com/BrighterCommand/Brighter/blob/d79d5cd70fe830d061f382ad5c416056c055d304/src/Paramore.Brighter.MessagingGateway.RMQ.Async/PullConsumer.cs#L110-L137) and OS timer resolution can dominate the interval.
+
+The first handler time includes receiver setup through the first completion, excluding process launch and seeding. After 101 warmup deliveries, the next 1,000 intervals measure time between consecutive handler completions. Each includes settlement of the previous delivery and dispatch of the next. The last acknowledgement falls outside timing. The run rejects missing, repeated or out-of-order IDs and checks for an empty queue with no consumers after shutdown.
+
+`samples.csv` reports messages per second, p50/p95/p99 intervals in microseconds, process allocations per receive, CPU seconds per million, ending working set and first handler time. CPU timer granularity can yield zero on short samples. `ranges.csv` shows the minimum, median and maximum of three fresh processes per receiver. Rounds follow table order, reverse order, then start at Rebus and wrap around. These are diagnostic measurements. The 5% overhead budget remains a target.
+
+**Native AOT** remains untested for every receiver. This .NET 10 JIT harness uses dynamic compilation for Wolverine.
+
+### Reproduce the receive comparison
+
+Run from the repository root with Docker, PowerShell 7 and the SDK selected by `global.json`. Wait for the disposable broker to start before running the script.
+
+```powershell
+docker run --rm -d --name receive-test --cpus 2 --memory 1g -p 127.0.0.1:5672:5672 rabbitmq@sha256:b736d649308e1b3e1a116c3f36986b605ee3d03e88f10166be2900083d2e63f2
+$env:RELAYER_RABBITMQ_URI = 'amqp://guest:guest@127.0.0.1:5672'
+pwsh scripts/Compare-RabbitMqReceive.ps1 -OutputDirectory ../receive-results
+docker stop receive-test
+```
+
+The hosted job uses Ubuntu 24.04 and RabbitMQ 4.1.4 with default broker settings. Runner hardware varies. Match the commit, CPU, memory, runtime, broker configuration and packages in `host.txt`, `broker.txt` and `packages.txt` before comparing runs.
+
 ## Compare confirmed direct sends
 
 Open [Confirmed RabbitMQ sends](https://github.com/thomhurst/Relayer/actions/workflows/confirmed-send.yml), select a successful run on the revision you want, and download the `confirmed-send-<sha>` artifact while signed in. Compare rows from the **same run**. The 5% throughput budget is a target. This experiment measures one synchronous sequence of publisher confirms and cannot establish a general ranking.
 
-| Sender | Confirmed direct send | Receive | Transactional outbox |
+| Sender | Confirmed direct send | Receive in the send run | Transactional outbox |
 | --- | --- | --- | --- |
 | RabbitMQ.Client 7.3.0 | Native baseline | Unmeasured | No native database outbox |
 | Relayer at the recorded commit | Measured against that baseline | Unmeasured | Unmeasured |
