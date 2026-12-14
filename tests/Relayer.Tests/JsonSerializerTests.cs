@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Relayer.Serialization;
@@ -404,6 +405,48 @@ public class JsonSerializerTests
         var buffer = new ArrayBufferWriter<byte>();
         serializer.Serialize(new JsonValue(42), buffer);
         await Assert.That(Encoding.UTF8.GetString(buffer.WrittenSpan)).Contains("    \"Count\": 42");
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task MaxDepth_counts_the_root_object_and_its_items_array(int maxDepth)
+    {
+        var options = new JsonSerializerOptions { MaxDepth = maxDepth };
+        var context = new RelayerGeneratedJsonContext(new JsonSerializerOptions(options));
+        var orderInfo = (JsonTypeInfo<JsonOrder>)context.GetTypeInfo(typeof(JsonOrder))!;
+        using var provider = CreateProvider(options);
+        var serializer = provider.GetRequiredService<IMessageSerializer>();
+        var order = new JsonOrder("Ada", 12, [1, 2]);
+        var json = """{"CustomerName":"Ada","Total":12,"Items":[1,2]}"""u8.ToArray();
+        var source = new ReadOnlySequence<byte>(json);
+        var buffer = new ArrayBufferWriter<byte>();
+
+        if (maxDepth == 1)
+        {
+            await Assert.That(() => JsonSerializer.SerializeToUtf8Bytes(order, orderInfo))
+                .Throws<InvalidOperationException>();
+            await Assert.That(() => serializer.Serialize(order, buffer)).Throws<InvalidOperationException>();
+            await Assert.That(() => JsonSerializer.Deserialize(json, orderInfo)).Throws<JsonException>();
+            await Assert.That(() => serializer.Deserialize<JsonOrder>(source)).Throws<JsonException>();
+
+            buffer.Clear();
+            var shallow = new JsonValue(42);
+            serializer.Serialize(shallow, buffer);
+            await Assert.That(serializer.Deserialize<JsonValue>(new ReadOnlySequence<byte>(buffer.WrittenMemory)))
+                .IsEqualTo(shallow);
+            return;
+        }
+
+        serializer.Serialize(order, buffer);
+        var expectedJson = JsonSerializer.SerializeToUtf8Bytes(order, orderInfo);
+        await Assert.That(buffer.WrittenSpan.SequenceEqual(expectedJson)).IsTrue();
+
+        var expected = JsonSerializer.Deserialize(json, orderInfo)!;
+        var actual = serializer.Deserialize<JsonOrder>(source);
+        await Assert.That(actual.CustomerName).IsEqualTo(expected.CustomerName);
+        await Assert.That(actual.Total).IsEqualTo(expected.Total);
+        await Assert.That(actual.Items).IsEquivalentTo(expected.Items);
     }
 
     [Test]
