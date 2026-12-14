@@ -140,7 +140,8 @@ public abstract class OutboxDirectDispatchContractTests
         await fixture.StopAsync();
         await Assert.That(transport.Calls.Select(call => $"{call.Destination}:{call.Count}")).IsEquivalentTo(new[]
         { "alpha:2", "alpha:1", "beta:2", "single:1", "single:1" });
-        await Assert.That(transport.Received.Select(sent => sent.Body[0])).IsEquivalentTo(new byte[] { 1, 2, 3, 4, 5, 6, 7 });
+        await transport.AssertDeliveriesAsync(("alpha", 1), ("beta", 2), ("alpha", 3), ("single", 4),
+            ("alpha", 5), ("beta", 6), ("single", 7));
         await Assert.That((await fixture.ReadRowsAsync()).Length).IsEqualTo(0);
     }
 
@@ -168,7 +169,8 @@ public abstract class OutboxDirectDispatchContractTests
         await fixture.StopAsync();
         await Assert.That(transport.Calls.Select(call => $"{call.Destination}:{call.Count}")).IsEquivalentTo(new[]
         { "destination:1", "alpha:2", "beta:2", "alpha:1" });
-        await Assert.That(transport.Received.Select(sent => sent.Body[0])).IsEquivalentTo(new byte[] { 0, 1, 2, 3, 4, 5 });
+        await transport.AssertDeliveriesAsync(("destination", 0), ("alpha", 1), ("beta", 2), ("alpha", 3),
+            ("beta", 4), ("alpha", 5));
         await Assert.That((await fixture.ReadRowsAsync()).Length).IsEqualTo(0);
     }
 
@@ -351,7 +353,7 @@ public abstract class OutboxDirectDispatchContractTests
                 message.Headers.Single(header => header.Key == "ce_id").Value));
     }
 
-    public sealed record Sent(byte[] Body, KeyValuePair<string, byte[]>[] Headers);
+    public sealed record Sent(string BatchDestination, string Destination, byte[] Body, KeyValuePair<string, byte[]>[] Headers);
 
     public sealed record NativeCall(string Destination, int Count);
 
@@ -463,13 +465,14 @@ public abstract class OutboxDirectDispatchContractTests
                 }
             }
 
-            Record(message);
+            Record(message, message.Destination);
             CancelAfterSingle?.Cancel();
         }
 
         public async ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
         {
-            Calls.Enqueue(new(messages.Span[0].Destination, messages.Length));
+            var batchDestination = messages.Span[0].Destination;
+            Calls.Enqueue(new(batchDestination, messages.Length));
             Entered.TrySetResult();
 
             if (Block)
@@ -481,7 +484,7 @@ public abstract class OutboxDirectDispatchContractTests
             {
                 if (ConfirmedIndex is int index)
                 {
-                    Record(messages.Span[index]);
+                    Record(messages.Span[index], batchDestination);
                     throw new PartialFailure(index);
                 }
 
@@ -490,7 +493,7 @@ public abstract class OutboxDirectDispatchContractTests
 
             if (Interlocked.Exchange(ref PartialFirst, 0) != 0)
             {
-                Record(messages.Span[0]);
+                Record(messages.Span[0], batchDestination);
                 throw new InvalidOperationException("native send failed");
             }
 
@@ -501,7 +504,7 @@ public abstract class OutboxDirectDispatchContractTests
 
             for (var i = 0; i < messages.Length; i++)
             {
-                Record(messages.Span[i]);
+                Record(messages.Span[i], batchDestination);
             }
         }
 
@@ -513,7 +516,17 @@ public abstract class OutboxDirectDispatchContractTests
             }
         }
 
-        private void Record(OutgoingMessage message)
+        public async Task AssertDeliveriesAsync(params (string Destination, byte Payload)[] expected)
+        {
+            foreach (var sent in Received)
+            {
+                await Assert.That(sent.Destination).IsEqualTo(sent.BatchDestination);
+            }
+
+            await Assert.That(Received.Select(sent => (sent.Destination, sent.Body.Single()))).IsEquivalentTo(expected);
+        }
+
+        private void Record(OutgoingMessage message, string batchDestination)
         {
             // Due scheduling is handled by the outbox, not this native endpoint.
             if (message.DeliverAt is not null)
@@ -530,7 +543,7 @@ public abstract class OutboxDirectDispatchContractTests
                     ? System.Text.Encoding.UTF8.GetBytes(text) : header.Value.Utf8.ToArray());
             }
 
-            Received.Enqueue(new(message.Body.ToArray(), headers));
+            Received.Enqueue(new(batchDestination, message.Destination, message.Body.ToArray(), headers));
         }
 
         public ValueTask<TopologyReport> ApplyTopologyAsync(TopologyMode mode, CancellationToken cancellationToken)

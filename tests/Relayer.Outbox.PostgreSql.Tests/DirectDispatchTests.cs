@@ -324,7 +324,8 @@ public class DirectDispatchTests
             await Stop(worker);
             await Assert.That(transport.Calls.Select(call => $"{call.Destination}:{call.Count}")).IsEquivalentTo(new[]
             { "alpha:2", "alpha:1", "beta:2", "single:1", "single:1" });
-            await Assert.That(transport.Received.Count).IsEqualTo(7);
+            await transport.AssertDeliveriesAsync(("alpha", 1), ("beta", 2), ("alpha", 3), ("single", 4),
+                ("alpha", 5), ("beta", 6), ("single", 7));
             await Assert.That(await database.Count()).IsEqualTo(0L);
             await Assert.That(await database.Scalar("SELECT count(*) FROM delete_log")).IsEqualTo(5L);
             await Assert.That(await database.Scalar("SELECT count(*) FROM update_log")).IsEqualTo(5L);
