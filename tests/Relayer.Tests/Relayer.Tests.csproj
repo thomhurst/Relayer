@@ -23,6 +23,7 @@
     <ProjectReference Include="../../samples/ServiceBusWebApi/ServiceBusWebApi.csproj" Aliases="ServiceBusSample" />
     <PackageReference Include="Testcontainers" />
     <PackageReference Include="TUnit" />
+    <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>

@@ -5,6 +5,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging" />
     <PackageReference Include="TUnit" />
+    <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
   </ItemGroup>
   <ItemGroup>

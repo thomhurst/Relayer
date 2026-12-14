@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="../../samples/RelayerSample.Api/RelayerSample.Api.csproj" />
     <PackageReference Include="TUnit" />
+    <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Aspire.Hosting.Testing" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" />
