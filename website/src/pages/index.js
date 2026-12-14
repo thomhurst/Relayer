@@ -135,20 +135,20 @@ function Hero() {
             Relayer
           </Heading>
           <p className={styles.lede}>
-            Messaging for .NET that wraps your broker’s own client. Relayer handles retries, dead-lettering, the outbox,
-            tracing and serialization. Kafka, Service Bus, SQS and RabbitMQ keep sending, ordering and settling messages
-            the way they already do.
+            Add retries and tracing to one .NET consumer. Keep your producer, broker, HTTP endpoints, mediator and
+            database. The native client still handles I/O, ordering and settlement.
           </p>
           <div className={styles.actions}>
-            <Link className={styles.primary} to="/docs/intro">
-              Read the docs
+            <Link className={styles.primary} to="/docs/intro#which-tool-fits">
+              Compare messaging options
             </Link>
             <Link className={styles.secondary} to="https://github.com/thomhurst/Relayer">
               View on GitHub
             </Link>
           </div>
           <p className={styles.heroStatus}>
-            Early development. Pre-1.0 packages are on NuGet, and APIs may still change.
+            Pre-1.0. Sagas and PostgreSQL durable local transport are preview.{' '}
+            <Link to="/docs/contributing/releases#proposed-10-compatibility-checklist">Compatibility plans</Link>
           </p>
         </div>
         <Layers />
@@ -163,7 +163,7 @@ const split = {
     ['Message identity', 'Stable names like orders.placed;v=1 on the wire, never CLR type names.'],
     ['Message versioning', 'Explicit upcaster chains upgrade older contracts before single-message and batch handlers.'],
     ['Failure handling', 'Classification, immediate retries, delayed redelivery, dead-letter copies with full history.'],
-    ['Outbox and inbox', 'Sends inside a transaction are enlisted automatically.'],
+    ['Outbox and inbox', 'Opt in to commit outgoing messages or incoming receipts with database changes.'],
     ['Telemetry', 'OpenTelemetry messaging conventions, with one ActivitySource and one Meter.'],
     ['Startup validation', 'Routes, handlers, scheduling, transaction requirements and endpoint capabilities are checked before consumers start.'],
   ],
@@ -171,7 +171,7 @@ const split = {
     ['Sending and receiving', 'Dekaf, the Azure SDK, the AWS SDK and RabbitMQ.Client do the I/O.'],
     ['Settlement', 'Complete, abandon, ack, commit. Relayer only decides which one.'],
     ['Ordering', 'Partition keys, sessions and FIFO message groups, used as they are.'],
-    ['Dead-letter queues', 'Native DLQs where the broker has them, with error metadata attached.'],
+    ['Dead-letter queues', 'Native dead-lettering when it can preserve error metadata on demand.'],
     ['Configuration', 'ProducerBuilder, ServiceBusClientOptions, ConnectionFactory, passed through unchanged.'],
     ['The raw message', 'Always one call away from a handler, through the feature collection.'],
   ],
@@ -217,32 +217,25 @@ function Split() {
   );
 }
 
-const callSite = `[Message("orders.placed", Version = 1)]
-public sealed record OrderPlaced(string OrderId, string CustomerId);
+const callSite = `// Inside kafka.Options.Configure
+options.ConfigureConsumer = native =>
+    native.WithAutoOffsetReset(AutoOffsetReset.Earliest);
 
-public sealed class OrderPlacedHandler(AppDbContext db) : IHandler<OrderPlaced>
+// Inside relayer.Kafka
+kafka.Consume("orders", consumer =>
 {
-    public async ValueTask HandleAsync(OrderPlaced message, MessageContext context,
-        CancellationToken cancellationToken)
+    consumer.Options.Group = "orders-audit";
+    consumer.Failures(new FailureOptions
     {
-        db.Invoices.Add(Invoice.For(message));
-        await db.SaveChangesAsync(cancellationToken);
-    }
-}
-
-services.AddRelayer(relayer =>
-{
-    relayer.AddMessageTypesFromThisAssembly();
-    relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", broker =>
-    {
-        broker.Send<OrderPlaced>("orders.placed",
-            route => route.OrderingKey(static m => m.CustomerId));
-        broker.Consume("orders.placed",
-            consumer => consumer.Handler<OrderPlacedHandler>().Concurrency(8));
+        RetryDelays = [TimeSpan.FromMilliseconds(100)],
+        DeadLetterEndpoint = "orders.dead-letter"
     });
+    consumer.Handler<AuditOrder>();
 });
 
-await sender.SendAsync(new OrderPlaced("A-1001", "c-42"), cancellationToken);`;
+// Inside AuditOrder.HandleAsync
+var record = context.Kafka().ConsumeResult;
+Console.WriteLine($"{message.OrderId} at {record.Partition}/{record.Offset}");`;
 
 function CallSite() {
   return (
@@ -250,20 +243,20 @@ function CallSite() {
       <div className={clsx('container', styles.callSite)}>
         <div>
           <Heading as="h2" className={styles.sectionTitle}>
-            A message, a handler, a route
+            Try a read-only Kafka consumer
           </Heading>
           <p className={styles.sectionLede}>
-            Registration is explicit. There is no assembly scanning: the source generator writes the registration code,
-            and you can read it.
+            A native Dekaf producer sends orders with CloudEvents headers. Add an audit group alongside billing.
+            Each group tracks its own offsets.
           </p>
           <ul className={styles.points}>
-            <li>Analyzers catch a missing message name or an unregistered handler at compile time.</li>
-            <li>Startup fails with every configuration error listed together, before a consumer runs.</li>
-            <li>An ordering key on an endpoint that cannot order messages is an error, not a silent no-op.</li>
+            <li>Configure Dekaf directly and inspect the original record in your handler.</li>
+            <li>Retry once, then send a dead-letter copy. <Link to="/docs/guides/reliability">See when to add an outbox</Link>.</li>
+            <li>For plain JSON on main, see <Link to="/docs/transports/envelopes#existing-json-producers">headerless messages</Link>.</li>
           </ul>
-          <Link to="/docs/getting-started">Walk through it step by step</Link>
+          <Link to="/docs/intro#try-one-kafka-consumer">Run both programs</Link>
         </div>
-        <CodeBlock language="csharp" title="Program.cs">
+        <CodeBlock language="csharp" title="Relayer.Kafka 0.3.1 excerpts">
           {callSite}
         </CodeBlock>
       </div>
@@ -363,8 +356,8 @@ function Status() {
           </tbody>
         </table>
         <p>
-          Implemented benchmark cases do not establish that the 5% throughput overhead budget
-          against raw native clients has passed across transports and send/receive paths.
+          Our target is at most 5% throughput overhead versus the native client for receive and direct send
+          with default JSON and no outbox. See the <Link to="/docs/transports/kafka#performance-validation">Kafka measurements and limitations</Link>.
         </p>
         <Link to="/docs/roadmap">See the full roadmap</Link>
       </div>
