@@ -2057,6 +2057,26 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Reset_preserves_a_pending_wait_for_a_matching_delivery()
+    {
+        await using var fixture = await Fixture.Start();
+        await fixture.Send(new Probe(1));
+        await fixture.Idle();
+
+        var expected = new Probe(2);
+        var pending = fixture.Harness.WaitForConsumedAsync<Probe>(message => message == expected);
+        await Assert.That(pending.IsCompleted).IsFalse();
+
+        fixture.Harness.Reset();
+        await Assert.That(pending.IsCompleted).IsFalse();
+
+        await fixture.Send(expected);
+        await Assert.That(await pending.WaitAsync(s_limit)).IsEqualTo(expected);
+        await fixture.Idle();
+        await Assert.That(fixture.Harness.GetConsumed<Probe>().Single()).IsEqualTo(expected);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_completes_both_matching_waits_after_the_middle_wait_is_canceled()
     {
         await using var fixture = await Fixture.Start();
