@@ -37,6 +37,83 @@ if (headers.TryGetValue("tenant", out var tenant))
 
 Constructing a `MessageHeaders` view reads nothing and allocates nothing. Each lookup reads only the requested native header. `WireString.Text` and `WireString.Utf8` expose the original storage; `TryFormat` copies or decodes into caller-owned character storage. `ToString()` returns the original UTF-16 string, or decodes UTF-8 on demand. Do not retain the view or its memory beyond the native message's lifetime. A binding that reuses receive buffers must keep those buffers alive while handlers use them.
 
+## Existing JSON producers
+
+For a topic containing only `{"orderId":"123"}`, declare the contract once and select it explicitly on that consumer. In a project with Relayer.Kafka and the Relayer generator, put these declarations after the top-level registration code.
+
+```csharp
+[Message("orders.placed")]
+public sealed record Placed(string OrderId);
+
+public sealed class Billing : IHandler<Placed>
+{
+    public ValueTask HandleAsync(Placed message, MessageContext context, CancellationToken token)
+    {
+        Console.WriteLine(message.OrderId);
+        return default;
+    }
+}
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(Placed))]
+internal partial class OrdersJson : JsonSerializerContext;
+```
+
+Register the consumer on a generic host. Create `legacy-orders` and `legacy-orders.dead-letter` first. No type or ID header is required for this handler.
+
+```csharp
+using System.Text.Json.Serialization;
+using Dekaf.Consumer;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Relayer;
+using Relayer.Kafka;
+
+var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddRelayer(r =>
+{
+    r.AddMessageTypesFromThisAssembly();
+    r.UseJsonSerializer(OrdersJson.Default);
+    r.Kafka("events", kafka =>
+    {
+        kafka.Options.Configure(o =>
+        {
+            o.BootstrapServers.Add("localhost:9092");
+            o.ConfigureConsumer = native => native.WithAutoOffsetReset(AutoOffsetReset.Earliest);
+        });
+        kafka.Consume("legacy-orders", consumer =>
+        {
+            consumer.Options.Group = "billing-shadow";
+            consumer.Raw<Placed>();
+            consumer.Handler<Billing>();
+        });
+    });
+});
+await builder.Build().RunAsync();
+```
+
+For a mixed topic replace the fixed mapping with one entry per exact value of the same header. The [runnable native producer and consumer](https://github.com/thomhurst/Relayer/tree/main/samples/KafkaRawJson) adds `PlacedV2` with `[Message("orders.placed", Version = 2)]`, registers its JSON metadata and implements both handler interfaces on Billing.
+
+```csharp
+consumer.Raw<Placed>("kind", "placed");
+consumer.Raw<PlacedV2>("kind", "placed-v2");
+consumer.Handler<Billing>();
+```
+
+The chosen contract supplies the stable name and version. Relayer uses the existing serializer and generated dispatch. Kafka reads the first matching header. A missing or unknown value never falls back to `ce_type`. It enters the permanent failure policy, as does malformed JSON. Kafka waits for the dead-letter copy before advancing past the failed record. Consumers without `Raw` still require the usual type and ID headers.
+
+Raw mode preserves the native headers. Read a custom correlation value with `context.Headers.TryGetValue("correlation", out var correlation)`. Inspect the original record with `context.Kafka().ConsumeResult` inside the handler. Leave W3C `traceparent` and `tracestate` intact for [Kafka tracing](kafka.md). A custom correlation header remains application data.
+
+Relayer never generates an incoming ID. Reading `context.MessageId` without one throws `MessageEnvelopeException`. An inbox requires the binding's ID header (`ce_id` on Kafka) and the store's ID format. Missing IDs fail before the handler runs. For ID-less records, leave the inbox off and make effects idempotent using a stable business event key. A correlation ID can cover several events.
+
+Both mappings apply to single-message consumers on Kafka, RabbitMQ, Azure Service Bus, Amazon SQS, NATS JetStream, Google Pub/Sub, in-memory and PostgreSQL local queues. Header mapping uses the binding's readable native values, such as SQS string message attributes or Service Bus application properties. Payloads must still match the configured serializer and transport framing. Batch handlers do not support raw mappings.
+
+### Move one group at a time
+
+Run the sample's read-only shadow group beside the existing consumer. Compare orders, offsets and failures without repeating business effects. Stop and drain the old billing consumer, then switch the replacement to its original group ID to resume committed offsets. Check the group's offsets before enabling writes. The sample's earliest reset replays retained data when no offset exists. Leave other groups and producers unchanged. To roll back, drain the replacement before restarting the old consumer on that group.
+
+## Low-level raw binding
+
 For a legacy producer, raw mode leaves the native payload and headers untouched. Map the stable wire type explicitly, for example from a topic:
 
 ```csharp

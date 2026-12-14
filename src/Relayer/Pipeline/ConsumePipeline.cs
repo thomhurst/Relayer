@@ -15,6 +15,11 @@ public delegate ValueTask ConsumeFailureDelegate(MessageContext context, Excepti
 /// <summary>A consumer's composed middleware and generated dispatch, shared across concurrent deliveries.</summary>
 public sealed partial class ConsumePipeline
 {
+    internal RawMessageMapping? Raw
+    {
+        get; init;
+    }
+
     internal BatchExecution? BatchExecution
     {
         get; init;
@@ -250,7 +255,7 @@ public sealed partial class ConsumePipeline
         return new(unknown[..separator], version);
     }
 
-    private sealed class WireComparer : IEqualityComparer<WireString>
+    internal sealed class WireComparer : IEqualityComparer<WireString>
     {
         public bool Equals(WireString x, WireString y)
         {

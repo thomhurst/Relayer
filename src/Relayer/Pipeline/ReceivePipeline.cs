@@ -472,9 +472,21 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             return _messageId = _id.ToString();
         }
 
+        private bool TryReadType(out WireString type)
+        {
+            if (_consumer.Raw is not { } raw)
+            {
+                return _headers.TryGetValue(_names.Type, out type);
+            }
+
+            var mapped = raw.Resolve(this);
+            type = mapped.IsEmpty ? default : _headers.GetMessageType(MessageEnvelopeMode.Raw, mapped);
+            return !type.IsEmpty;
+        }
+
         internal override string? GetLogMessageType()
         {
-            if (!TryGetValue(_names.Type, out var type))
+            if (!TryReadType(out var type))
             {
                 return null;
             }
@@ -482,7 +494,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             var text = _consumer.ResolveKnownIdentity(type, out var identity, out var dispatch);
 
             // Only cache a fully validated envelope. Malformed deliveries still go through the failure policy.
-            if (text is not null && !_id.IsEmpty)
+            if (text is not null && (!_id.IsEmpty || _consumer.Raw is { RequiresId: false }))
             {
                 _messageType = identity;
                 _dispatch = dispatch;
@@ -518,8 +530,13 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
                     return identity;
                 }
 
-                if (!_headers.TryGetValue(_names.Type, out var type) || type.IsEmpty)
+                if (!TryReadType(out var type) || type.IsEmpty)
                 {
+                    if (_consumer.Raw is { } raw)
+                    {
+                        throw new MessageEnvelopeException($"Missing or unmapped raw message header '{raw.Header}'.");
+                    }
+
                     throw new MessageEnvelopeException($"The incoming message has no '{_names.Type}' header.");
                 }
 
@@ -528,7 +545,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
                     resolved = ConsumePipeline.ParseUnknownIdentity(type);
                 }
 
-                if (_id.IsEmpty && (!TryGetValue(_names.Id, out _id) || _id.IsEmpty))
+                if (_consumer.Raw is not { RequiresId: false } && _id.IsEmpty && (!TryGetValue(_names.Id, out _id) || _id.IsEmpty))
                 {
                     throw new MessageEnvelopeException($"The incoming message has no '{_names.Id}' header.");
                 }

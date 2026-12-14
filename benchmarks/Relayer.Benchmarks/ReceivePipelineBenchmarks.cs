@@ -16,6 +16,7 @@ public class ReceivePipelineBenchmarks
     private ServiceProvider _provider = null!;
     private ConsumePipeline _consumer = null!;
     private ReceivePipeline<Incoming, Binding> _receive = null!;
+    private ReceivePipeline<Incoming, Binding> _raw = null!;
     private ConsumeMessage _message;
     private Incoming _incoming = null!;
     private Incoming[] _batch = null!;
@@ -58,6 +59,14 @@ public class ReceivePipelineBenchmarks
             new ConsumerBuilder<object>(r.Services, r.Infrastructure().Handlers, "manual").Handler<Handler>().Handler<TombstoneHandler>();
         });
         _provider = services.BuildServiceProvider();
+        _consumer = Compose(raw: false);
+        _raw = new(Compose(raw: true), new HeaderNames(), 1);
+        _receive = new(_consumer, new HeaderNames(), 1);
+        InitializeMessages();
+    }
+
+    private ConsumePipeline Compose(bool raw)
+    {
         var builder = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
                 _provider.GetRequiredService<MessageTypeRegistry>(), _serializer,
                 static (_, error, _) => ValueTask.FromException(error))
@@ -69,8 +78,16 @@ public class ReceivePipelineBenchmarks
             builder.Accepts<Payload>(new MessageType($"benchmark.padding-{i}", 1));
         }
 
-        _consumer = builder.Build(1);
-        _receive = new(_consumer, new HeaderNames(), 1);
+        if (raw)
+        {
+            builder.MapRaw<Payload>("kind", "benchmark.payload;v=1");
+        }
+
+        return builder.Build(1);
+    }
+
+    private void InitializeMessages()
+    {
         _incoming = new Incoming(Utf8Headers ? new WireString("benchmark.payload;v=1"u8.ToArray()) : new("benchmark.payload;v=1"));
         _tombstone = new Incoming(_incoming.Type, tombstone: true);
         _batch = new Incoming[10];
@@ -109,6 +126,12 @@ public class ReceivePipelineBenchmarks
     public ValueTask<Disposition> NativeReceive()
     {
         return _receive.ProcessAsync(_incoming);
+    }
+
+    [Benchmark]
+    public ValueTask<Disposition> RawHeaderReceive()
+    {
+        return _raw.ProcessAsync(_incoming);
     }
 
     [Benchmark]
@@ -214,7 +237,7 @@ public class ReceivePipelineBenchmarks
         {
             value = name switch
             {
-                "ce_type" => message.Type,
+                "ce_type" or "kind" => message.Type,
                 "ce_id" => new WireString("benchmark"),
                 TenantContext.HeaderName => message.Tenant,
                 _ => default,

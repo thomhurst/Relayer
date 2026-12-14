@@ -595,6 +595,54 @@ public class ReceivePipelineTests
         }
     }
 
+    [Test]
+    public async Task Raw_mapping_matches_both_encodings_and_never_falls_back_to_cloud_events()
+    {
+        await using var provider = Provider();
+        var builder = ConsumerBuilder(provider);
+        builder.MapRaw<Payload>("kind", "placed");
+        builder.MapRaw<Payload>("kind", "accepted");
+        var receive = new ReceivePipeline<Incoming, Binding>(builder.Build(1), new(), 1);
+        await receive.ProcessAsync(new Incoming { Kind = new("placed"), Id = default, Type = default });
+        await receive.ProcessAsync(new Incoming { Kind = new("accepted"u8.ToArray()), Id = default, Type = new("wrong") });
+        await Assert.That(async () => await receive.ProcessAsync(new Incoming())).Throws<MessageEnvelopeException>();
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task Raw_inbox_requires_an_id_before_dispatch()
+    {
+        await using var provider = Provider();
+        var builder = ConsumerBuilder(provider);
+        builder.MapRaw<Payload>();
+        builder.Use(new TestInbox());
+        var receive = new ReceivePipeline<Incoming, Binding>(builder.Build(1), new(), 1);
+        await Assert.That(async () => await receive.ProcessAsync(new Incoming { Id = default })).Throws<MessageEnvelopeException>();
+        await receive.ProcessAsync(new Incoming { Type = default });
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(1);
+    }
+
+    private sealed class TestInbox : IConsumeMiddleware, IConsumeInbox
+    {
+        public bool Inbox => true;
+
+        public ValueTask InvokeAsync(MessageContext context, ConsumeDelegate next)
+        {
+            return next(context);
+        }
+    }
+
+    [Test]
+    public async Task Ambiguous_raw_mappings_fail_at_composition()
+    {
+        await using var provider = Provider();
+        var builder = ConsumerBuilder(provider);
+        builder.MapRaw<Payload>("kind", "placed");
+        await Assert.That(() => builder.MapRaw<Payload>("kind", "placed")).Throws<InvalidOperationException>();
+        await Assert.That(() => builder.MapRaw<Payload>("category", "other")).Throws<InvalidOperationException>();
+        await Assert.That(() => builder.MapRaw<Payload>()).Throws<InvalidOperationException>();
+    }
+
     private static ServiceProvider Provider()
     {
         var services = new ServiceCollection();
@@ -721,6 +769,11 @@ public class ReceivePipelineTests
             get; init;
         } = new(new byte[] { 1 });
 
+        public WireString Kind
+        {
+            get; init;
+        }
+
         public WireString Type
         {
             get; init;
@@ -788,6 +841,7 @@ public class ReceivePipelineTests
 
             value = name switch
             {
+                "kind" => message.Kind,
                 "ce_type" => message.Type,
                 "ce_id" => message.Id,
                 "tenant" => message.Tenant,
