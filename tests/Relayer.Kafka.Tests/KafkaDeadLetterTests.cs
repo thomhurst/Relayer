@@ -115,26 +115,32 @@ public class KafkaDeadLetterTests
         await Assert.That(emptyMessage.Features.GetRequired<KafkaDeadLetterFeature>().Record.Value.Length).IsEqualTo(0);
         await Assert.That((await manager.PeekAsync(source, 1, cancellationToken: token)).Messages.Single().MessageId).IsEqualTo(first.Messages[0].MessageId);
 
+        await Assert.That(first.Messages[0].MessageId).IsEqualTo($"{source}:0:0");
+        string? selectedId = second.Messages.Single().MessageId;
+        await Assert.That(selectedId).IsEqualTo($"{source}:0:1");
+
         // A filter cannot acknowledge past an unmatched record in the same partition.
-        await Assert.That(await manager.RedriveAsync(source, _ => false, 3, token)).IsEqualTo(0);
+        await Assert.That(await manager.RedriveAsync(source, message => message.MessageId == selectedId, 3, token)).IsEqualTo(0);
         await Assert.That(await manager.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
         // New manager instances resume the broker's durable redrive group offset.
         await using var resumedProvider = Provider(fixture.Bootstrap, fixture.Destination);
         var resumed = resumedProvider.GetRequiredKeyedService<IDeadLetterManager>("events");
-        await Assert.That(await resumed.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
+        await Assert.That(await resumed.RedriveAsync(source, message => message.MessageId == selectedId, 3, token)).IsEqualTo(1);
         await using var reader = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
-            .WithAutoOffsetReset(AutoOffsetReset.Earliest).Build();
+            .WithAutoOffsetReset(AutoOffsetReset.Earliest).WithPartitionEof().Build();
         reader.Assign(new TopicPartition(fixture.Destination, 0));
         await reader.InitializeAsync(token);
         var deleted = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token))!.Value;
-        var empty = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token))!.Value;
         await Assert.That(deleted.Value).IsNull();
         await Assert.That(deleted.Key!).IsEquivalentTo(native.Key!, CollectionOrdering.Matching);
         await Assert.That(deleted.Headers[0].Key).IsEqualTo("duplicate");
         await Assert.That(deleted.Headers[1].IsValueNull).IsTrue();
+        await Assert.That(deleted.Headers.Single(header => header.Key == "traceparent").GetValueAsString()).IsEqualTo(Parent);
+        await Assert.That(Encoding.UTF8.GetString(deleted.Headers[2].Value.Span)).IsEqualTo("original");
+
+        var empty = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token))!.Value;
         await Assert.That(empty.Value.Length).IsEqualTo(0);
         await Assert.That(empty.IsKeyNull).IsTrue();
-        await Assert.That(deleted.Headers.Single(header => header.Key == "traceparent").GetValueAsString()).IsEqualTo(Parent);
         var emptyHeaders = empty.Headers.ToArray();
         await Assert.That(emptyHeaders.Length).IsEqualTo(3);
         await Assert.That(emptyHeaders[0].Key).IsEqualTo("ce_id");
@@ -142,7 +148,10 @@ public class KafkaDeadLetterTests
         await Assert.That(emptyHeaders[1].GetValueAsString()).IsEqualTo("first");
         await Assert.That(emptyHeaders[2].Key).IsEqualTo("duplicate");
         await Assert.That(emptyHeaders[2].IsValueNull).IsTrue();
-        await Assert.That(Encoding.UTF8.GetString(deleted.Headers[2].Value.Span)).IsEqualTo("original");
+
+        var end = await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token);
+        await Assert.That(end!.Value.IsPartitionEof).IsTrue();
+
         // Redrive advances a group, not retention: originals still peek until native deletion.
         await Assert.That((await manager.PeekAsync(source, 3, cancellationToken: token)).Messages.Count).IsEqualTo(3);
         await Assert.That(await manager.PurgeAsync(source, 2, token)).IsEqualTo(2);
@@ -310,6 +319,9 @@ public class KafkaDeadLetterTests
         } while (cursor is not null);
 
         await Assert.That(records.Count).IsEqualTo(2);
+        await Assert.That(records[0].MessageId).IsEqualTo($"{source}:1:0");
+        await Assert.That(records[1].MessageId).IsEqualTo($"{source}:2:0");
+
         // EOF events must not consume the record limit and starve nonempty partitions.
         await Assert.That(await manager.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
         await Assert.That(await manager.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
