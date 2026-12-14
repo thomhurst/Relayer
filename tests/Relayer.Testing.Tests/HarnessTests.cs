@@ -871,6 +871,46 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Idle_waits_for_log_group_redelivery_after_another_group_succeeds()
+    {
+        var clock = new Relayer.Tests.InMemoryTestClock();
+        var delay = TimeSpan.FromMinutes(1);
+        var firstAttempts = 0;
+        await using var fixture = await Fixture.Start(new()
+        {
+            Handle = (_, context) =>
+            {
+                if (context.Attempt == 1 && Interlocked.Increment(ref firstAttempts) == 1)
+                {
+                    var native = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>();
+                    native.Message.Redeliver(delay);
+                    native.Disposition = Disposition.SettledByHandler;
+                }
+
+                return default;
+            }
+        }, log: true, clock: clock);
+
+        var harness = fixture.Harness;
+        using var cancellation = new CancellationTokenSource(s_limit);
+        var consumed = harness.WaitForConsumedAsync<Probe>(cancellationToken: cancellation.Token);
+        await fixture.Send(new Probe(1));
+        await clock.NextTimer();
+        await Assert.That((await consumed).Value).IsEqualTo(1);
+
+        var idle = harness.WaitForIdleAsync();
+        await Assert.That(idle.IsCompleted).IsFalse();
+        await Assert.That(() => harness.Reset()).Throws<InvalidOperationException>();
+
+        clock.Advance(delay);
+        await idle.WaitAsync(s_limit);
+        var attempts = harness.Consumed.Select(message => message.Attempt).Order().ToArray();
+        await Assert.That(attempts).IsEquivalentTo(new[] { 1, 1, 2 });
+        await Assert.That(harness.DeadLettered.Count).IsEqualTo(0);
+        harness.Reset();
+    }
+
+    [Test]
     public async Task Multiple_named_transports_and_parallel_hosts_are_isolated()
     {
         await using var first = await Fixture.Start();
@@ -1238,7 +1278,7 @@ public class HarnessTests
             builder.AddMessageTypesFromThisAssembly();
             builder.InMemory("local", transport => transport.Send<Probe>("probes"));
         });
-        services.AddSingleton<Microsoft.Extensions.Options.IOptionsMonitor<InMemoryTransportOptions>>(new ClockOptions(clock));
+        services.ConfigureAll<InMemoryTransportOptions>(options => options.UseTimeProvider(clock));
         services.AddRelayerHarness();
         RelayerHarness harness;
         Task idle;
@@ -2371,8 +2411,7 @@ public class HarnessTests
 
             if (clock is not null)
             {
-                services.AddSingleton<Microsoft.Extensions.Options.IOptionsMonitor<InMemoryTransportOptions>>(
-                    new ClockOptions(clock));
+                services.ConfigureAll<InMemoryTransportOptions>(options => options.UseTimeProvider(clock));
             }
 
             services.AddRelayerHarness();
@@ -2506,24 +2545,6 @@ public class HarnessTests
 
         public void Dispose()
         {
-        }
-    }
-
-    private sealed class ClockOptions(TimeProvider clock) : Microsoft.Extensions.Options.IOptionsMonitor<InMemoryTransportOptions>
-    {
-        public InMemoryTransportOptions CurrentValue => Get(null);
-
-        public InMemoryTransportOptions Get(string? name)
-        {
-            return new()
-            {
-                TimeProvider = clock
-            };
-        }
-
-        public IDisposable? OnChange(Action<InMemoryTransportOptions, string?> listener)
-        {
-            return null;
         }
     }
 }
