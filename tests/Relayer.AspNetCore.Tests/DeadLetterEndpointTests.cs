@@ -40,8 +40,12 @@ public sealed class DeadLetterEndpointTests
     public async Task Routes_round_trip_portable_snapshots_and_forward_bounds_cursor_and_filter()
     {
         await using var fixture = await Fixture.Start();
-        var list = await fixture.Client.GetStringAsync("/manage/");
-        await Assert.That(list).Contains("events/Subscriptions/audit");
+
+        using var list = JsonDocument.Parse(await fixture.Client.GetStringAsync("/manage/"));
+        var source = list.RootElement.EnumerateArray().Single();
+        await Assert.That(source.GetProperty("id").GetString()).IsEqualTo("events/Subscriptions/audit");
+        await Assert.That(source.GetProperty("destination").GetString()).IsEqualTo("events");
+
         var page = await fixture.Client.GetStringAsync("/manage/messages?source=events%2FSubscriptions%2Faudit&maxMessages=3&cursor=42");
         using var json = JsonDocument.Parse(page);
         await Assert.That(json.RootElement.GetProperty("nextCursor").GetString()).IsEqualTo("43");
@@ -54,8 +58,9 @@ public sealed class DeadLetterEndpointTests
         await Assert.That(fixture.Manager.Source).IsEqualTo("events/Subscriptions/audit");
         await Assert.That(fixture.Manager.Count).IsEqualTo(3);
         await Assert.That(fixture.Manager.Cursor).IsEqualTo("42");
-        var response = await fixture.Post("redrive", """{"source":"orders","maxMessages":7,"messageIds":["selected"]}""");
-        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("""{"affectedMessages":1}""");
+
+        using var redrive = await fixture.Post("redrive", """{"source":"orders","maxMessages":7,"messageIds":["selected"]}""");
+        await Assert.That(await redrive.Content.ReadAsStringAsync()).IsEqualTo("""{"affectedMessages":1}""");
         await Assert.That(fixture.Manager.Count).IsEqualTo(7);
         await Assert.That(fixture.Manager.Filter!(new()
         {
@@ -66,8 +71,12 @@ public sealed class DeadLetterEndpointTests
             MessageId = "Selected"
         })).IsFalse();
         await Assert.That(fixture.Manager.Filter(new())).IsFalse();
-        response = await fixture.Post("purge", """{"source":"orders"}""");
-        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+
+        using var purge = await fixture.Post("purge", """{"source":"orders"}""");
+        await Assert.That(purge.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        using var result = JsonDocument.Parse(await purge.Content.ReadAsStringAsync());
+        await Assert.That(result.RootElement.GetProperty("affectedMessages").GetInt32()).IsEqualTo(2);
+        await Assert.That(fixture.Manager.Source).IsEqualTo("orders");
         await Assert.That(fixture.Manager.Count).IsEqualTo(20);
         await Assert.That(fixture.Manager.Purged).IsTrue();
     }
