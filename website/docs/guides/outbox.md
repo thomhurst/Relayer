@@ -5,6 +5,7 @@ description: "Commit business changes and outgoing messages together, deduplicat
 
 Use the outbox to save business changes and outgoing messages in one database transaction.
 Relayer sends the messages after the transaction commits.
+Compare [what survives a failure](reliability.md) before and after each commit.
 
 This guide uses PostgreSQL, EF Core and Kafka. The [Kafka and EF Core sample](samples.md)
 includes a complete host, DbContext and handler.

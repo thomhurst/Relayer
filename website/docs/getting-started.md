@@ -93,4 +93,5 @@ The in-memory queue and printed invoice disappear when the process ends. Broker 
 - [Runnable samples](guides/samples.md)
 - [Messages and serialization](guides/messages.md)
 - [Sending messages](guides/sending.md)
+- [What survives a failure?](guides/reliability.md)
 - [Migration from MassTransit](migration/masstransit.md), [Rebus](migration/rebus.md) or [CAP](migration/cap.md)

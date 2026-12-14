@@ -20,6 +20,7 @@ const sidebars = {
         'guides/configuration',
         'guides/sending',
         'guides/outbox',
+        'guides/reliability',
         'guides/multi-tenancy',
         'guides/request-response',
         'guides/failure-handling',

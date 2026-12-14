@@ -14,6 +14,7 @@ description: "Send messages with ISender: routing, per-send options, middleware,
 The table assumes the send reaches the end of the middleware chain. If middleware returns successfully without calling `next(context)`, the caller's await succeeds. That send skips native dispatch, handler buffering and outbox enlistment.
 
 With an outbox registered and no active unit of work, `SendAsync` throws. `SendWithoutOutboxAsync` bypasses the outbox and still follows the handler buffering rule.
+See [what survives a failure](reliability.md) if a flush stops partway through.
 
 ## Configure a send route
 
