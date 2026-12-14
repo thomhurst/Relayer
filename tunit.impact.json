@@ -1,7 +1,7 @@
 {
   "$schema": "https://tunit.dev/tunit.impact.v1.schema.json",
   "version": 1,
-  "ignore": ["docs/**", "website/**", ".agents/**", "**/*.md"],
+  "ignore": [".mutato/**", "docs/**", "website/**", ".agents/**", "**/*.md"],
   "discoverServices": true,
   "components": {
     "aspire-orders": {
