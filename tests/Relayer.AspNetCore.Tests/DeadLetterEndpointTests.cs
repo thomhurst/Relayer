@@ -18,6 +18,25 @@ namespace Relayer.AspNetCore.Tests;
 public sealed class DeadLetterEndpointTests
 {
     [Test]
+    public async Task Messages_returns_an_empty_final_page_when_the_source_changes()
+    {
+        await using var fixture = await Fixture.Start();
+        const string MessagesPath = "/manage/messages?source=events%2FSubscriptions%2Faudit&maxMessages=3";
+        using var first = JsonDocument.Parse(await fixture.Client.GetStringAsync(MessagesPath));
+        var cursor = first.RootElement.GetProperty("nextCursor").GetString();
+        await Assert.That(cursor).IsEqualTo("43");
+
+        using var response = await fixture.Client.GetAsync($"{MessagesPath}&cursor={cursor}");
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(fixture.Manager.Source).IsEqualTo("events/Subscriptions/audit");
+        await Assert.That(fixture.Manager.Cursor).IsEqualTo(cursor);
+
+        using var last = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await Assert.That(last.RootElement.GetProperty("messages").GetArrayLength()).IsEqualTo(0);
+        await Assert.That(last.RootElement.GetProperty("nextCursor").ValueKind).IsEqualTo(JsonValueKind.Null);
+    }
+
+    [Test]
     public async Task Routes_round_trip_portable_snapshots_and_forward_bounds_cursor_and_filter()
     {
         await using var fixture = await Fixture.Start();
@@ -374,6 +393,11 @@ public sealed class DeadLetterEndpointTests
                     Cancelled.TrySetResult();
                     throw;
                 }
+            }
+
+            if (cursor == "43")
+            {
+                return new([], null);
             }
 
             var message = new DeadLetterMessage { MessageId = "selected", Body = new byte[] { 1, 2 } };
