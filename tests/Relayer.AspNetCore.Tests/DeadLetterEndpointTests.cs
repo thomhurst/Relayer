@@ -167,13 +167,16 @@ public sealed class DeadLetterEndpointTests
     [Arguments("purge", """{"source":"orders","messageIds":null}""")]
     [Arguments("redrive", """{"source":"orders","messageIds":[]}""")]
     [Arguments("redrive", """{"source":"orders","messageIds":[null]}""")]
+    [Arguments("redrive", """{"source":"orders","messageIds":["selected",""]}""")]
+    [Arguments("redrive", """{"source":"orders","messageIds":["selected"," "]}""")]
     [Arguments("purge", """{"source":"orders","messageIds":["x"]}""")]
     public async Task Invalid_bodies_are_actionable_and_do_not_call_manager(string route, string body)
     {
         await using var fixture = await Fixture.Start();
         var response = await fixture.Post(route, body);
         await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
-        await Assert.That(await response.Content.ReadAsStringAsync()).Contains("error");
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await Assert.That(error.RootElement.GetProperty("error").GetString()).IsNotNullOrWhiteSpace();
         await Assert.That(fixture.Manager.Calls).IsEqualTo(0);
     }
 
