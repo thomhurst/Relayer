@@ -97,6 +97,16 @@ public sealed class OrderRecoveryFixture : IAsyncInitializer, IAsyncDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var token = timeout.Token;
         var builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.RelayerSample_AppHost>(token);
+
+        // CI uses IPv4 kernel forwarding. Give both health checks and the sample the same direct,
+        // dynamically allocated PostgreSQL endpoint without an extra TCP proxy.
+        builder.CreateResourceBuilder<PostgresServerResource>("postgres")
+            .WithEndpoint("tcp", endpoint =>
+            {
+                endpoint.IsProxied = false;
+                endpoint.TargetHost = IPAddress.Loopback.ToString();
+            });
+
         builder.CreateResourceBuilder<DotnetProjectResource>("dispatcher").WithExplicitStart();
         builder.CreateResourceBuilder<DotnetProjectResource>("billing")
             .WithEnvironment("Logging__Console__FormatterName", "simple")
