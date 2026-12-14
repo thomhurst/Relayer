@@ -25,6 +25,7 @@ public sealed class DeadLetterEndpointTests
         await Assert.That(list).Contains("events/Subscriptions/audit");
         var page = await fixture.Client.GetStringAsync("/manage/messages?source=events%2FSubscriptions%2Faudit&maxMessages=3&cursor=42");
         using var json = JsonDocument.Parse(page);
+        await Assert.That(json.RootElement.GetProperty("nextCursor").GetString()).IsEqualTo("43");
         var messages = json.RootElement.GetProperty("messages");
         await Assert.That(messages[0].GetProperty("body").GetString()).IsEqualTo("AQI=");
         await Assert.That(messages[1].GetProperty("body").GetString()).IsEqualTo(string.Empty);
@@ -43,7 +44,7 @@ public sealed class DeadLetterEndpointTests
         })).IsTrue();
         await Assert.That(fixture.Manager.Filter(new()
         {
-            MessageId = "other"
+            MessageId = "Selected"
         })).IsFalse();
         await Assert.That(fixture.Manager.Filter(new())).IsFalse();
         response = await fixture.Post("purge", """{"source":"orders"}""");
