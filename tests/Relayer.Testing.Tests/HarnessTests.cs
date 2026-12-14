@@ -720,25 +720,52 @@ public class HarnessTests
     [Test]
     public async Task Poison_failure_and_native_dead_letter_are_recorded_before_idle()
     {
-        // Observe one failed attempt; retry policy behavior is covered separately.
         var error = new InvalidOperationException("poison");
+        var secondError = new InvalidOperationException("second poison");
         await using var fixture = await Fixture.Start(new()
         {
-            Handle = (_, _) => ValueTask.FromException(error)
+            Handle = (message, _) => ValueTask.FromException(message.Value == 1 ? error : secondError)
         }, failures: new()
         {
             RetryDelays = []
         });
+        var harness = fixture.Harness;
         await fixture.Send(new Probe(1));
         await fixture.Idle();
-        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(1);
-        await Assert.That(fixture.Harness.Failed[0].Error).IsSameReferenceAs(error);
-        await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(1);
-        await Assert.That(fixture.Harness.DeadLettered[0].Error.Reason).IsEqualTo("Processing failed");
-        await Assert.That(fixture.Harness.Read<Probe>(fixture.Harness.DeadLettered[0].Message).Value).IsEqualTo(1);
-        fixture.Harness.Reset();
-        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
-        await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(0);
+
+        var failed = harness.Failed;
+        var deadLettered = harness.DeadLettered;
+        string? originalId = harness.Sent.Single().MessageId;
+        await Assert.That(originalId).IsNotNull();
+        await AssertOriginalCollections();
+
+        harness.Reset();
+        await AssertOriginalCollections();
+        await Assert.That(harness.Failed).IsEmpty();
+        await Assert.That(harness.DeadLettered).IsEmpty();
+
+        await fixture.Send(new Probe(2));
+        await fixture.Idle();
+        await AssertOriginalCollections();
+
+        string? secondId = harness.Sent.Single().MessageId;
+        await Assert.That(secondId).IsNotNull();
+        await Assert.That(secondId).IsNotEqualTo(originalId);
+        var secondFailure = harness.Failed.Single();
+        await Assert.That(secondFailure.Message.MessageId).IsEqualTo(secondId);
+        await Assert.That(secondFailure.Error).IsSameReferenceAs(secondError);
+        await Assert.That(harness.DeadLettered.Single().Message.MessageId).IsEqualTo(secondId);
+
+        async Task AssertOriginalCollections()
+        {
+            var failure = failed.Single();
+            var deadLetter = deadLettered.Single();
+            await Assert.That(failure.Message.MessageId).IsEqualTo(originalId);
+            await Assert.That(failure.Error).IsSameReferenceAs(error);
+            await Assert.That(deadLetter.Message.MessageId).IsEqualTo(originalId);
+            await Assert.That(deadLetter.Error.Reason).IsEqualTo("Processing failed");
+            await Assert.That(harness.Read<Probe>(deadLetter.Message).Value).IsEqualTo(1);
+        }
     }
 
     [Test]
