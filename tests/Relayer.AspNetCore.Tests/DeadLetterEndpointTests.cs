@@ -228,6 +228,42 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Test]
+    public async Task Each_prefix_routes_only_to_its_named_manager_for_the_same_source()
+    {
+        var kafka = new Manager();
+        await using var fixture = await Fixture.Start(secondManager: kafka);
+        await VerifyRoutes("/manage", fixture.Manager, kafka);
+        await VerifyRoutes("/archive", kafka, fixture.Manager);
+
+        async Task VerifyRoutes(string prefix, Manager selected, Manager other)
+        {
+            var otherCalls = other.Calls;
+            var sources = await fixture.Client.GetStringAsync(prefix + "/");
+            await Assert.That(sources).Contains("events/Subscriptions/audit");
+            await Assert.That(selected.Calls).IsEqualTo(1);
+            await Assert.That(other.Calls).IsEqualTo(otherCalls);
+
+            using var peek = await fixture.Client.GetAsync(prefix + "/messages?source=events%2FSubscriptions%2Faudit&cursor=42");
+            await Assert.That(peek.StatusCode).IsEqualTo(HttpStatusCode.OK);
+            await Assert.That(selected.Cursor).IsEqualTo("42");
+            await Assert.That(selected.Calls).IsEqualTo(2);
+            await Assert.That(other.Calls).IsEqualTo(otherCalls);
+
+            using var redrive = await fixture.Post("redrive", """{"source":"events/Subscriptions/audit","messageIds":["selected"]}""", prefix);
+            await Assert.That(redrive.StatusCode).IsEqualTo(HttpStatusCode.OK);
+            await Assert.That(selected.Filter).IsNotNull();
+            await Assert.That(selected.Calls).IsEqualTo(3);
+            await Assert.That(other.Calls).IsEqualTo(otherCalls);
+
+            using var purge = await fixture.Post("purge", """{"source":"events/Subscriptions/audit"}""", prefix);
+            await Assert.That(purge.StatusCode).IsEqualTo(HttpStatusCode.OK);
+            await Assert.That(selected.Purged).IsTrue();
+            await Assert.That(selected.Calls).IsEqualTo(4);
+            await Assert.That(other.Calls).IsEqualTo(otherCalls);
+        }
+    }
+
+    [Test]
     public async Task Missing_named_manager_fails_during_mapping()
     {
         var builder = WebApplication.CreateSlimBuilder();
@@ -241,18 +277,24 @@ public sealed class DeadLetterEndpointTests
 
         public Manager Manager => manager;
 
-        public Task<HttpResponseMessage> Post(string route, string json)
+        public Task<HttpResponseMessage> Post(string route, string json, string prefix = "/manage")
         {
-            return client.PostAsync("/manage/" + route, new StringContent(json, Encoding.UTF8, "application/json"));
+            return client.PostAsync(prefix + "/" + route, new StringContent(json, Encoding.UTF8, "application/json"));
         }
 
-        public static async Task<Fixture> Start(bool protect = false)
+        public static async Task<Fixture> Start(bool protect = false, Manager? secondManager = null)
         {
             var manager = new Manager();
             var builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.UseTestServer();
             builder.Services.AddKeyedSingleton<IDeadLetterManager>("bus", manager);
+
+            if (secondManager is not null)
+            {
+                builder.Services.AddKeyedSingleton<IDeadLetterManager>("kafka", secondManager);
+            }
+
             builder
                 .Services
                 .AddAuthentication("test")
@@ -264,6 +306,11 @@ public sealed class DeadLetterEndpointTests
             app.UseAuthentication();
             app.UseAuthorization();
             var group = app.MapRelayerDeadLetters("bus", "/manage");
+
+            if (secondManager is not null)
+            {
+                app.MapRelayerDeadLetters("kafka", "/archive");
+            }
 
             if (protect)
             {
