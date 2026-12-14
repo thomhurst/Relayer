@@ -95,7 +95,7 @@ The links pin the client source used for this audit. Each row supplements the ap
 |---|---|---|
 | In-memory | No external client. | Relayer counts local enqueue attempts and hosted deliveries. No broker call timer or pull span. |
 | PostgreSQL local work, Npgsql [10.0.4](https://github.com/npgsql/npgsql/blob/a445c040bf90b22e8921c4a079549c6ce154c9e3/src/Npgsql/MetricsReporter.cs) and [11.0.0](https://github.com/npgsql/npgsql/blob/4d174200ed48e3e3ab16419dbf84dd655da59de6/src/Npgsql/MetricsReporter.cs) | `Npgsql` source and meter own SQL commands, `db.client.operation.duration` and pool metrics. | Count local work at insertion and process the claimed row. Several SQL commands can serve one completion. No separate broker send timer. |
-| Kafka, [Dekaf 1.35.0](https://github.com/thomhurst/Dekaf/blob/257ed48b0e00eae1b64d778da7e96fafccddbf49/src/Dekaf/Diagnostics/DekafMetrics.cs) | `Dekaf` meter owns partition lag and broker diagnostics. Its sent counter counts delivered batch records by topic. Its consumed counter observes client receipt. | Use Relayer for attempts, application delivery, send timing and observed offset commits. Native producer spans and operation timings can overlap. Use the view below pending [Kafka integration](https://github.com/thomhurst/Relayer/issues/2119) and [counter semantics](https://github.com/thomhurst/Dekaf/issues/5156). |
+| Kafka, [Dekaf 1.35.0](https://github.com/thomhurst/Dekaf/blob/257ed48b0e00eae1b64d778da7e96fafccddbf49/src/Dekaf/Diagnostics/DekafMetrics.cs) | `Dekaf` meter owns partition lag and broker diagnostics. Its sent counter counts delivered batch records by topic. Its consumed counter observes client receipt. | Use Relayer for attempts, application delivery, send timing and observed offset commits. Native producer spans and operation timings can overlap. Use the [lag-only view](#kafka-consumer-lag) to avoid counting sends twice. |
 | Service Bus, [Azure.Messaging.ServiceBus 7.21.0](https://github.com/Azure/azure-sdk-for-net/blob/4e4c19469fe598b9f28a73d065514106985e7560/sdk/servicebus/Azure.Messaging.ServiceBus/src/Diagnostics/DiagnosticProperty.cs) | Azure SDK diagnostics under `Azure.Messaging.ServiceBus` own receive and lock renewal. Use `Azure-Messaging-ServiceBus` EventSource for client events. | SDK send, processor callback and settlement scopes can overlap. Keep Relayer's split sends, handler and disposition spans for application correlation. `relayer.servicebus.receiver.errors` counts processor error callbacks. |
 | SQS and SNS, [AWS SDK 4.1.0.6](https://github.com/aws/aws-sdk-net/blob/b68d18c6a28d422b27a143b49727c91a4de7d29a/sdk/src/Core/Amazon.Runtime/Telemetry/TelemetryConstants.cs) | Configure the SDK `TelemetryProvider` for API calls and attempts (`client.call.duration`, `client.call.attempt_duration`, seconds). Default provider does no recording. | Relayer counts entries and times each send or publish request. An SQS batch delete can settle multiple deliveries. SNS has no receiver. API success alone cannot establish entry success. |
 | RabbitMQ, [RabbitMQ.Client 7.3.0](https://github.com/rabbitmq/rabbitmq-dotnet-client/blob/04db999754ef756a370a63633dee2a75bd44d882/projects/RabbitMQ.Client/Impl/RabbitMQActivitySource.cs) | Select `RabbitMQ.Client.Connection` for connection attempts. `RabbitMQ.Client.Publisher` and `RabbitMQ.Client.Subscriber` trace publish and delivery separately. | Leave those last two off for application traces. Relayer times each publish through confirmation or failure and traces handler and ack/nack. Delivery alone does not imply settlement. |
@@ -107,7 +107,7 @@ These are subscription recommendations based on source inspection. [Cross-client
 
 ## Kafka consumer lag
 
-For a hosted Kafka consumer, add this view to the provider collecting Relayer metrics. It retains lag and other broker diagnostics while excluding Dekaf's overlapping messaging instruments. Leave the Dekaf activity source off for this setup.
+For a hosted Kafka consumer, add this view to the provider collecting Relayer metrics. It keeps only partition lag from Dekaf. Leave the Dekaf activity source off for this setup.
 
 ```csharp
 using OpenTelemetry.Metrics;
@@ -116,15 +116,14 @@ builder.Services.AddOpenTelemetry()
     .WithMetrics(metrics => metrics
         .AddMeter("Dekaf")
         .AddView(static instrument =>
-            instrument.Meter.Name == "Dekaf" &&
-            instrument.Name is "messaging.client.sent.messages"
-                or "messaging.client.consumed.messages"
-                or "messaging.client.operation.duration"
+            instrument.Meter.Name == "Dekaf" && instrument.Name != "dekaf.consumer.lag"
                 ? MetricStreamConfiguration.Drop
                 : null));
 ```
 
-The view applies to all Dekaf users of this provider, including direct producers. Keep series separate by meter if you need both populations. Exporter filters act after collection. Even a provider view cannot disable other listeners or work the client does unconditionally.
+The view applies to every Dekaf client on this provider, including direct producers. Add other native instruments selectively. With Dekaf 1.35.0, enabling either `messaging.client.operation.duration` or `dekaf.producer.send.errors` starts the per-record send timer even for successful sends. Either sent counter (messages or bytes) enables batch tag preparation. A separate listener can still enable this work or create native producer spans. Exporter filters run too late to avoid it.
+
+For one acknowledged send and one broker rejection (`MessageTooLarge`), Relayer counts two attempts and Dekaf counts [one delivered record](https://github.com/thomhurst/Dekaf/issues/5156). Both time both calls. For three records sent through one `ProduceAllAsync`, Relayer records one duration and Dekaf records three. Group by meter when comparing these boundaries. On receive, Dekaf counts records at poll time and Relayer counts deliveries into processing. An immediate handler retry adds no delivery.
 
 At collection time Dekaf reports lag in messages for each partition with a known end offset. It measures the distance from the consumed position to the high watermark, or to the last stable offset under `read_committed`. The measurement carries `messaging.consumer.group.name`, `messaging.destination.name` (topic) and `messaging.destination.partition.id`.
 

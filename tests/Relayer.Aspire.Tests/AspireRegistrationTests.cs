@@ -12,6 +12,7 @@ using OpenTelemetry.Trace;
 using Relayer.AzureServiceBus;
 using Relayer.Kafka;
 using Relayer.Transports;
+using RelayerSample;
 
 namespace Relayer.Aspire.Tests;
 
@@ -125,6 +126,26 @@ public class AspireRegistrationTests
         await Assert.That(activities.Any(activity => activity.OperationName == "aspire.registration.test")).IsTrue();
         await Assert.That(metrics.Contains("aspire.registration.test.counter")).IsTrue();
         await host.StopAsync();
+    }
+
+    [Test]
+    public async Task Sample_lag_view_leaves_native_send_and_poll_instruments_disabled()
+    {
+        var metrics = new ConcurrentQueue<string>();
+        using var exporter = new MetricCapture(metrics);
+        var builder = Sdk.CreateMeterProviderBuilder().AddReader(new BaseExportingMetricReader(exporter));
+        KafkaMetrics.AddPartitionLag(builder);
+        using var provider = builder.Build();
+        using var meter = new Meter("Dekaf");
+        var lag = meter.CreateObservableGauge("dekaf.consumer.lag", static () => 1L);
+        await Assert.That(lag.Enabled).IsTrue();
+        await Assert.That(meter.CreateCounter<long>("messaging.client.sent.messages").Enabled).IsFalse();
+        await Assert.That(meter.CreateCounter<long>("messaging.client.consumed.messages").Enabled).IsFalse();
+        await Assert.That(meter.CreateHistogram<double>("messaging.client.operation.duration").Enabled).IsFalse();
+        await Assert.That(meter.CreateCounter<long>("dekaf.producer.send.errors").Enabled).IsFalse();
+        await Assert.That(meter.CreateCounter<long>("dekaf.producer.sent.bytes").Enabled).IsFalse();
+        provider.ForceFlush();
+        await Assert.That(metrics.Contains(lag.Name)).IsTrue();
     }
 
     private static IConfiguration Config(params (string Name, string? Value)[] connections)

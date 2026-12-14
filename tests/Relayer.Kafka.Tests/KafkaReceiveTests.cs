@@ -210,10 +210,13 @@ public class KafkaReceiveTests
         ActivitySource.AddActivityListener(listener);
         using var host = BuildHost(fixture.Bootstrap, fixture.Destination, control,
             unacknowledgedProducer: unacknowledgedProducer, configureProducer: configureProducer, observe: true);
+        var source = fixture.Destination;
+        using var native = new KafkaTelemetryTests.Capture(source, false, true);
+        using var relayerMetrics = new KafkaTelemetryTests.Capture(source, false, true,
+            host.Services.GetRequiredService<RelayerInstrumentation>());
         await host.StartAsync(token);
         var transport = host.Services.GetRequiredKeyedService<KafkaProducerTransport>("events");
         await fixture.Transport.StartAsync(token);
-        var source = fixture.Destination;
         await fixture.Transport.SendAsync(Message(source, 1), token);
         await control.Entered.Task.WaitAsync(token);
         await using var offsets = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
@@ -246,7 +249,17 @@ public class KafkaReceiveTests
         }, token);
         await fixture.Transport.SendAsync(Message(source, 3), token);
         await Assert.That(await control.ReadHandledAsync(transport.Consumers[0].Completion, token)).IsEqualTo(3);
+        native.CollectLag();
         await host.StopAsync(token);
+        var lag = native.Points.Single(p => p.Instrument.Name == "dekaf.consumer.lag");
+        await Assert.That(lag.Instrument.Unit).IsEqualTo("{message}");
+        await Assert.That(lag.Value).IsEqualTo(0d);
+        await Assert.That(lag.Tags["messaging.consumer.group.name"]).IsEqualTo(source);
+        await Assert.That(lag.Tags["messaging.destination.partition.id"]).IsEqualTo("0");
+        await Assert.That(native.Points.Where(p => p.Instrument.Name == "messaging.client.consumed.messages").Sum(p => p.Value)).IsEqualTo(5d);
+        await Assert.That(relayerMetrics.Points.Where(p => p.Instrument.Name == "messaging.client.consumed.messages").Sum(p => p.Value)).IsEqualTo(5d);
+        await Assert.That(relayerMetrics.Points.Where(p => p.Instrument.Name == "relayer.retries").Sum(p => p.Value)).IsEqualTo(2d);
+        await Assert.That(relayerMetrics.Points.Where(p => p.Instrument.Name == "relayer.dead_lettered").Sum(p => p.Value)).IsEqualTo(3d);
         await Assert.That(transport.Consumers.Count).IsEqualTo(1);
         await Assert.That(control.FirstAttempts).IsEqualTo(2);
         await Assert.That(control.LastFeature.ConsumeResult.Topic).IsNull();

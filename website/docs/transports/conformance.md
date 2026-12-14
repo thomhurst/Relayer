@@ -66,6 +66,12 @@ Check `capture.Result.SkipReason` for unavailable redelivery, dead-lettering or 
 
 For a broker adapter, configure native subscriptions independently in the fixture and capture SDK observations separately. Filter by the test's unique resource, scope or trace so parallel fixtures cannot contribute. Compare the two captures for each supported combination. Assert split request counts and shared commits at their native boundaries. Document client exclusions alongside the [ownership table](../guides/telemetry.md#signal-ownership). [Adapter coverage](https://github.com/thomhurst/Relayer/issues/2122) is tracked per client.
 
+### Kafka telemetry
+
+`KafkaTelemetryTests` compares individual sends and three-record batches on the shared Kafka broker. It varies the two meters independently of producer tracing and Relayer sampling. The tests compare [attempts and deliveries](../guides/telemetry.md#kafka-consumer-lag), check W3C headers and batch links, and sum completed records across observed commits. Native batches and polls can group records differently, so compare counter totals across those boundaries. A separate rejection case checks both sources with a topic size limit.
+
+`KafkaReceiveTests` checks live partition lag, immediate retries and durable dead-letter copies. Kafka has no native abandon or on-demand dead-letter settlement. The producer comparison excludes internal polls and broker requests. Dekaf shares instruments across clients, so captures filter by topic. The Aspire view test checks disabled instruments separately from other broker listeners.
+
 ### NATS JetStream telemetry
 
 The NATS tests use the shared JetStream server. They switch native tracing and metrics independently of Relayer tracing and metrics. For each isolated subject, NATS.Net reports a request and its child publish. A rejected stream precondition still receives a reply. Relayer marks the send as failed when it checks the acknowledgement. A three-message batch has one Relayer send span with three creation links and three individually timed publications.
