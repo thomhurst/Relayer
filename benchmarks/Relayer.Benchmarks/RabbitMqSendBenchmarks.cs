@@ -12,7 +12,7 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 [CategoriesColumn]
 [GroupBenchmarksBy(BenchmarkLogicalGroupRule.ByCategory)]
-public class RabbitMqSendBenchmarks
+public partial class RabbitMqSendBenchmarks
 {
     private IConnection _connection = null!;
     private IChannel _channel = null!;
@@ -97,6 +97,16 @@ public class RabbitMqSendBenchmarks
             };
         }
 
+        ConfigureJson(factory);
+        await _json.StartAsync();
+        await RawJsonSingle();
+        await RelayerJsonSingle();
+        await Raw();
+        await Relayer();
+    }
+
+    private void ConfigureJson(ConnectionFactory factory)
+    {
         _instrumentation = new();
         _json = new(_instrumentation, builder => builder.RabbitMQ("benchmark-json", rabbit =>
         {
@@ -108,11 +118,6 @@ public class RabbitMqSendBenchmarks
             });
             rabbit.Send<DirectJsonOrder>(_queue);
         }), "cloudEvents:");
-        await _json.StartAsync();
-        await RawJsonSingle();
-        await RelayerJsonSingle();
-        await Raw();
-        await Relayer();
     }
 
     [Benchmark(Baseline = true), BenchmarkCategory("Single")]

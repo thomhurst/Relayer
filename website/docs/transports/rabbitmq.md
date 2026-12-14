@@ -296,3 +296,48 @@ There is no retention option.
 `TransportPoolRetentionBenchmarks` measures warmed pool reuse at concurrency 1 and 256 and repeated
 512-operation bursts with `MemoryDiagnoser`. Measurements isolate pooling from broker I/O and do not
 establish whole-path throughput parity.
+
+## Compare confirmed direct sends
+
+Open [Confirmed RabbitMQ sends](https://github.com/thomhurst/Relayer/actions/workflows/confirmed-send.yml), select a successful run on the revision you want, and download the `confirmed-send-<sha>` artifact while signed in. Compare rows from the **same run**. The 5% throughput budget is a target. This experiment measures one synchronous sequence of publisher confirms and cannot establish a general ranking.
+
+| Sender | Confirmed direct send | Receive | Transactional outbox |
+| --- | --- | --- | --- |
+| RabbitMQ.Client 7.3.0 | Native baseline | Unmeasured | No native database outbox |
+| Relayer at the recorded commit | Measured against that baseline | Unmeasured | Unmeasured |
+| Wolverine, Brighter, MassTransit, Rebus | Equivalence pending | Unmeasured | Unmeasured |
+| CAP | Outside this direct-send comparison | Outside this comparison | Unmeasured |
+
+**Native AOT** is untested here. Both samples use the .NET 10 JIT. Missing measurements say nothing about library support.
+
+### Reproduce the run
+
+From the repository root at the artifact commit, use PowerShell 7, Docker, the SDK in `global.json` and the .NET 10 runtime recorded in `samples.csv`. Use a free local port.
+
+```powershell
+$image = 'rabbitmq@sha256:b736d649308e1b3e1a116c3f36986b605ee3d03e88f10166be2900083d2e63f2'
+$broker = docker run --rm -d --cpus 2 --memory 1g -p 127.0.0.1:5672:5672 $image
+if ($LASTEXITCODE) { throw 'RabbitMQ failed to start.' }
+try {
+    $deadline = (Get-Date).AddMinutes(1)
+    do {
+        Start-Sleep -Seconds 2
+        docker exec $broker rabbitmq-diagnostics -q check_running 2>$null
+    } while ($LASTEXITCODE -and (Get-Date) -lt $deadline)
+    if ($LASTEXITCODE) { throw 'RabbitMQ did not become ready.' }
+    $env:RELAYER_RABBITMQ_URI = 'amqp://guest:guest@127.0.0.1:5672'
+    pwsh scripts/Compare-RabbitMqSend.ps1 -OutputDirectory (Join-Path ([IO.Path]::GetTempPath()) 'confirmed-send')
+} finally {
+    docker stop $broker
+}
+```
+
+The [workflow](https://github.com/thomhurst/Relayer/blob/main/.github/workflows/confirmed-send.yml) uses Ubuntu 24.04 and one RabbitMQ 4.1.4 container with default settings, two CPUs and 1 GiB RAM. Hosted CPU models and disk latency vary. Match `host.txt` and `broker.txt` for a hardware-controlled repeat. The six fresh processes run in native, Relayer, Relayer, native, native, Relayer order.
+
+Both paths reuse the BenchmarkDotNet JSON methods with the same System.Text.Json serializer, order 42 for `customer-1`, CloudEvents headers and a fresh durable classic queue. The native path includes Relayer envelope generation. Each sender publishes persistent, mandatory messages through the default exchange, one at a time, awaiting each tracked confirm. No batching, application retries or automatic connection recovery. After timing, the reader drains the queue and checks persistence, content type, exact bytes and 1,101 unique CloudEvents IDs. Any mismatch invalidates the run.
+
+### Read the artifact
+
+- `samples.csv` records sender setup through first confirmation in milliseconds, including shared serializer setup. Process launch, broker startup and verifier connection are excluded. After 100 additional warmups, 1,000 sends determine throughput and nearest-rank p50, p95 and p99 confirmation latency in microseconds.
+- Allocation bytes per send, CPU seconds extrapolated to one million sends and final working set in bytes cover the client process, including native client and runtime activity. Short samples make CPU estimates noisy. These figures cannot isolate pipeline allocations.
+- `ranges.csv` gives minimum, median and maximum across three samples per sender. Compare spread before interpreting differences. This closed-loop workload includes disk and network latency and excludes concurrent producers, consumer work and crash recovery.
