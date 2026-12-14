@@ -1,100 +1,29 @@
 # Relayer
 
-**Messaging for .NET without the boilerplate.** Relayer wraps the native client for your broker and takes care of everything you would otherwise write around it: retries, dead-lettering, the outbox, tracing, serialization, topology and testing.
+**Add retries and tracing to one .NET consumer.** Keep your producer, broker, HTTP stack, mediator and database. Relayer uses the broker’s native client for I/O, ordering and settlement.
 
-> **Status:** early development. Pre-1.0 packages are on [NuGet](https://www.nuget.org/packages/Relayer), and APIs may still change. The [roadmap](https://relayer.tomlonghurst.dev/docs/roadmap) lists what works today.
+> Relayer is pre-1.0. The [proposed compatibility boundary](https://relayer.tomlonghurst.dev/docs/contributing/releases#proposed-10-compatibility-checklist) excludes preview features including sagas and PostgreSQL durable local transport.
 
-## The name
+## Start with an existing Kafka topic
 
-Relayer is two words in one:
-
-- **Relay**: it passes messages from one part of your system to another.
-- **Layer**: it is a thin layer over your broker's own client, which hides the complexity and repetitive code and leaves the broker's behavior alone.
-
-## Why use it
-
-Sending a message is easy. Running messaging in production is not. Around every send and receive you need retries, a place for poison messages to go, a way to commit a message together with a database change, trace propagation, serialization and tests. Most teams rewrite this for every service, slightly differently each time.
-
-Relayer gives you that code once, tested, with safe defaults:
-
-| You get | What it means |
-|---|---|
-| **Failure handling** | Retries, delayed redelivery and dead-lettering with error history. A bad message never crashes or stalls a consumer. |
-| **Outbox and inbox** | Save a database change and its outgoing message in one transaction. Duplicate deliveries are filtered out on the way in. |
-| **Observability** | OpenTelemetry traces and metrics, with trace context carried across the broker. |
-| **Serialization** | Source-generated System.Text.Json by default, with Protobuf, MessagePack and Avro as options. |
-| **Topology** | Declare queues and topics in code. Relayer validates them at startup, or provisions them where the broker allows. |
-| **Testing** | An in-memory transport and a test harness, so you can test message flows without a broker. |
-
-## What it looks like
-
-Declare a message with a stable name:
+A native Dekaf producer writes `{"OrderId":"A-1001"}` to `orders` with CloudEvents type `orders.placed;v=1`. Add a read-only audit group alongside billing. The new group tracks its own offsets. In the Relayer consumer, configure Dekaf directly and read its original record in the handler.
 
 ```csharp
-[Message("orders.placed", Version = 1)]
-public sealed record OrderPlaced(string OrderId, string CustomerId);
+// Inside kafka.Options.Configure
+options.ConfigureConsumer = native => native.WithAutoOffsetReset(AutoOffsetReset.Earliest);
+
+// Inside AuditOrder.HandleAsync
+var record = context.Kafka().ConsumeResult;
+Console.WriteLine($"{message.OrderId} at {record.Partition}/{record.Offset}");
 ```
 
-Write a handler:
+[Run the native producer and Relayer consumer](https://relayer.tomlonghurst.dev/docs/intro#try-one-kafka-consumer) with Relayer.Kafka 0.3.1 and Dekaf 1.31.0. The example retries once before dead-lettering and shows how to collect traces. For producers without CloudEvents headers, see [existing JSON producers](https://relayer.tomlonghurst.dev/docs/transports/envelopes#existing-json-producers) on `main` (unavailable in 0.3.1).
 
-```csharp
-public sealed class OrderPlacedHandler(Billing billing) : IHandler<OrderPlaced>
-{
-    public async ValueTask HandleAsync(OrderPlaced message, MessageContext context, CancellationToken cancellationToken)
-    {
-        await billing.CreateInvoiceAsync(message, cancellationToken);
-    }
-}
-```
+## Decide what to adopt
 
-Connect them to a broker:
-
-```csharp
-builder.Services.AddRelayer(relayer =>
-{
-    relayer.AddMessageTypesFromThisAssembly();
-    relayer.Kafka("events", kafka =>
-    {
-        kafka.Options.Configure(options => options.BootstrapServers.Add("localhost:9092"));
-
-        kafka.Send<OrderPlaced>("orders", route => route.OrderingKey(order => order.CustomerId));
-
-        kafka.Consume("orders", consumer =>
-        {
-            consumer.Options.Group = "billing";
-            consumer.Concurrency(8);
-            consumer.Handler<OrderPlacedHandler>();
-        });
-    });
-});
-```
-
-Send from anywhere:
-
-```csharp
-await sender.SendAsync(new OrderPlaced(orderId, customerId));
-```
-
-That is a complete setup. Failed messages are retried and then dead-lettered, offsets are committed only after the handler finishes, messages with the same key stay in order, and every hop is traced.
-
-Need the message and a database change to commit together? With the EF Core outbox, enqueue through the context that owns the order:
-
-```csharp
-using var outbox = db.EnlistRelayerOutbox();
-db.Orders.Add(order);
-await outbox.EnqueueAsync(new OrderPlaced(order.Id, order.CustomerId), cancellationToken);
-await db.SaveChangesAsync(cancellationToken);
-```
-
-## How it works
-
-**It wraps, it does not replace.** Each transport is a thin adapter over the broker's native client. Sending, receiving, ordering and acknowledgment work exactly as that client does them. Relayer never emulates a feature the broker already has.
-
-**Nothing is hidden from you.** Native configuration passes through unchanged, and the native message is always one call away. Broker-specific features are typed extensions such as `context.Kafka()`, not a lowest-common-denominator option.
-
-**No magic.** There is no assembly scanning and no reflection on the message path. A source generator writes the registration and dispatch code at compile time, and you can read it. Analyzers catch mistakes as you type, and startup validation catches the rest before the first message moves.
-
-**Performance is a feature.** The budget is at most 5% throughput overhead against the raw client and zero allocations per message from Relayer's own pipeline. Relayer is Native AOT and trimming safe.
+- Keep the native SDK if you already handle failures and want direct control over polling and commits. [Compare Relayer, Wolverine, Brighter, MassTransit, Rebus and CAP](https://relayer.tomlonghurst.dev/docs/intro#which-tool-fits) by application needs.
+- Call your existing service from a handler. Add an outbox when an outgoing message and a database change must commit together. An inbox can deduplicate deliveries. See [what survives a failure](https://relayer.tomlonghurst.dev/docs/guides/reliability).
+- Our targets are at most 5% throughput overhead versus the native client on receive and direct send with default JSON and no outbox, and zero steady-state allocations in Relayer’s own pipeline. See [Kafka benchmark scope and limitations](https://relayer.tomlonghurst.dev/docs/transports/kafka#performance-validation).
 
 ## Supported brokers
 
