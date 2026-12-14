@@ -223,6 +223,23 @@ public class MessageEnvelopeTests
     }
 
     [Test]
+    public async Task Raw_mode_preserves_the_UTF8_mapping_slice_without_reading_headers()
+    {
+        var names = new HeaderNames();
+        var message = new NativeMessage(false);
+        message.Values[names.Type] = new WireString("ignore;v=99");
+        var headers = new MessageHeaders<NativeMessage, NativeBinding>(message, names);
+        byte[] bytes = "!orders;v=1!"u8.ToArray();
+        ReadOnlyMemory<byte> mapping = bytes.AsMemory(1, bytes.Length - 2);
+
+        var type = headers.GetMessageType(MessageEnvelopeMode.Raw, new WireString(mapping));
+
+        await Assert.That(type.Utf8.Equals(mapping)).IsTrue();
+        await Assert.That(type.Text).IsNull();
+        await Assert.That(message.ReadCount).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Raw_mode_requires_explicit_mapping_even_when_CloudEvents_type_is_present()
     {
         var names = new HeaderNames();
