@@ -18,12 +18,11 @@
     <None Update="servicebus-config.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- The SDK's messaging ActivitySource is opt-in. Set it at process startup, never mutate a global switch in a test. -->
     <RuntimeHostConfigurationOption Include="Azure.Experimental.EnableActivitySource" Value="true" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+    <ProjectReference Include="../../samples/ServiceBusWebApi/ServiceBusWebApi.csproj" Aliases="ServiceBusSample" />
     <PackageReference Include="Testcontainers" />
     <PackageReference Include="TUnit" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
-    <PackageReference Include="Microsoft.Extensions.Logging" />
-    <PackageReference Include="Microsoft.Extensions.Configuration" />
   </ItemGroup>
 
   <ItemGroup>

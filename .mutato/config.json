@@ -59,6 +59,7 @@
     "KafkaEfOutboxRecoveryTests(KafkaInboxBroker)",
     "KafkaTelemetryTests",
     "ServiceBusTelemetryTests",
+    "ServiceBusWebApiSampleTests",
     "SnsSendFlociTests",
     "SqsBatchFlociTests",
     "SqsConformanceTests",
