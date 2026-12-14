@@ -10,6 +10,6 @@ dotnet run --project samples/KafkaRawJson -- produce
 dotnet run --project samples/KafkaRawJson
 ```
 
-Set `KAFKA_BOOTSTRAP` to use another broker with those topics. The native producer sends two JSON records without CloudEvents. The consumer reads from the earliest offset for a new group. Look for `orders.placed;v=1 123` and `orders.placed;v=2 123 GBP` with the same correlation and trace parent. Stop the consumer with Ctrl+C. Run `docker stop raw-orders` to discard the disposable broker and its data.
+Set `KAFKA_BOOTSTRAP` to use another broker with those topics. To run in isolation, set `KAFKA_RAW_TOPIC` for both commands and `KAFKA_RAW_GROUP` for the consumer. Create the chosen topic and its `.dead-letter` topic first. The native producer sends two JSON records without CloudEvents. The consumer reads from the earliest offset for a new group. Look for `orders.placed;v=1 123` and `orders.placed;v=2 123 GBP` with the same correlation and trace parent. Stop the consumer with Ctrl+C. Run `docker stop raw-orders` to discard the disposable broker and its data.
 
 See the [migration guide](../../website/docs/transports/envelopes.md#existing-json-producers) before switching a production group.

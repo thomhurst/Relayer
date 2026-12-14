@@ -57,6 +57,8 @@
     "ServiceBusSendEmulatorTests",
     "ServiceBusStartupDiagnosticsTests",
     "KafkaEfOutboxRecoveryTests(KafkaInboxBroker)",
+    "KafkaRawJsonSampleTests",
+    "ModularMonolithSampleTests",
     "KafkaTelemetryTests",
     "ServiceBusTelemetryTests",
     "SnsSendFlociTests",

@@ -10,7 +10,7 @@ using Relayer;
 using Relayer.Kafka;
 using Relayer.Transports;
 
-const string Topic = "legacy-orders";
+var topic = Environment.GetEnvironmentVariable("KAFKA_RAW_TOPIC") ?? "legacy-orders";
 var bootstrap = Environment.GetEnvironmentVariable("KAFKA_BOOTSTRAP") ?? "localhost:9092";
 
 if (args is ["produce"])
@@ -23,7 +23,7 @@ if (args is ["produce"])
     {
         await producer.ProduceAsync(new()
         {
-            Topic = Topic,
+            Topic = topic,
             Value = kind == "placed" ? "{\"orderId\":\"123\"}"u8.ToArray() : "{\"orderId\":\"123\",\"currency\":\"GBP\"}"u8.ToArray(),
             Headers = new Headers().Add("kind", kind).Add("correlation", "checkout-42").Add("traceparent", activity.Id!),
         });
@@ -44,9 +44,9 @@ builder.Services.AddRelayer(relayer =>
             options.BootstrapServers.Add(bootstrap);
             options.ConfigureConsumer = native => native.WithAutoOffsetReset(AutoOffsetReset.Earliest);
         });
-        kafka.Consume(Topic, consumer =>
+        kafka.Consume(topic, consumer =>
         {
-            consumer.Options.Group = "billing-shadow";
+            consumer.Options.Group = Environment.GetEnvironmentVariable("KAFKA_RAW_GROUP") ?? "billing-shadow";
             consumer.Raw<Placed>("kind", "placed");
             consumer.Raw<PlacedV2>("kind", "placed-v2");
             consumer.Handler<Billing>();

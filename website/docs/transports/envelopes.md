@@ -92,7 +92,7 @@ builder.Services.AddRelayer(r =>
 await builder.Build().RunAsync();
 ```
 
-For a mixed topic replace the fixed mapping with one entry per exact value of the same header. The [runnable native producer and consumer](https://github.com/thomhurst/Relayer/tree/main/samples/KafkaRawJson) adds `PlacedV2` with `[Message("orders.placed", Version = 2)]`, registers its JSON metadata and implements both handler interfaces on Billing.
+For a mixed topic replace the fixed mapping with one entry per exact value of the same header. The [runnable native producer and consumer](https://github.com/thomhurst/Relayer/tree/main/samples/KafkaRawJson) adds `PlacedV2` with `[Message("orders.placed", Version = 2)]`, registers its JSON metadata and implements both handler interfaces on Billing. The sample uses topic `legacy-orders` and group `billing-shadow` by default. To run it in isolation, set `KAFKA_RAW_TOPIC` for both processes and `KAFKA_RAW_GROUP` for the consumer. Create the topic and its `.dead-letter` topic first.
 
 ```csharp
 consumer.Raw<Placed>("kind", "placed");
