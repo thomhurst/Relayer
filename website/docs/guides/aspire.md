@@ -155,33 +155,86 @@ services explicitly. SQL Server and MySQL likewise consume their native connecti
 strings through their [existing adapters](../reference/outbox-stores.md); Aspire
 adds no transaction semantics.
 
-## Runnable sample
+## Diagnose a delayed order
 
-The repository contains
-[`samples/RelayerSample.AppHost`](https://github.com/thomhurst/Relayer/tree/main/samples/RelayerSample.AppHost)
-and its API project. Install the .NET SDK selected by the repository's `global.json`
-and Aspire CLI 17.0, then start Docker and run:
+The [sample AppHost](https://github.com/thomhurst/Relayer/tree/main/samples/RelayerSample.AppHost)
+runs one project in three processes. The API creates the demo schema and commits
+billing requests to PostgreSQL. Only **dispatcher** runs
+[unordered recovery](../reference/postgres-maintenance.md). **billing** consumes
+the Service Bus emulator's `billing-orders` queue. Use reviewed migrations and
+restrict diagnostic endpoints in production.
 
-```shell
-aspire start --non-interactive --apphost samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj
-aspire wait api --non-interactive --apphost samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj
-aspire describe --non-interactive --apphost samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj
+Install the SDK from `global.json`, Aspire CLI 17.0 and Docker. The emulator
+requires acceptance of its license. From the repository root in PowerShell, run
+
+```powershell
+$hostProject = "samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj"
+aspire start --non-interactive --apphost $hostProject
+aspire wait dispatcher --non-interactive --apphost $hostProject
+aspire wait billing --non-interactive --apphost $hostProject
+aspire describe --non-interactive --apphost $hostProject
 ```
 
-Use the returned API URL to `POST /kafka` and `POST /servicebus`. Both return 202
-once the native send completes. `GET /health` reports the registered Relayer checks.
-The Service Bus emulator is for local development and requires acceptance of its
-license; Aspire's emulator integration handles its local configuration. The sample
-provisions its Service Bus queue through Aspire and otherwise keeps Relayer's
-normal Service Bus topology validation. Kafka explicitly uses `TopologyMode.None`
-because the local broker permits automatic topic creation. For production, provision
-topics using your normal tooling and keep the default `TopologyMode.Validate` to
-check declared topics without creating them. It demonstrates sending; add consumers through the
-existing transport builders when needed. Outbox resource wiring is documented above
-and is intentionally opt-in.
+Open the dashboard from the startup output. Copy the **api** HTTP URL into
+`$api` without a trailing slash. The original `POST /kafka` and `POST /servicebus`
+examples still return 202 after a direct native send. Kafka uses `TopologyMode.None`
+for local automatic topic creation. Provision production topics and keep
+`TopologyMode.Validate`. Aspire provisions both Service Bus queues.
 
-Stop this sample when finished:
+### Follow one healthy order
 
-```shell
-aspire stop --non-interactive --apphost samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj
+```powershell
+$api = "http://localhost:PORT" # Replace with the api endpoint.
+$order = Invoke-RestMethod -Method Post "$api/orders"
+$order.traceId
+Invoke-RestMethod "$api/outbox"
 ```
+
+Here 202 means the outbox transaction committed. In **Traces**, find the returned
+trace ID and open `POST /orders` and its `create billing-orders` span. In
+**Structured logs**, find the API commit and billing attempt for that trace.
+The dispatcher scans every second when idle. Its `send billing-orders` span can
+be in another trace. Inspect its links for the creation context. Billing's
+`process billing-orders` also links to creation and normally shares its trace.
+Open the process logs to see the message ID and attempt. Keep IDs in logs,
+never metric dimensions. The sample logs no order bodies.
+
+### Delay dispatch and recover
+
+```powershell
+aspire resource dispatcher stop --non-interactive --apphost $hostProject
+$delayed = Invoke-RestMethod -Method Post "$api/orders"
+$delayed.traceId
+Invoke-RestMethod "$api/outbox"
+Start-Sleep -Seconds 3
+Invoke-RestMethod "$api/outbox"
+aspire resource dispatcher start --non-interactive --apphost $hostProject
+aspire wait dispatcher --non-interactive --apphost $hostProject
+Invoke-RestMethod "$api/outbox"
+```
+
+While stopped, expect a creation span without a billing attempt. Each snapshot
+also appears in **Structured logs** under **api**, with `Store=orders`. On an
+otherwise idle store, expect one pending row and increasing `oldestSeconds`.
+After restart, allow a sweep and refresh the snapshot. Expect zero pending,
+null age and a billing attempt linked to the delayed order. Check both sides.
+Deletion means broker acceptance, and billing can still be stopped or failing.
+
+### Locate the failure
+
+| Question | Where to look |
+| --- | --- |
+| Is the receiver alive? | In **Resources**, check **billing** and open its HTTP endpoint at `/health`. `relayer.consumer` covers its single receiver. Idle is healthy. A stopped processor or an active callback stalled for five minutes is unhealthy. A stopped process has no fresh probe. Check `relayer.transport` separately. |
+| Is it keeping up? | In **Metrics**, select **billing** and `messaging.destination.name=billing-orders`. Use the rate of `messaging.client.consumed.messages` for deliveries and `messaging.process.duration` for elapsed seconds including retries and settlement. |
+| Is handling failing? | Send `Invoke-RestMethod -Method Post "$api/orders?fail=true"`. Expect two logged attempts, one `relayer.retries` increment, a failed process duration with `error.type=_OTHER` and `relayer.dead_lettered` after native dead-letter settlement. Send a normal order to confirm processing continues. |
+| Is dispatch failing? | For **dispatcher**, check send spans and `messaging.client.operation.duration` with `messaging.operation.name=send` and an error type. In the **orders** snapshot, `retrying` counts pending rows with recorded failures, including backoff. `dead` counts retained outbox dead rows. Neither counts handler failures in the broker queue. |
+
+A successful snapshot counts all pending rows including claims. The API's
+`relayer.outbox` health check counts only eligible rows against thresholds.
+A failed query, absent series or stale log leaves the current value unknown.
+Allow an OTLP export interval for metrics. [Outbox metrics](telemetry.md#outbox-tracing-and-metrics)
+aggregate stores. `relayer.outbox.pending` measures changes per process and can
+be negative on the dispatcher. `relayer.outbox.dispatch_lag` samples age only
+when dispatch is attempted, so it stays silent while stopped.
+
+Stop the sample with `aspire stop --non-interactive --apphost $hostProject`.
