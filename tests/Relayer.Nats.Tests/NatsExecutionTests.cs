@@ -572,16 +572,16 @@ public class NatsExecutionTests
         var copy = await dead.NextAsync(NatsRawSerializer<byte[]>.Default, cancellationToken: token);
         await Assert.That(copy).IsNotNull();
         await Assert.That(copy!.Data).IsEquivalentTo(poison, CollectionOrdering.Matching);
-        await Assert.That(copy.Headers!["original"].ToArray()).IsEquivalentTo(new string?[] { "first", "second" });
+        await Assert.That(copy.Headers!["original"].ToArray()).IsEquivalentTo(new string?[] { "first", "second" }, CollectionOrdering.Matching);
         await Assert.That(copy.Headers.TryGetLastValue("original", out var last)).IsTrue();
         await Assert.That(last).IsEqualTo("second");
         await Assert.That(copy.Headers.ContainsKey("Nats-Msg-Id")).IsFalse();
-        await Assert.That(copy.Headers["traceparent"].ToArray()).IsEquivalentTo(poisonHeaders.TraceParent.ToArray());
+        await Assert.That(copy.Headers["traceparent"].ToArray()).IsEquivalentTo(poisonHeaders.TraceParent.ToArray(), CollectionOrdering.Matching);
 
         if (multipleTraceHeaders)
         {
-            await Assert.That(copy.Headers["tracestate"].ToArray()).IsEquivalentTo(poisonHeaders.TraceState.ToArray());
-            await Assert.That(copy.Headers["ce-id"].ToArray()).IsEquivalentTo(new string?[] { "first-id", "second-id" });
+            await Assert.That(copy.Headers["tracestate"].ToArray()).IsEquivalentTo(poisonHeaders.TraceState.ToArray(), CollectionOrdering.Matching);
+            await Assert.That(copy.Headers["ce-id"].ToArray()).IsEquivalentTo(new string?[] { "first-id", "second-id" }, CollectionOrdering.Matching);
         }
 
         await copy.AckAsync(new()
