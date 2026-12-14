@@ -120,7 +120,7 @@ internal sealed class ServiceBusConformanceFixture<TIncoming> : ITransportConfor
     private readonly TaskCompletionSource<Exception?> _deadLetterSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConsumerDefinition<ServiceBusConsumerOptions> _declaration;
     private readonly bool _sessions;
-    private readonly ActivityListener _nativeInstrumentation;
+    private readonly ActivityListener? _nativeInstrumentation;
 
     public TimeSpan? OutageSendTimeout => TimeSpan.FromSeconds(5);
 
@@ -153,17 +153,22 @@ internal sealed class ServiceBusConformanceFixture<TIncoming> : ITransportConfor
         get;
     } = new("cloudEvents:");
 
-    private ServiceBusConformanceFixture(ServiceBusReceiveBroker broker, MessageTracing tracing, bool sessions, string destination)
+    private ServiceBusConformanceFixture(ServiceBusReceiveBroker broker, MessageTracing tracing, bool sessions, string destination, bool listenToSdk)
     {
         Destination = destination;
         _broker = broker;
         _sessions = sessions;
-        _nativeInstrumentation = new()
+
+        if (listenToSdk)
         {
-            ShouldListenTo = static source => source.Name.StartsWith("Azure.Messaging.ServiceBus", StringComparison.Ordinal),
-            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-        };
-        ActivitySource.AddActivityListener(_nativeInstrumentation);
+            _nativeInstrumentation = new()
+            {
+                ShouldListenTo = static source => source.Name.StartsWith("Azure.Messaging.ServiceBus", StringComparison.Ordinal),
+                Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            };
+            ActivitySource.AddActivityListener(_nativeInstrumentation);
+        }
+
         _logs = LoggerFactory.Create(builder => builder.AddProvider(Logs));
         _events = new(Destination, _logs.CreateLogger("Azure.Messaging.ServiceBus"));
         _client = new(broker.ConnectionString, new ServiceBusClientOptions { Identifier = Destination });
@@ -196,10 +201,10 @@ internal sealed class ServiceBusConformanceFixture<TIncoming> : ITransportConfor
     }
 
     internal static ValueTask<ITransportConformanceFixture<TIncoming>> CreateAsync(ServiceBusReceiveBroker broker,
-        MessageTracing tracing, bool sessions, string destination, CancellationToken token)
+        MessageTracing tracing, bool sessions, string destination, CancellationToken token, bool listenToSdk = true)
     {
         token.ThrowIfCancellationRequested();
-        return new(new ServiceBusConformanceFixture<TIncoming>(broker, tracing, sessions, destination));
+        return new(new ServiceBusConformanceFixture<TIncoming>(broker, tracing, sessions, destination, listenToSdk));
     }
 
     public void RegisterConsumer(Func<TIncoming, CancellationToken, ValueTask<Disposition>> receive)
@@ -295,7 +300,7 @@ internal sealed class ServiceBusConformanceFixture<TIncoming> : ITransportConfor
         }
         finally
         {
-            _nativeInstrumentation.Dispose();
+            _nativeInstrumentation?.Dispose();
             _events.Dispose();
             _logs.Dispose();
 

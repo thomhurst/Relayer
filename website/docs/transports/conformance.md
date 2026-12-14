@@ -88,6 +88,14 @@ Select `RabbitMQ.Client.Connection` separately for connection attempts. The test
 
 The adapter advertises a native batch limit of one. [Send tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/RabbitMqSendTests.cs) check each confirmed publish in a pipelined batch and a mandatory return. RabbitMQ DLX cannot attach per-message error metadata. [Receive tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/RabbitMqReceiveTests.cs) check the confirmed dead-letter copy and acknowledgement separately from native dead-letter settlement.
 
+### Azure Service Bus
+
+Run `dotnet test -c Release --project tests/Relayer.Tests --treenode-filter "/*/*/ServiceBusTelemetryTests/*"` with Docker. Set `TUNIT_DISABLE_HTML_REPORTER=true` before starting the process to exercise the drop sampler directly. If another listener overrides the sampler, the test detaches the fixture's Relayer source for unrecorded cases. Azure SDK listeners are process-wide. An unsubscribed fixture collects no SDK spans, but another listener can still enable SDK work.
+
+The shared Floci emulator runs queue delivery, abandon and redelivery, native dead-lettering and a stored batch. The test checks the dead-letter reason, description and W3C headers by peeking the dead-letter subqueue. That inspection, administration calls and empty receive polls are outside delivery counts. Each delivered message has one SDK receive and processor callback. The Relayer handler runs inside that callback and the SDK settlement runs inside the Relayer disposition.
+
+A separate test splits three messages across two partition keys. Expect one logical batch span, two SDK sends, sent counter deltas of two and one, and two send timings. A missing queue exercises terminal rejection. An explicit lock renewal checks the SDK operation without depending on automatic renewal timing. These tests do not measure cloud throttling, session renewal or Azure Monitor service metrics. Azure.Messaging.ServiceBus 7.21.0 publishes no Service Bus meter, so the native metric check watches for new instruments. Allocation checks stay in `ServiceBusSendAllocationTests`.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.
