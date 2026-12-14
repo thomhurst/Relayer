@@ -10,7 +10,18 @@ internal sealed record OperationResult(int AffectedMessages);
 
 internal sealed record ErrorResponse(string Error);
 
-internal sealed record MaintenanceRequest(string Source, int MaxMessages = 20, string[]? MessageIds = null);
+internal sealed record MaintenanceRequest(string Source, int MaxMessages = 20)
+{
+    // System.Text.Json calls the setter only when the request includes messageIds.
+    public string[]? MessageIds
+    {
+        get;
+        set
+        {
+            field = value ?? throw new ArgumentException("messageIds cannot be null. Omit it or supply a non-empty array for redrive.");
+        }
+    }
+}
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
