@@ -67,6 +67,34 @@ public sealed class ServiceBusDeadLetterTests
     }
 
     [Test]
+    public async Task Peek_returns_no_cursor_for_an_empty_page()
+    {
+        var page = await Manager(new Client()).PeekAsync("orders");
+
+        await Assert.That(page.Messages).IsEmpty();
+        await Assert.That(page.NextCursor).IsNull();
+    }
+
+    [Test]
+    public async Task Peek_round_trips_the_maximum_sequence_number_and_stops_at_the_last_message()
+    {
+        var client = new Client();
+        var manager = Manager(client);
+        client.Receiver.Messages = [Message("penultimate", long.MaxValue - 1)];
+
+        var page = await manager.PeekAsync("orders");
+        await Assert.That(page.NextCursor).IsEqualTo("9223372036854775807");
+
+        var last = Message("last", long.MaxValue);
+        client.Receiver.Messages = [last];
+        var finalPage = await manager.PeekAsync("orders", cursor: page.NextCursor);
+
+        await Assert.That(client.Receiver.From).IsEqualTo(long.MaxValue);
+        await Assert.That(finalPage.Messages[0].Features.GetRequired<ServiceBusReceivedMessage>()).IsSameReferenceAs(last);
+        await Assert.That(finalPage.NextCursor).IsNull();
+    }
+
+    [Test]
     public async Task Peek_includes_native_value_and_sequence_messages_with_data_messages()
     {
         var client = new Client();
