@@ -81,6 +81,12 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
     private Func<GooglePubSubDelivery, CancellationToken, ValueTask<Disposition>>? _receive;
     private readonly MessageTracing _tracing;
     private bool _verifyShutdown;
+    private readonly Interceptor? _diagnostics;
+
+    internal void AssertAcknowledgements(int count)
+    {
+        _native.AssertAcknowledgements(count);
+    }
 
     public ConformanceLogCapture Logs
     {
@@ -105,9 +111,10 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
         get;
     } = new("ce-");
 
-    private PubSubFixture(PubSubBroker broker, MessageTracing tracing, ConformanceLogCapture logs, ILoggerFactory loggerFactory)
+    private PubSubFixture(PubSubBroker broker, MessageTracing tracing, ConformanceLogCapture logs, ILoggerFactory loggerFactory, Interceptor? diagnostics)
     {
         Broker = broker;
+        _diagnostics = diagnostics;
         _tracing = tracing;
         Logs = logs;
         _logs = loggerFactory;
@@ -117,6 +124,12 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
     private void BuildApplication()
     {
         var invoker = Broker.Invoker.Intercept(_native);
+
+        if (_diagnostics is not null)
+        {
+            invoker = invoker.Intercept(_diagnostics);
+        }
+
         var publisherSettings = new PublisherServiceApiSettings();
         publisherSettings.PublishSettings = publisherSettings.PublishSettings.WithExpiration(Expiration.FromTimeout(TimeSpan.FromSeconds(5)));
         var publisher = new PublisherServiceApiClientImpl(new Publisher.PublisherClient(invoker), publisherSettings, _logs.CreateLogger("PubSub.PublisherApi"));
@@ -159,7 +172,7 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
     }
 
     internal static async ValueTask<ITransportConformanceFixture<GooglePubSubDelivery>> CreateAsync(
-        MessageTracing tracing, CancellationToken token, bool useProxy = false)
+        MessageTracing tracing, CancellationToken token, bool useProxy = false, Interceptor? diagnostics = null)
     {
         var logs = new ConformanceLogCapture();
         var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(logs));
@@ -179,7 +192,7 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
 
         try
         {
-            fixture = new(broker, tracing, logs, loggerFactory);
+            fixture = new(broker, tracing, logs, loggerFactory, diagnostics);
             var report = await fixture.Adapter.ApplyTopologyAsync(TopologyMode.Provision, token);
 
             if (report.Differences.Count != 0)
