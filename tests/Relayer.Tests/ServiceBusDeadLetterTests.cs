@@ -303,6 +303,35 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(client.Events.ToArray()).IsEquivalentTo(new[] { "abandon:first", "abandon:second" });
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Cancellation_after_first_completion_releases_only_remaining_deliveries(bool purge)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var client = new Client();
+        client.Receiver.Messages = [Message("first", 1), Message("second", 2), Message("third", 3)];
+        client.Receiver.CancelAfterCompletion = cancellation;
+        var manager = Manager(client);
+
+        await Assert.That(async () =>
+        {
+            if (purge)
+            {
+                await manager.PurgeAsync("orders", 3, cancellation.Token);
+            }
+            else
+            {
+                await manager.RedriveAsync("orders", maxMessages: 3, cancellationToken: cancellation.Token);
+            }
+        }).Throws<OperationCanceledException>();
+
+        string[] expected = purge
+            ? ["complete:first", "abandon:second", "abandon:third"]
+            : ["send:first", "complete:first", "abandon:second", "abandon:third"];
+        await Assert.That(client.Events).IsEquivalentTo(expected, CollectionOrdering.Matching);
+    }
+
     private static ServiceBusDeadLetterManager Manager(Client client)
     {
         return new(client,
@@ -379,6 +408,7 @@ public sealed class ServiceBusDeadLetterTests
         internal CancellationToken PeekToken;
         internal int Maximum;
         internal int Disposals;
+        internal CancellationTokenSource? CancelAfterCompletion;
         internal string? FailComplete;
         internal string? FailAbandon;
         internal Exception? PeekFailure;
@@ -403,7 +433,14 @@ public sealed class ServiceBusDeadLetterTests
         public override Task CompleteMessageAsync(ServiceBusReceivedMessage message, CancellationToken cancellationToken = default)
         {
             events.Add("complete:" + message.MessageId);
-            return message.MessageId == FailComplete ? Task.FromException(new InvalidOperationException("complete")) : Task.CompletedTask;
+
+            if (message.MessageId == FailComplete)
+            {
+                return Task.FromException(new InvalidOperationException("complete"));
+            }
+
+            CancelAfterCompletion?.Cancel();
+            return Task.CompletedTask;
         }
 
         public override Task AbandonMessageAsync(ServiceBusReceivedMessage message, IDictionary<string, object>? propertiesToModify = null, CancellationToken cancellationToken = default)
