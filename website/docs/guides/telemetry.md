@@ -59,9 +59,72 @@ NativeHeaderWriter.SetHeader(nativeMessage, names.CorrelationId, correlationId);
 
 Scope identities are captured in a read-only snapshot only when a generated failure log is emitted. Successful deliveries do not format identities or read optional correlation headers merely because Error logging is enabled. Typed deliveries reuse the precomputed wire type string; native malformed fields remain available without envelope parsing. A provider can retain the scope snapshot for asynchronous export after the context is cleared or reused. Snapshot, scope-push and enumeration allocations occur only on the failure path. Exceptions from logging providers are contained so they cannot replace the delivery error or bypass durable failure handling.
 
+## Signal ownership
+
+Count each operation once. For example, one handler delivery can involve two attempts, three outgoing records in one request and one acknowledgement. The delivery counter increases by one, retries by one, sent messages by three and the send histogram gets one observation. A client retry inside that request adds no Relayer send. A broker redelivery starts another delivery.
+
+Choose subscriptions independently for traces and metrics. In OpenTelemetry use `AddSource(RelayerTelemetry.ActivitySourceName)` for traces and `AddMeter(RelayerTelemetry.MeterName)` for metrics. In [Aspire](aspire.md), `AddRelayerInstrumentation()` registers both on the existing providers. Use one registration path.
+
+| Subscription | What to expect |
+|---|---|
+| Relayer alone | Application operations below, subject to sampling for spans. No native pull spans or broker lag. |
+| Native alone | SDK operations and diagnostics enabled by that client. No Relayer handler, retry or outbox observations. |
+| Both | Start with Relayer and select distinct native diagnostics below. Subscribing to every source and meter can activate overlapping work. Never sum across scopes by instrument name alone. |
+| Neither | No observations from these subscriptions. Logging, settlement and propagation still work. |
+
+Sampling a span out does not turn off metrics. Preserve existing `traceparent` and `tracestate` through dispatch, retries and copies. With no recorded send span, propagate available ambient W3C context when the message lacks a parent. Independent listeners, including automatic instrumentation, can request more data or inject headers. Relayer cannot switch those listeners off.
+
+### Application operations
+
+Relayer owns these boundaries across adapters where implemented. Use the `Relayer` source for spans and meter for instruments. Compare system, destination, operation, group or subscription and error dimensions as well as units.
+
+| Signal | Observation boundary |
+|---|---|
+| `create`, `send` | Preserve one creation context per message. Outbox enqueue creates it. Dispatch links to it. A logical batch send can link multiple contexts and span several calls. |
+| `messaging.client.sent.messages` | Count messages attempted at native send, including failed calls. Enqueueing an outbox row contributes zero. |
+| `messaging.client.operation.duration` | Seconds per timed native operation through success or failure, including SDK retries. Count separate calls after splitting. |
+| `process`, `messaging.client.consumed.messages`, `messaging.process.duration` | Single-message pipeline counts one delivery and measures seconds through immediate retries and inline settlement. Batch processing uses one linked span. Single-message recorders do not supply batch metrics. |
+| `settle` | One span per instrumented disposition or shared commit. Skip automatic settlement after manual success. Keep amortized work outside individual process durations. A span alone does not imply a duration metric. |
+| `relayer.*` | Application retries, durable dead-letter outcomes, critical time, inbox, circuit and outbox state belong to the component performing the work. SDK retries and queue depth cannot measure these. |
+
+### Native diagnostics by transport
+
+The links pin the client source used for this audit. Each row supplements the application table. Prefer native instrumentation for an equivalent operation. Leave overlapping sources off when they cannot preserve the application boundary or creation links. Use client filters or meter views before export and keep unrelated diagnostics enabled.
+
+| Transport and client | Native owner and subscription | Relayer boundary and gaps |
+|---|---|---|
+| In-memory | No external client. | Relayer counts local enqueue attempts and hosted deliveries. No broker call timer or pull span. |
+| PostgreSQL local work, Npgsql [10.0.4](https://github.com/npgsql/npgsql/blob/a445c040bf90b22e8921c4a079549c6ce154c9e3/src/Npgsql/MetricsReporter.cs) and [11.0.0](https://github.com/npgsql/npgsql/blob/4d174200ed48e3e3ab16419dbf84dd655da59de6/src/Npgsql/MetricsReporter.cs) | `Npgsql` source and meter own SQL commands, `db.client.operation.duration` and pool metrics. | Count local work at insertion and process the claimed row. Several SQL commands can serve one completion. No separate broker send timer. |
+| Kafka, [Dekaf 1.35.0](https://github.com/thomhurst/Dekaf/blob/257ed48b0e00eae1b64d778da7e96fafccddbf49/src/Dekaf/Diagnostics/DekafMetrics.cs) | `Dekaf` meter owns partition lag and broker diagnostics. Its sent counter counts delivered batch records by topic. Its consumed counter observes client receipt. | Use Relayer for attempts, application delivery, send timing and observed offset commits. Native producer spans and operation timings can overlap. Use the view below pending [Kafka integration](https://github.com/thomhurst/Relayer/issues/2119) and [counter semantics](https://github.com/thomhurst/Dekaf/issues/5156). |
+| Service Bus, [Azure.Messaging.ServiceBus 7.21.0](https://github.com/Azure/azure-sdk-for-net/blob/4e4c19469fe598b9f28a73d065514106985e7560/sdk/servicebus/Azure.Messaging.ServiceBus/src/Diagnostics/DiagnosticProperty.cs) | Azure SDK diagnostics under `Azure.Messaging.ServiceBus` own receive and lock renewal. Use `Azure-Messaging-ServiceBus` EventSource for client events. | SDK send, processor callback and settlement scopes can overlap. Keep Relayer's split sends, handler and disposition spans for application correlation. `relayer.servicebus.receiver.errors` counts processor error callbacks. |
+| SQS and SNS, [AWS SDK 4.1.0.6](https://github.com/aws/aws-sdk-net/blob/b68d18c6a28d422b27a143b49727c91a4de7d29a/sdk/src/Core/Amazon.Runtime/Telemetry/TelemetryConstants.cs) | Configure the SDK `TelemetryProvider` for API calls and attempts (`client.call.duration`, `client.call.attempt_duration`, seconds). Default provider does no recording. | Relayer counts entries and times each send or publish request. An SQS batch delete can settle multiple deliveries. SNS has no receiver. API success alone cannot establish entry success. |
+| RabbitMQ, [RabbitMQ.Client 7.3.0](https://github.com/rabbitmq/rabbitmq-dotnet-client/blob/04db999754ef756a370a63633dee2a75bd44d882/projects/RabbitMQ.Client/Impl/RabbitMQActivitySource.cs) | Select `RabbitMQ.Client.Connection` for connection attempts. `RabbitMQ.Client.Publisher` and `RabbitMQ.Client.Subscriber` trace publish and delivery separately. | Leave those last two off for application traces. Relayer times each publish through confirmation or failure and traces handler and ack/nack. Delivery alone does not imply settlement. |
+| RabbitMQ Streams, [1.13.0](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/blob/01591273c743597b8d0562baaf0e939db1e04df9/RabbitMQ.Stream.Client/Metrics/StreamMetrics.cs) | `RabbitMQ.Stream.Client` meter owns connections, chunks, bytes and native publish/confirm counters. | Only connection and topology implemented. No Relayer message execution yet ([#316](https://github.com/thomhurst/Relayer/issues/316)). |
+| JetStream, [NATS.Net 3.4.1](https://github.com/nats-io/nats.net/blob/7eba2cdaea468923a70d9f81d1e5cb055a0fb4de/src/NATS.Client.Core/Internal/Telemetry.cs) | Use `NATS.Net` meter for reconnects, bytes and active subscriptions. Core publish and non-status subscription traffic include protocol work. | Keep native source off for application traces. With the view below adapted to `NATS.Net`, replace `sent` with `published` and exclude native consumed and duration series too. Relayer measures JetStream publish through acknowledgement and processing by stream and durable subscription. |
+| Google Pub/Sub, [Google.Cloud.PubSub.V1 3.40.0](https://github.com/googleapis/google-cloud-dotnet/blob/6c9efffe2ccb6b8a2671a59e39f6dbaa0907c29e/apis/Google.Cloud.PubSub.V1/Google.Cloud.PubSub.V1/PublisherClientImpl.cs) | Use gRPC diagnostics for RPCs and streaming pull. One stream can carry many deliveries. | Relayer times formed publish requests, which can combine callers. Ack/nack expresses the callback decision. RPC timing cannot measure individual handlers or prove per-message acknowledgement. |
+
+These are subscription recommendations based on source inspection. [Cross-client conformance tests](https://github.com/thomhurst/Relayer/issues/2122) track runtime verification of counts, sampling and disabled paths.
+
 ## Kafka consumer lag
 
-For a hosted Kafka consumer, subscribe to the `Dekaf` meter and select `dekaf.consumer.lag`. To collect it alongside Relayer metrics, configure OpenTelemetry with `AddMeter(RelayerTelemetry.MeterName, "Dekaf")`.
+For a hosted Kafka consumer, add this view to the provider collecting Relayer metrics. It retains lag and other broker diagnostics while excluding Dekaf's overlapping messaging instruments. Leave the Dekaf activity source off for this setup.
+
+```csharp
+using OpenTelemetry.Metrics;
+
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics
+        .AddMeter("Dekaf")
+        .AddView(static instrument =>
+            instrument.Meter.Name == "Dekaf" &&
+            instrument.Name is "messaging.client.sent.messages"
+                or "messaging.client.consumed.messages"
+                or "messaging.client.operation.duration"
+                ? MetricStreamConfiguration.Drop
+                : null));
+```
+
+The view applies to all Dekaf users of this provider, including direct producers. Keep series separate by meter if you need both populations. Exporter filters act after collection. Even a provider view cannot disable other listeners or work the client does unconditionally.
 
 At collection time Dekaf reports lag in messages for each partition with a known end offset. It measures the distance from the consumed position to the high watermark, or to the last stable offset under `read_committed`. The measurement carries `messaging.consumer.group.name`, `messaging.destination.name` (topic) and `messaging.destination.partition.id`.
 
@@ -224,7 +287,7 @@ and `SendBatchAsync` compose spans without counting sends. Custom adapters call
 actually passed to that call. Do not also call `EndpointTelemetry.RecordSent` for
 the same messages.
 
-Amazon SQS, Amazon SNS, Kafka, RabbitMQ, Service Bus and Pub/Sub also record
+Amazon SQS, Amazon SNS, Kafka, RabbitMQ, Service Bus, NATS JetStream and Pub/Sub also record
 `messaging.client.operation.duration` in seconds for each native send call, from
 invocation through acknowledgement or failure.
 This includes native retries and works without an activity listener. A same-topic Kafka

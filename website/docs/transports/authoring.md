@@ -211,6 +211,12 @@ Each endpoint retains send preparation and continuation storage up to its observ
 
 Run the reusable [transport conformance suite](conformance.md) against the real broker or emulator before shipping an adapter.
 
+## Assign telemetry ownership
+
+Before adding instrumentation or upgrading a client, check its pinned source and update the [signal ownership tables](../guides/telemetry.md#signal-ownership). Record the native subscription, units, attributes, start and end points, and gaps. Prefer the native signal when it answers the same question, including on failure. Keep one recorder per boundary. Select it at composition time, check instrument enablement before timing or building tags, and check listeners before creating activities. Preserve sampling inputs and W3C headers even when recording is off.
+
+Validate each row with Relayer alone, the client alone, both and neither, varying traces and metrics independently. Count activities, counter deltas and histogram observations before export. Check operation names, status, dimensions, parentage and links for success, failure, retries, dead-letter copies, split batches and amortized settlement. Exercise dropped samples and disabled listeners. Verify no optional work on the disabled path. [Shared suite coverage is tracked separately](https://github.com/thomhurst/Relayer/issues/2122).
+
 ## Asynchronous capability evidence
 
 An adapter that needs broker I/O before it can declare endpoint capabilities implements `ITransportCapabilityInitializer.InitializeCapabilitiesAsync(TopologyMode, CancellationToken)`. Hosted startup awaits that evidence before caching `GetCapabilities` results, validating route scheduling requirements or composing send routes, including when hosted services start concurrently. Honor cancellation and allow a later start of the same host to retry capability initialization after cancellation. Report failures before receive execution starts.

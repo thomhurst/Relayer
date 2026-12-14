@@ -5,6 +5,8 @@ description: "Connect Relayer transports to Aspire resources and show health, tr
 
 `Relayer.Kafka` and `Relayer.AzureServiceBus` provide typed `UseAspireConnection`
 extensions that read connections supplied by Aspire's native `WithReference`.
+For broker diagnostics alongside the sample, follow [signal ownership](telemetry.md#signal-ownership). Keep the existing providers and add only the native signals you need, such as [Kafka partition lag](telemetry.md#kafka-consumer-lag). Check ServiceDefaults for wildcard subscriptions before comparing send counts.
+
 The optional `Relayer.Aspire` package subscribes OpenTelemetry to Relayer's existing
 ActivitySource and Meter and references no transport packages. Applications reference
 only the transports they use. These integrations do not create another broker client
