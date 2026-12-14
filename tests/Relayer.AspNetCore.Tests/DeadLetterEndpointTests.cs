@@ -207,24 +207,32 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Test]
-    public async Task Request_cancellation_reaches_manager()
+    [Arguments("messages", nameof(IDeadLetterManager.PeekAsync))]
+    [Arguments("purge", nameof(IDeadLetterManager.PurgeAsync))]
+    [Arguments("redrive", nameof(IDeadLetterManager.RedriveAsync))]
+    public async Task Request_cancellation_reaches_manager(string route, string expectedMethod)
     {
         await using var fixture = await Fixture.Start();
         fixture.Manager.WaitForCancellation = true;
         using var cancellation = new CancellationTokenSource();
-        var request = fixture.Client.GetAsync("/manage/messages?source=orders", cancellation.Token);
-        await fixture.Manager.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var timeout = TimeSpan.FromSeconds(10);
+        var request = route == "messages"
+            ? fixture.Client.GetAsync("/manage/messages?source=orders", cancellation.Token)
+            : fixture.Post(route, """{"source":"orders"}""", cancellationToken: cancellation.Token);
+
+        var method = await fixture.Manager.Entered.Task.WaitAsync(timeout);
+        await Assert.That(method).IsEqualTo(expectedMethod);
+        await Assert.That(fixture.Manager.Cancelled.Task.IsCompleted).IsFalse();
         cancellation.Cancel();
+        await fixture.Manager.Cancelled.Task.WaitAsync(timeout);
 
         try
         {
-            await request;
+            using var response = await request.WaitAsync(timeout);
         }
         catch (OperationCanceledException)
         {
         }
-
-        await fixture.Manager.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Test]
@@ -277,9 +285,9 @@ public sealed class DeadLetterEndpointTests
 
         public Manager Manager => manager;
 
-        public Task<HttpResponseMessage> Post(string route, string json, string prefix = "/manage")
+        public Task<HttpResponseMessage> Post(string route, string json, string prefix = "/manage", CancellationToken cancellationToken = default)
         {
-            return client.PostAsync(prefix + "/" + route, new StringContent(json, Encoding.UTF8, "application/json"));
+            return client.PostAsync(prefix + "/" + route, new StringContent(json, Encoding.UTF8, "application/json"), cancellationToken);
         }
 
         public static async Task<Fixture> Start(bool protect = false, Manager? secondManager = null)
@@ -347,8 +355,8 @@ public sealed class DeadLetterEndpointTests
         public bool Purged;
         public bool WaitForCancellation;
         public Func<DeadLetterMessage, bool>? Filter;
-        public TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<string> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public IReadOnlyList<DeadLetterSource> List()
         {
@@ -361,38 +369,48 @@ public sealed class DeadLetterEndpointTests
             Record(source, maxMessages);
             Cursor = cursor;
 
-            if (WaitForCancellation)
-            {
-                Entered.TrySetResult();
-
-                try
-                {
-                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                }
-                catch (OperationCanceledException)
-                {
-                    Cancelled.TrySetResult();
-                    throw;
-                }
-            }
+            await ObserveCancellationAsync(nameof(PeekAsync), cancellationToken);
 
             var message = new DeadLetterMessage { MessageId = "selected", Body = new byte[] { 1, 2 } };
             message.Features.Set(new object());
             return new([message, new() { MessageId = "empty" }, new() { MessageId = "native", HasByteBody = false }], "43");
         }
 
-        public ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null, int maxMessages = 20, CancellationToken cancellationToken = default)
+        public async ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null, int maxMessages = 20, CancellationToken cancellationToken = default)
         {
             Record(source, maxMessages);
             Filter = filter;
-            return ValueTask.FromResult(1);
+            await ObserveCancellationAsync(nameof(RedriveAsync), cancellationToken);
+            return 1;
         }
 
-        public ValueTask<int> PurgeAsync(string source, int maxMessages = 20, CancellationToken cancellationToken = default)
+        public async ValueTask<int> PurgeAsync(string source, int maxMessages = 20, CancellationToken cancellationToken = default)
         {
             Record(source, maxMessages);
             Purged = true;
-            return ValueTask.FromResult(2);
+            await ObserveCancellationAsync(nameof(PurgeAsync), cancellationToken);
+            return 2;
+        }
+
+        private async Task ObserveCancellationAsync(string method, CancellationToken cancellationToken)
+        {
+            if (!WaitForCancellation)
+            {
+                return;
+            }
+
+            var delay = Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+            Entered.TrySetResult(method);
+
+            try
+            {
+                await delay;
+            }
+            catch (OperationCanceledException)
+            {
+                Cancelled.TrySetResult();
+                throw;
+            }
         }
 
         private void Record(string source, int count)
