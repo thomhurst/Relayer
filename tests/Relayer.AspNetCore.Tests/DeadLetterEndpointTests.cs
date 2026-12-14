@@ -133,6 +133,8 @@ public sealed class DeadLetterEndpointTests
     [Arguments("redrive", """{"source":"orders","maxMessages":101}""")]
     [Arguments("purge", """{"source":"orders","maxMessages":0}""")]
     [Arguments("redrive", """{"source":" "}""")]
+    [Arguments("redrive", """{"source":"orders","messageIds":null}""")]
+    [Arguments("purge", """{"source":"orders","messageIds":null}""")]
     [Arguments("redrive", """{"source":"orders","messageIds":[]}""")]
     [Arguments("redrive", """{"source":"orders","messageIds":[null]}""")]
     [Arguments("purge", """{"source":"orders","messageIds":["x"]}""")]
