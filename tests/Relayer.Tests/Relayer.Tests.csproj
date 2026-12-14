@@ -59,4 +59,8 @@
     <Compile Include="../Shared/DockerCommand.cs" Link="Fixtures/DockerCommand.cs" />
     <Compile Include="../Relayer.Outbox.SqlServer.Tests/SqlServerFixture.cs" Link="Fixtures/SqlServerFixture.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../samples/ModularMonolith/ModularMonolith.csproj" ReferenceOutputAssembly="false" />
+    <Compile Include="../Shared/SampleProcess.cs" Link="Fixtures/SampleProcess.cs" />
+  </ItemGroup>
 </Project>
