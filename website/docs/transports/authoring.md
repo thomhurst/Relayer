@@ -29,7 +29,7 @@ Serialization SPI remains in `Relayer.Serialization`, and in-memory transport ty
 
 Generated code accesses message/handler/upcaster registries through `builder.Infrastructure()` from `Relayer.Transports` and registers handler descriptors through `ConsumerInfrastructureExtensions.AddHandler` from `Relayer.Pipeline`. Custom builders implement `IRelayerInfrastructure` or `IConsumerInfrastructure` alongside their application-facing interface to support these extensions. The adapter-only `AddTransport` extension delegates to `IRelayerInfrastructure.AddTransport`; applications normally call their transport package's typed extension. Registries freeze at the end of `AddRelayer`, as before. Applications normally use the generated `AddMessageTypesFromThisAssembly()` and `Handler<THandler>()` methods.
 
-`SendOptions.ConfigureNative<TNative>` remains application-facing. Adapters import `Relayer.Transports` to call `options.ApplyNative(native)` and persistence integrations call `options.HasNativeConfigurators()`; neither is an application-facing instance member. Prefer `OutgoingMessage.ApplyNative` and `ValidateForOutbox` when working with an outgoing message. Consumer pipeline composition and serializer resolution use `Relayer.Pipeline.ConsumerPipelineExtensions.ConfigureConsumer` and `Relayer.Transports.TransportServiceProviderExtensions.GetMessageSerializer`.
+`SendOptions.ConfigureNative<TNative>` and `SendOptions.TransformNative<TRecord>` are application-facing. Adapters import `Relayer.Transports` to call `options.ApplyNative(native)` and persistence integrations call `options.HasNativeConfigurators()`; neither is an application-facing instance member. Prefer `OutgoingMessage.ApplyNative` and `ValidateForOutbox` when working with an outgoing message. Consumer pipeline composition and serializer resolution use `Relayer.Pipeline.ConsumerPipelineExtensions.ConfigureConsumer` and `Relayer.Transports.TransportServiceProviderExtensions.GetMessageSerializer`.
 
 ## Naming and borrowed native access
 
@@ -157,7 +157,25 @@ The body, header entries, header value buffers, batch array, and native options 
 
 `options` carries only the native callbacks at this seam. The caller has already resolved `SendOptions.Headers`, `OrderingKey`, and `DeliverAt` into the other arguments. Options are borrowed, so callers must not mutate them during a send.
 
-A transport constructs its outgoing native object, maps body/headers/ordering/scheduling, then calls `outgoing.ApplyNative(native)` immediately before handing it to the native client. `ApplyNative<TNative>` uses the transport's declared native outgoing type. Callbacks accepting that type or a base type run in registration order. An incompatible callback throws an actionable error instead of being dropped. Callbacks are stored directly, without wrapping closures, reflection, or dynamic invocation.
+For a mutable native message, map the body, headers, ordering key, and schedule, then call `outgoing.ApplyNative(native)` immediately before sending. `ApplyNative<TNative>` uses the transport's declared native outgoing type. Callbacks accepting that type or a base type run in registration order. An incompatible callback throws an actionable error instead of being dropped. Callbacks are stored directly, without wrapping closures, reflection, or dynamic invocation.
+
+If your adapter supports both mutable headers and immutable records, check `outgoing.HasNativeTransforms` before applying callbacks. In this example, the adapter's `CreateRecord` helper builds a record that references the same mutable headers passed to `ApplyNative`.
+
+```csharp
+if (outgoing.HasNativeTransforms)
+{
+    var record = CreateRecord(outgoing, nativeHeaders);
+    var transformed = outgoing.ApplyNative(nativeHeaders, record);
+    await client.SendAsync(transformed, cancellationToken);
+}
+else
+{
+    outgoing.ApplyNative(nativeHeaders);
+    await client.SendAsync(CreateRecord(outgoing, nativeHeaders), cancellationToken);
+}
+```
+
+The two-argument overload runs `ConfigureNative` callbacks and `TransformNative` transforms once in registration order. Each transform receives the record returned by the previous transform. Send the final return value. Do not also call the single-argument overload. It rejects transforms and can repeat earlier header mutations.
 
 Before persisting or enlisting a message, outbox integrations call `outgoing.ValidateForOutbox()`. A send containing native callbacks fails because delegates cannot be persisted; portable headers, ordering, and scheduling remain available. The scoped sender performs this validation before calling `IOutboxEnlistment`.
 
