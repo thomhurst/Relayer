@@ -122,7 +122,7 @@ public sealed class SqsReceiveFlociTests
             await Assert.That(copy.MessageAttributes["native-number"].StringValue).IsEqualTo("42");
             await Assert.That(copy.MessageAttributes[FailureHeaders.History].StringValue).Contains("poison");
             await Assert.That(copy.MessageAttributes[FailureHeaders.Redeliveries].StringValue).IsEqualTo("1");
-            await Assert.That(control.Attempts.ToArray()).IsEquivalentTo(new[] { 1, 2 });
+            await Assert.That(control.Attempts.ToArray()).IsEquivalentTo([1, 2], CollectionOrdering.Matching);
             await client.DeleteMessageAsync(deadUrl, copy.ReceiptHandle, token);
 
             if (fifo)
