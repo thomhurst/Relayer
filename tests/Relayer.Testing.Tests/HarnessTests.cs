@@ -649,22 +649,46 @@ public class HarnessTests
     public async Task Round_trip_records_owned_snapshots_and_reset_clears_all_state()
     {
         await using var fixture = await Fixture.Start();
+        var harness = fixture.Harness;
         await fixture.Send(new Probe(42));
         await fixture.Idle();
-        await Assert.That(fixture.Harness.Sent.Count).IsEqualTo(1);
-        await Assert.That(fixture.Harness.Dispatched.Count).IsEqualTo(1);
-        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
-        var snapshot = fixture.Harness.Consumed[0];
+
+        var sent = harness.Sent;
+        var dispatched = harness.Dispatched;
+        var consumed = harness.Consumed;
+        var snapshot = consumed.Single();
+        string? originalId = snapshot.MessageId;
+        await Assert.That(originalId).IsNotNull();
         await Assert.That(snapshot.Read<Probe>(fixture.Serializer).Value).IsEqualTo(42);
         await Assert.That(snapshot.TransportName).IsEqualTo("first");
-        await Assert.That(snapshot.MessageId).IsEqualTo(fixture.Harness.Sent[0].MessageId);
-        fixture.Harness.Reset();
+        await AssertOriginalCollections();
+
+        harness.Reset();
+        await AssertOriginalCollections();
+        await Assert.That(harness.Sent).IsEmpty();
+        await Assert.That(harness.Dispatched).IsEmpty();
+        await Assert.That(harness.Consumed).IsEmpty();
+
         await fixture.Send(new Probe(99));
         await fixture.Idle();
+
+        await AssertOriginalCollections();
         await Assert.That(snapshot.Read<Probe>(fixture.Serializer).Value).IsEqualTo(42);
-        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
-        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
-        await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(0);
+        var second = harness.Consumed.Single();
+        await Assert.That(second.Read<Probe>(fixture.Serializer).Value).IsEqualTo(99);
+        await Assert.That(second.MessageId).IsNotNull();
+        await Assert.That(second.MessageId).IsNotEqualTo(originalId);
+        await Assert.That(harness.Sent.Single().MessageId).IsEqualTo(second.MessageId);
+        await Assert.That(harness.Dispatched.Single().MessageId).IsEqualTo(second.MessageId);
+        await Assert.That(harness.Failed.Count).IsEqualTo(0);
+        await Assert.That(harness.DeadLettered.Count).IsEqualTo(0);
+
+        async Task AssertOriginalCollections()
+        {
+            await Assert.That(sent.Single().MessageId).IsEqualTo(originalId);
+            await Assert.That(dispatched.Single().MessageId).IsEqualTo(originalId);
+            await Assert.That(consumed.Single().MessageId).IsEqualTo(originalId);
+        }
     }
 
     [Test]
