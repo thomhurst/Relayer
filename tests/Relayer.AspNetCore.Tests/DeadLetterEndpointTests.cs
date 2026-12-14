@@ -53,6 +53,60 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Test]
+    public async Task Redrive_accepts_100_message_ids()
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Post("redrive", RedriveBody(100));
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        var filter = fixture.Manager.Filter!;
+        await Assert.That(filter(new()
+        {
+            MessageId = "id-1"
+        })).IsTrue();
+        await Assert.That(filter(new()
+        {
+            MessageId = "id-100"
+        })).IsTrue();
+        await Assert.That(filter(new()
+        {
+            MessageId = "id-101"
+        })).IsFalse();
+    }
+
+    [Test]
+    public async Task Redrive_rejects_101_message_ids_before_calling_manager()
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Post("redrive", RedriveBody(101));
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Redrive_without_message_ids_forwards_null_filter_and_scan_bound()
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Post("redrive", """{"source":"orders","maxMessages":7}""");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(1);
+        await Assert.That(fixture.Manager.Purged).IsFalse();
+        await Assert.That(fixture.Manager.Filter).IsNull();
+        await Assert.That(fixture.Manager.Count).IsEqualTo(7);
+    }
+
+    private static string RedriveBody(int count)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            source = "orders",
+            messageIds = Enumerable.Range(1, count).Select(i => $"id-{i}")
+        });
+    }
+
+    [Test]
     [Arguments("redrive", "null")]
     [Arguments("redrive", """{"source":"orders","messageId":["x"]}""")]
     [Arguments("redrive", "{")]
