@@ -48,13 +48,20 @@ public sealed class ServiceBusDeadLetterTests
     public async Task Peek_is_non_destructive_and_uses_native_sequence_cursor_and_owned_snapshot()
     {
         var client = new Client();
+        byte[] payload = [1, 2];
         var message = Message("first", 42);
+        // The model factory copies on each Body read. Use a single data section that retains the array.
+        message.GetRawAmqpMessage().Body = new ServiceBusMessage(payload).GetRawAmqpMessage().Body;
         client.Receiver.Messages = [message];
         var manager = Manager(client);
+
         var page = await manager.PeekAsync("orders", 3, "12");
+        payload[0] = 9;
+
         await Assert.That(client.Receiver.From).IsEqualTo(12L);
         await Assert.That(page.NextCursor).IsEqualTo("43");
         await Assert.That(page.Messages[0].Features.GetRequired<ServiceBusReceivedMessage>()).IsSameReferenceAs(message);
+        await Assert.That(message.Body.ToArray()).IsEquivalentTo(new byte[] { 9, 2 }, CollectionOrdering.Matching);
         await Assert.That(page.Messages[0].Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 }, CollectionOrdering.Matching);
         await Assert.That(client.Events.Count).IsEqualTo(0);
     }
