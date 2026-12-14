@@ -3,6 +3,7 @@ using Dekaf.Admin;
 using DotNet.Testcontainers.Configurations;
 using Microsoft.Extensions.Options;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Kafka.Tests;
 
@@ -92,8 +93,10 @@ public class KafkaFixtureTests
                 .IsEqualTo(new Uri(endpoint).Port.ToString());
             await fixture.ReconnectAsync(token);
             await Assert.That(fixture.Bootstrap).IsEqualTo(endpoint);
-            await Assert.That(await fixture.Broker.Container.ReadFileAsync("/testcontainers.sh", token)).IsEquivalentTo(script);
-            await Assert.That(await fixture.Broker.Container.ReadFileAsync("/opt/kafka/config/server.properties", token)).IsEquivalentTo(configuration);
+            await Assert.That(await fixture.Broker.Container.ReadFileAsync("/testcontainers.sh", token))
+                .IsEquivalentTo(script, CollectionOrdering.Matching);
+            await Assert.That(await fixture.Broker.Container.ReadFileAsync("/opt/kafka/config/server.properties", token))
+                .IsEquivalentTo(configuration, CollectionOrdering.Matching);
             await using var admin = new AdminClientBuilder().WithBootstrapServers(endpoint).Build();
             var topics = await admin.ListTopicsAsync(cancellationToken: token);
             await Assert.That(topics.Any(topic => topic.Name == fixture.Destination)).IsTrue();
