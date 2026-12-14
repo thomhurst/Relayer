@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Configs;
 using Microsoft.Extensions.DependencyInjection;
@@ -189,6 +190,13 @@ public partial class RabbitMqSendBenchmarks
     [Benchmark, BenchmarkCategory("Batch")]
     public async Task RelayerBatch()
     {
+        await _transport.SendBatchAsync(_batch, default);
+    }
+
+    [Benchmark, BenchmarkCategory("Ambient")]
+    public async Task AmbientBatch()
+    {
+        using var parent = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
         await _transport.SendBatchAsync(_batch, default);
     }
 

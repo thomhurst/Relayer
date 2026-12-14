@@ -72,6 +72,14 @@ The AWS tests use the shared Floci instance and a separate SDK `TelemetryProvide
 
 SQS checks W3C propagation, visibility redelivery and stored batch links. A test handler returns HTTP 503 once before forwarding the retry to Floci. Another test sends one entry to Floci and supplies a rejection for the withheld entry. The API call succeeds, while Relayer reports a failed batch and counts both attempted entries. Sending to a deleted queue exercises terminal failure. The production consumer copies poison messages before a shared batch delete. SNS checks publishing only, including one logical batch split across two API calls. Allocation checks stay in focused fixtures outside broker tests.
 
+### RabbitMQ
+
+Run the [RabbitMQ telemetry tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/RabbitMqTelemetryTests.cs) with Docker. Set `TUNIT_DISABLE_HTML_REPORTER=true` before launching the tests to exercise the drop sampler directly. If another listener records dropped samples, the fixture detaches its own Relayer source. Other listeners can still enable work on RabbitMQ.Client's process-wide sources.
+
+Select `RabbitMQ.Client.Connection` separately for connection attempts. The tests also opt into `RabbitMQ.Client.Publisher` and `RabbitMQ.Client.Subscriber` to check the native publish through confirmation and the delivery callback. Each redelivery adds a delivery and a process span. Relayer records the actual nack or ack. RabbitMQ.Client 7.3.0 exposes process-wide EventCounters and no messaging Meter. The tests check for new SDK instruments and count Relayer measurements per publish attempt and handler invocation.
+
+The adapter advertises a native batch limit of one. [Send tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/RabbitMqSendTests.cs) check each confirmed publish in a pipelined batch and a mandatory return. RabbitMQ DLX cannot attach per-message error metadata. [Receive tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.Tests/RabbitMqReceiveTests.cs) check the confirmed dead-letter copy and acknowledgement separately from native dead-letter settlement.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.
