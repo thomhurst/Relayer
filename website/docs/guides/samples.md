@@ -13,4 +13,6 @@ Clone [the repository](https://github.com/thomhurst/Relayer) and use the .NET SD
 
 Read each linked README before running. The Kafka example needs PostgreSQL, externally created source/dead-letter topics and connection settings. It initializes an empty demonstration database, registers unordered direct dispatch and maintenance recovery, and makes no exactly-once claim. The Service Bus example needs an existing non-session queue and a namespace or emulator connection string with Send and Listen rights. It validates topology without creating it.
 
+To run independent Kafka examples on one broker, give each instance its own database and set `Kafka__OrdersTopic` and `Kafka__BillingGroup` (defaults `sample-orders` and `sample-billing`). Create the chosen topic and its `.errors` topic before starting. Keep both settings across restarts. The inbox consumer name stays `sample-billing`.
+
 The [getting started](../getting-started.md) call site follows the modular monolith. Transport-specific details stay in the [Kafka](../transports/kafka.md) and [Service Bus](../transports/service-bus.md) guides; persistence details stay in [EF enlistment](../reference/ef-core-outbox.md), [direct dispatch](../reference/direct-dispatch.md) and [recovery](../reference/postgres-maintenance.md). The existing [Aspire guide](aspire.md) covers the separate orchestration/health sample.
