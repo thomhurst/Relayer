@@ -101,6 +101,33 @@ public sealed class ServiceBusDeadLetterTests
     }
 
     [Test]
+    public async Task Peek_forwards_page_size_and_cancellation_token()
+    {
+        var client = new Client();
+        using var cancellation = new CancellationTokenSource();
+
+        await Manager(client).PeekAsync("orders", 7, cancellationToken: cancellation.Token);
+
+        await Assert.That(client.Receiver.PeekMaximum).IsEqualTo(7);
+        await Assert.That(client.Receiver.PeekToken).IsEqualTo(cancellation.Token);
+    }
+
+    [Test]
+    public async Task Canceled_peek_disposes_receiver_once_without_settling()
+    {
+        var client = new Client();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        await Assert.That(async () => await Manager(client).PeekAsync("orders", 3, cancellationToken: cancellation.Token))
+            .Throws<OperationCanceledException>();
+        await Assert.That(client.Receiver.PeekMaximum).IsEqualTo(3);
+        await Assert.That(client.Receiver.PeekToken).IsEqualTo(cancellation.Token);
+        await Assert.That(client.Receiver.Disposals).IsEqualTo(1);
+        await Assert.That(client.Events).IsEmpty();
+    }
+
+    [Test]
     public async Task Failed_peek_preserves_error_when_receiver_disposal_fails()
     {
         var client = new Client();
@@ -341,6 +368,8 @@ public sealed class ServiceBusDeadLetterTests
     {
         internal IReadOnlyList<ServiceBusReceivedMessage> Messages = [];
         internal long? From;
+        internal int PeekMaximum;
+        internal CancellationToken PeekToken;
         internal int Maximum;
         internal int Disposals;
         internal string? FailComplete;
@@ -351,6 +380,9 @@ public sealed class ServiceBusDeadLetterTests
         public override Task<IReadOnlyList<ServiceBusReceivedMessage>> PeekMessagesAsync(int maxMessages, long? fromSequenceNumber = null, CancellationToken cancellationToken = default)
         {
             From = fromSequenceNumber;
+            PeekMaximum = maxMessages;
+            PeekToken = cancellationToken;
+            cancellationToken.ThrowIfCancellationRequested();
             return PeekFailure is { } failure ? Task.FromException<IReadOnlyList<ServiceBusReceivedMessage>>(failure) : Task.FromResult(Messages);
         }
 
