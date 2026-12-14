@@ -18,6 +18,27 @@ namespace Relayer.AspNetCore.Tests;
 public sealed class DeadLetterEndpointTests
 {
     [Test]
+    public async Task Redrive_selects_the_message_identified_by_its_peeked_body()
+    {
+        await using var fixture = await Fixture.Start();
+        const string Source = "events/Subscriptions/audit";
+        using var page = JsonDocument.Parse(await fixture.Client.GetStringAsync($"/manage/messages?source={Uri.EscapeDataString(Source)}"));
+        var messages = page.RootElement.GetProperty("messages");
+        var selectedId = messages[0].GetProperty("messageId").GetString();
+        await Assert.That(messages[0].GetProperty("body").GetString()).IsEqualTo("AQI=");
+        await Assert.That(selectedId).IsEqualTo("selected");
+        await Assert.That(messages[1].GetProperty("body").GetString()).IsEqualTo(string.Empty);
+        await Assert.That(messages[1].GetProperty("messageId").GetString()).IsEqualTo("empty");
+        await Assert.That(fixture.Manager.Source).IsEqualTo(Source);
+
+        using var response = await fixture.Post("redrive", $$"""{"source":"{{Source}}","messageIds":["{{selectedId}}"]}""");
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(fixture.Manager.Source).IsEqualTo(Source);
+        await Assert.That(fixture.Manager.Filter!(fixture.Manager.Selected)).IsTrue();
+        await Assert.That(fixture.Manager.Filter(fixture.Manager.Empty)).IsFalse();
+    }
+
+    [Test]
     public async Task Messages_returns_an_empty_final_page_when_the_source_changes()
     {
         await using var fixture = await Fixture.Start();
@@ -378,6 +399,8 @@ public sealed class DeadLetterEndpointTests
 
     private sealed class Manager : IDeadLetterManager
     {
+        public readonly DeadLetterMessage Selected = new() { MessageId = "selected", Body = new byte[] { 1, 2 } };
+        public readonly DeadLetterMessage Empty = new() { MessageId = "empty" };
         public string? Source;
         public string? Cursor;
         public int Count;
@@ -406,9 +429,8 @@ public sealed class DeadLetterEndpointTests
                 return new([], null);
             }
 
-            var message = new DeadLetterMessage { MessageId = "selected", Body = new byte[] { 1, 2 } };
-            message.Features.Set(new object());
-            return new([message, new() { MessageId = "empty" }, new() { MessageId = "native", HasByteBody = false }], "43");
+            Selected.Features.Set(new object());
+            return new([Selected, Empty, new() { MessageId = "native", HasByteBody = false }], "43");
         }
 
         public async ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null, int maxMessages = 20, CancellationToken cancellationToken = default)
