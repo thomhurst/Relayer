@@ -1947,6 +1947,32 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Wait_for_consumed_stops_scanning_history_when_the_predicate_throws()
+    {
+        await using var fixture = await Fixture.Start();
+        await fixture.Send(new Probe(1));
+        await fixture.Idle();
+        await fixture.Send(new Probe(2));
+        await fixture.Idle();
+
+        var seen = new List<int>();
+        var error = new InvalidOperationException("predicate");
+        var consumed = fixture.Harness.WaitForConsumedAsync<Probe>(probe =>
+        {
+            seen.Add(probe.Value);
+            return probe.Value == 1 ? throw error : probe.Value == 2;
+        });
+
+        var thrown = await Assert.That(async () => await consumed.WaitAsync(s_limit)).Throws<InvalidOperationException>();
+        await Assert.That(thrown).IsSameReferenceAs(error);
+        await Assert.That(seen).IsEquivalentTo(new[] { 1 });
+
+        var second = await fixture.Harness.WaitForConsumedAsync<Probe>(probe => probe.Value == 2).WaitAsync(s_limit);
+        await Assert.That(second.Value).IsEqualTo(2);
+        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_reports_predicate_failures_to_the_waiter()
     {
         await using var fixture = await Fixture.Start();
