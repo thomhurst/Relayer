@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text;
 using System.Threading.Channels;
+using System.Threading.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using RabbitMQ.Client;
@@ -16,6 +17,145 @@ namespace Relayer.Tests;
 
 public class RabbitMqSendTests
 {
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Replacing_one_publisher_preserves_confirms_on_both_publishers(bool useLimiter)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        factory.AutomaticRecoveryEnabled = false;
+        await using var connection = await factory.CreateConnectionAsync(token);
+        await using var reader = await connection.CreateChannelAsync(cancellationToken: token);
+        await reader.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
+        await reader.ExchangeDeclareAsync("orders.exchange", "direct", cancellationToken: token);
+        await reader.QueueBindAsync("orders", "orders.exchange", "orders", cancellationToken: token);
+        using var limiter = useLimiter ? new ConcurrencyLimiter(new()
+        {
+            PermitLimit = 4,
+            QueueLimit = 4,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }) : null;
+        var builder = Host.CreateApplicationBuilder();
+        Register(builder.Services, factory, ["orders", "orders.exchange:orders"], options =>
+        {
+            options.PublisherCount = 2;
+            options.PublisherChannelOptions = new(true, true, limiter);
+        }, outbox: null);
+        using var host = builder.Build();
+        await host.StartAsync(token);
+        using var scope = host.Services.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        await sender.SendAsync(new Sample(1), token);
+        await reader.ExchangeDeleteAsync("orders.exchange", cancellationToken: token);
+        await Assert.That(async () => await sender.SendAsync(new Other(), token)).Throws<OperationInterruptedException>();
+
+        // The pool rotates through the surviving channel, the replacement, then the survivor again.
+        await sender.SendAsync(new Sample(2), token);
+        await sender.SendAsync(new Sample(3), token);
+        await sender.SendAsync(new Sample(4), token);
+        await Assert.That((await reader.QueueDeclarePassiveAsync("orders", token)).MessageCount).IsEqualTo(4u);
+        await host.StopAsync(token);
+    }
+
+    [Test]
+    public async Task Generic_host_stop_cancels_connection_startup()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var resolve = factory.EndpointResolverFactory;
+        factory.EndpointResolverFactory = endpoints =>
+        {
+            connecting.TrySetResult();
+            release.Wait(token);
+            return resolve(endpoints);
+        };
+        var builder = Host.CreateApplicationBuilder();
+        Register(builder.Services, factory, ["orders"], options => options.PublisherCount = 1, outbox: null);
+        using var host = builder.Build();
+        var starting = Task.Run(() => host.StartAsync(token), token);
+        await connecting.Task.WaitAsync(token);
+
+        try
+        {
+            await host.StopAsync(new CancellationToken(canceled: true)).WaitAsync(token);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            // The host may surface the expired stop token. Startup must still be cancelled.
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Assert.That(async () => await starting.WaitAsync(token)).Throws<OperationCanceledException>();
+        var transport = host.Services.GetRequiredService<ITransport>();
+        await Assert.That(async () => await transport.SendAsync(new("orders", new byte[] { 42 }), token))
+            .Throws<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task Interrupted_batch_preserves_accepted_prefix_and_does_not_break_post_restart_confirms()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
+        var factory = broker.Factory();
+        await using var readerConnection = await factory.CreateConnectionAsync(token);
+        await using var reader = await readerConnection.CreateChannelAsync(cancellationToken: token);
+        await reader.QueueDeclareAsync("orders", true, false, false, cancellationToken: token);
+        await using var provider = Provider(factory, ["orders"], options => options.PublisherCount = 1);
+        var transport = provider.GetRequiredService<ITransport>();
+        await transport.StartAsync(token);
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var batch = Task.Run(async () => await transport.SendBatchAsync(new[]
+        {
+            new OutgoingMessage("orders", new byte[] { 1 }),
+            new OutgoingMessage("orders", new byte[] { 2 }, options: new SendOptions().RabbitMQ(_ =>
+            {
+                preparing.SetResult();
+                release.Wait(token);
+            })),
+            new OutgoingMessage("orders", new byte[] { 3 }),
+        }, token), token);
+
+        try
+        {
+            await preparing.Task.WaitAsync(token);
+            BasicGetResult? first;
+
+            while ((first = await reader.BasicGetAsync("orders", true, token)) is null)
+            {
+                await Task.Delay(15, token);
+            }
+
+            await Assert.That(first.Body.Span[0]).IsEqualTo((byte)1);
+            await Assert.That(async () => await transport.StopAsync(new CancellationToken(canceled: true)).WaitAsync(token))
+                .Throws<OperationCanceledException>();
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        var error = await Assert.That(async () => await batch.WaitAsync(token)).Throws<Exception>();
+        await Assert.That(error is AlreadyClosedException or ObjectDisposedException).IsTrue();
+        await transport.StartAsync(token);
+        await transport.SendBatchAsync(new[] { new OutgoingMessage("orders", new byte[] { 4 }) }, token);
+        var received = (await reader.BasicGetAsync("orders", true, token))!;
+        await Assert.That(received.Body.Span[0]).IsEqualTo((byte)4);
+        await Assert.That(await reader.BasicGetAsync("orders", true, token)).IsNull();
+        await transport.StopAsync(token);
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]

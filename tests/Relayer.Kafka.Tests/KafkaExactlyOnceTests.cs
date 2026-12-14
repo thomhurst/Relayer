@@ -20,6 +20,84 @@ namespace Relayer.Kafka.Tests;
 public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
 {
     [Test]
+    public async Task Buffered_tombstone_commits_only_the_retry_key_and_links_the_successful_create()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        await using var topics = await TopicsAsync("eos-tombstone", 1, token);
+        await ProduceAsync(topics.Input, 1, token, [0]);
+        var attempts = 0;
+        var control = new ExactlyOnceControl
+        {
+            SendTombstone = async (sender, cancellationToken) =>
+            {
+                var attempt = Interlocked.Increment(ref attempts);
+                var key = Encoding.UTF8.GetBytes(attempt == 1 ? "discard-42" : "customer-42");
+                await sender.SendWithoutOutboxAsync(Tombstone.For<ExactlyOnceOutput>(key), cancellationToken);
+                key.AsSpan().Fill((byte)'x');
+
+                if (attempt == 1)
+                {
+                    throw new InvalidOperationException("Retry the buffered deletion.");
+                }
+            },
+        };
+        using var host = BuildHost(topics, control, TimeSpan.FromMinutes(5));
+        var source = host.Services.GetRequiredService<MessageTracing>().Source;
+        var spans = new ConcurrentQueue<Activity>();
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (Equals(activity.GetTagItem("messaging.destination.name"), topics.Output))
+                {
+                    spans.Enqueue(activity);
+
+                    if (activity.OperationName == "send " + topics.Output)
+                    {
+                        sent.TrySetResult();
+                    }
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        await host.StartAsync(token);
+        await sent.Task.WaitAsync(token);
+        await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsNull();
+        await host.StopAsync(token);
+        await Assert.That(await CommittedAsync(topics.Input, 0, token)).IsEqualTo(1L);
+        await Assert.That(attempts).IsEqualTo(2);
+
+        var recorded = spans.ToArray();
+        await Assert.That(recorded.Select(span => span.OperationName)).IsEquivalentTo(
+            new[] { "create " + topics.Output, "create " + topics.Output, "send " + topics.Output }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(recorded[2].Links.Single().Context.SpanId).IsEqualTo(recorded[1].SpanId);
+
+        await using var reader = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(broker.Bootstrap)
+            .WithIsolationLevel(IsolationLevel.ReadCommitted).WithAutoOffsetReset(AutoOffsetReset.Earliest)
+            .WithOffsetCommitMode(OffsetCommitMode.Manual).WithPartitionEof(true).Build();
+        reader.Assign(new TopicPartition(topics.Output, 0));
+        await reader.InitializeAsync(token);
+        var keys = new List<string>();
+
+        await foreach (var record in reader.ConsumeAsync(token))
+        {
+            if (record.IsPartitionEof)
+            {
+                break;
+            }
+
+            await Assert.That(record.Value).IsNull();
+            keys.Add(Encoding.UTF8.GetString(record.Key!));
+        }
+
+        await Assert.That(keys).IsEquivalentTo(["customer-42"]);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Handler_sends_and_dead_letter_copies_commit_once_with_the_consumed_offsets(bool observe)
@@ -425,7 +503,7 @@ public class KafkaExactlyOnceTests(KafkaHeaderSnapshotBroker broker)
                     };
                     consumer.Failures(new()
                     {
-                        RetryDelays = [],
+                        RetryDelays = control.SendTombstone is null ? [] : [TimeSpan.Zero],
                         Jitter = 0,
                         DeadLetterEndpoint = missingDeadLetter ? topics.Input + ".missing" : topics.DeadLetter,
                         CopyTimeout = missingDeadLetter ? TimeSpan.FromSeconds(2) : new FailureOptions().CopyTimeout,
@@ -597,6 +675,11 @@ public sealed record ExactlyOnceOutput(int Number);
 
 public sealed class ExactlyOnceControl
 {
+    internal Func<ISender, CancellationToken, ValueTask>? SendTombstone
+    {
+        get; init;
+    }
+
     internal int? Poison
     {
         get; init;
@@ -625,6 +708,12 @@ public sealed class ExactlyOnceHandler(ExactlyOnceControl control, ISender sende
         if (message.Number == control.Poison)
         {
             throw new InvalidOperationException("poison record");
+        }
+
+        if (control.SendTombstone is { } send)
+        {
+            await send(sender, cancellationToken);
+            return;
         }
 
         control.BeforeSend?.Invoke(context);
