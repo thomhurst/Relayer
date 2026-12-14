@@ -83,6 +83,53 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Consumed_wait_matches_the_original_wire_contract_for_an_accepted_alias()
+    {
+        Probe? handled = null;
+        var services = new ServiceCollection();
+        services.AddSingleton(new ProbeControl
+        {
+            Handle = (message, _) =>
+            {
+                handled = message;
+                return default;
+            }
+        });
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.InMemory("first", transport =>
+            {
+                transport.Send<OtherProbe>("probes");
+                transport.Send<Probe>("probes");
+                transport.Consume("probes", consumer => consumer.Handler<ProbeHandler>().Accepts<Probe>("harness.other"));
+            });
+        });
+        services.AddRelayerHarness();
+
+        await using var fixture = new Fixture(services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true }));
+        await fixture.StartServices();
+        var legacyWait = fixture.Harness.WaitForConsumedAsync<OtherProbe>();
+        var currentWait = fixture.Harness.WaitForConsumedAsync<Probe>();
+
+        var legacy = new OtherProbe(1);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<ISender>().SendAsync(legacy);
+        }
+
+        await fixture.Idle();
+        await Assert.That(handled).IsEqualTo(new Probe(legacy.Value));
+        await Assert.That(await legacyWait.WaitAsync(s_limit)).IsEqualTo(legacy);
+        await Assert.That(currentWait.IsCompleted).IsFalse();
+
+        var current = new Probe(2);
+        await fixture.Send(current);
+        await Assert.That(await currentWait.WaitAsync(s_limit)).IsEqualTo(current);
+    }
+
+    [Test]
     public async Task Standalone_harness_requires_registration_for_typed_queries_and_waits_with_empty_history()
     {
         var harness = new RelayerHarness();
