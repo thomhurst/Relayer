@@ -2,6 +2,7 @@ using System.Buffers;
 using Microsoft.Extensions.Logging.Abstractions;
 using MySqlConnector;
 using Relayer.TestFixtures;
+using Relayer.Transports;
 
 namespace Relayer.Outbox.MySql.Tests;
 
@@ -35,13 +36,14 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             _source = _database.Source;
         }
 
-        public override OrderedWorker Worker(RecordingTransport transport)
+        public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
+            RelayerInstrumentation? instrumentation = null)
         {
             return new WorkerAdapter(
                         new(_source!, new()
                         {
                             Lanes = 1
-                        }, [transport], NullLogger<MySqlOrderedDispatcher>.Instance));
+                        }, [transport], NullLogger<MySqlOrderedDispatcher>.Instance, clock, instrumentation));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -50,8 +52,9 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             DurableOutboxHeaderCodec.Write(headers, [new("ce_id", new(id.ToString()))]);
             await using var command = _source!.CreateCommand("""
                 INSERT INTO relayer_outbox (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at)
-                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, @created, UTC_TIMESTAMP(6))
                 """);
+            command.Parameters.Add(new MySqlParameter("created", EnqueuedAt));
             command.Parameters.Add(new MySqlParameter("id", id.ToByteArray(bigEndian: true)));
             command.Parameters.Add(new MySqlParameter("lane", (object?)lane ?? DBNull.Value));
             command.Parameters.Add(new MySqlParameter("key", orderingKey));

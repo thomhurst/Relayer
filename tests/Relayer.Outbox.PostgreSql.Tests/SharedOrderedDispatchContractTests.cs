@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
 using Relayer.TestFixtures;
+using Relayer.Transports;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -37,13 +38,14 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             await PostgreSqlOutboxStoreTests.CreateSchema(_source);
         }
 
-        public override OrderedWorker Worker(RecordingTransport transport)
+        public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
+            RelayerInstrumentation? instrumentation = null)
         {
             return new WorkerAdapter(
                         new(_source!, new()
                         {
                             Lanes = 1
-                        }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance));
+                        }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock, instrumentation));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -52,8 +54,9 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             OutboxHeaderCodec.Write(headers, [new("ce_id", new(id.ToString()))]);
             await using var command = _source!.CreateCommand("""
                 INSERT INTO relayer_outbox (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at)
-                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, clock_timestamp(), clock_timestamp())
+                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, @created, clock_timestamp())
                 """);
+            command.Parameters.AddWithValue("created", EnqueuedAt);
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("lane", NpgsqlDbType.Integer, (object?)lane ?? DBNull.Value);
             command.Parameters.AddWithValue("key", orderingKey);
