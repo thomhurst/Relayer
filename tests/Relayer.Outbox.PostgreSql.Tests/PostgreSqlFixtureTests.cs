@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -134,8 +135,17 @@ public class PostgreSqlFixtureTests
         }, _ => throw new InvalidOperationException("Unexpected cleanup failure"));
         await Assert.ThrowsAsync<TimeoutException>(() => fixture.StartAsync());
         await fixture.DisposeAsync();
-        var nameIndex = Array.IndexOf(calls[0], "--name") + 1;
-        await Assert.That(calls[1]).IsEquivalentTo(new[] { "rm", "--force", "--volumes", calls[0][nameIndex] });
+
+        await Assert.That(calls.Count).IsEqualTo(2);
+        var run = calls[0];
+        await Assert.That(run[0]).IsEqualTo("run");
+        var nameIndex = Array.IndexOf(run, "--name") + 1;
+        await Assert.That(nameIndex).IsGreaterThan(0);
+        await Assert.That(nameIndex).IsLessThan(run.Length);
+        var name = run[nameIndex];
+        await Assert.That(string.IsNullOrWhiteSpace(name)).IsFalse();
+
+        await Assert.That(calls[1]).IsEquivalentTo(new[] { "rm", "--force", "--volumes", name }, CollectionOrdering.Matching);
     }
 
     [Test]
