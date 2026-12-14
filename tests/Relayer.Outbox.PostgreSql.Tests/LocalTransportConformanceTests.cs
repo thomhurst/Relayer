@@ -23,21 +23,8 @@ public class LocalTransportConformanceTests(PostgreSqlLocalSessionFixture server
     public async Task Shared_transport_contract(TransportConformanceCase scenario)
     {
         await using var database = server.CreateDatabase();
-        var suite = new TransportConformanceSuite<PostgreSqlLocalDelivery, PostgreSqlLocalMessageBinding>(async (tracing, _) =>
-        {
-            var fixture = new Fixture(tracing, database);
-
-            try
-            {
-                await fixture.Initialize();
-                return fixture;
-            }
-            catch
-            {
-                await fixture.DisposeAsync();
-                throw;
-            }
-        });
+        var suite = new TransportConformanceSuite<PostgreSqlLocalDelivery, PostgreSqlLocalMessageBinding>((tracing, _) =>
+            CreateFixture(tracing, database));
         var result = await suite.RunAsync(scenario);
         await Assert.That(result.Skipped).IsEqualTo(scenario is TransportConformanceCase.Retry or TransportConformanceCase.DeadLetter
             or TransportConformanceCase.Delay or TransportConformanceCase.RedeliveryDelay);
@@ -47,6 +34,23 @@ public class LocalTransportConformanceTests(PostgreSqlLocalSessionFixture server
             // The suite has drained the workers, so the recovered delivery must be durably settled.
             await using var source = NpgsqlDataSource.Create(database.ConnectionString);
             await Assert.That(await LocalTransportTests.Count(source, "relayer_outbox")).IsEqualTo(0L);
+        }
+    }
+
+    internal static async ValueTask<ITransportConformanceFixture<PostgreSqlLocalDelivery>> CreateFixture(
+        MessageTracing tracing, PostgreSqlLocalSessionFixture.Database database, Func<string, NpgsqlDataSource>? createSource = null)
+    {
+        var fixture = new Fixture(tracing, database);
+
+        try
+        {
+            await fixture.Initialize(createSource);
+            return fixture;
+        }
+        catch
+        {
+            await fixture.DisposeAsync();
+            throw;
         }
     }
 
@@ -84,10 +88,10 @@ public class LocalTransportConformanceTests(PostgreSqlLocalSessionFixture server
             get;
         } = new();
 
-        public async Task Initialize()
+        public async Task Initialize(Func<string, NpgsqlDataSource>? createSource = null)
         {
             await _database.StartAsync();
-            _source = NpgsqlDataSource.Create(_database.ConnectionString);
+            _source = createSource?.Invoke(_database.ConnectionString) ?? NpgsqlDataSource.Create(_database.ConnectionString);
             await PostgreSqlOutboxStoreTests.CreateSchema(_source);
             _local = new("local", _source, new()
             {

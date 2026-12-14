@@ -662,7 +662,7 @@ public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
     }
 
     // Returns the database clock before and after the attempt; any failure is recorded between the two.
-    private static async Task<(DateTime Start, DateTime End)> Attempt(PostgreSqlOrderedDispatcher? ordered, NpgsqlDataSource source, ITransport transport, ServiceProvider provider)
+    internal static async Task<(DateTime Start, DateTime End)> Attempt(PostgreSqlOrderedDispatcher? ordered, NpgsqlDataSource source, ITransport transport, ServiceProvider provider)
     {
         // Make a delayed row due; the delay itself is asserted from the row before this runs.
         await using (var due = source.CreateCommand("UPDATE relayer_outbox SET deliver_at = NULL"))
