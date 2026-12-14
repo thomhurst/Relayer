@@ -62,7 +62,7 @@ dotnet test -c Release --project tests/Relayer.Tests --treenode-filter "/*/*/Cla
 dotnet run -c Release --project benchmarks/Relayer.Benchmarks -- --filter "*ClassName*"
 ```
 
-- Run the narrowest tests that cover your change, never the whole suite. The full suite and the benchmarks are slow, and CI runs every test on each ready PR; that run is the validation for everything outside your change.
+- Run the narrowest tests that cover your change, never the whole suite. Ready PRs use [TUnit Impact](website/docs/contributing/testing.md#inspect-affected-tests) to select affected projects. Keep runtime links in `tunit.impact.json` current. Main runs the full suite.
   - Pick the test project that owns the code you touched (`--project tests/<Project>`) and filter to the classes you added or changed and those that exercise the changed code. Run a whole test project only when the change is broad within it, such as a shared fixture, a base class or the pipeline core.
   - Do not run a bare `dotnet test -c Release` locally. Do not rerun tests when nothing they cover has changed since the last pass (docs, comments, PR text, review replies, a rebase without conflicts in the code under test).
   - A fix for a review finding or a CI failure reruns the tests for that fix only.

@@ -13,6 +13,15 @@ FILTER = Path(".artifacts/impact.slnf")
 HOST = "tests/Relayer.Architecture.Tests/bin/Release/{framework}/Relayer.Architecture.Tests.dll"
 
 
+# Default new suites to the pinned Docker daemon until their requirements are known.
+IN_MEMORY = {
+    "Relayer.Architecture.Tests", "Relayer.AspNetCore.Tests", "Relayer.Conformance.Tests",
+    "Relayer.Kafka.Serialization.Avro.Tests", "Relayer.Sagas.Tests", "Relayer.Serialization.MessagePack.Tests",
+    "Relayer.Serialization.Protobuf.Tests", "Relayer.SourceGenerators.Tests", "Relayer.Testing.Tests",
+    "Relayer.Tracing.Tests",
+}
+
+
 def selected_projects(plan, solution):
     # Impact --solution also emits benchmark projects outside Relayer.slnx
     # (thomhurst/TUnit#8048). Only pass runnable solution hosts to MTP.
@@ -23,6 +32,8 @@ def selected_projects(plan, solution):
         if entry["version"] != 1 or entry["confidence"] == "fallback":
             raise ValueError(entry["reason"])
         project = entry["project"]
+        if not isinstance(project, str) or not isinstance(entry["buildOnly"], bool):
+            raise ValueError("Malformed Impact entry")
         if project not in solution:
             if entry["isTest"] or not project.startswith("benchmarks/"):
                 raise ValueError(f"Unexpected project outside solution: {project}")
@@ -64,6 +75,7 @@ def write_plan(selected, output, target=FILTER):
 
     flags = {
         "tests": full or bool(tests),
+        "docker": needs("Relayer.GooglePubSub.AotSmoke") or any(Path(p).stem not in IN_MEMORY for p in tests),
         "aot": needs("Relayer.AotSmoke"),
         "http": needs("Relayer.AspNetCore.AotSmoke"),
         "pubsub": needs("Relayer.GooglePubSub.AotSmoke"),

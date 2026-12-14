@@ -124,13 +124,13 @@ jobs:
       # This job owns its ephemeral runner. Prepare before starting the pinned
       # daemon so Docker reads the reserved range, including for Ryuk's port.
       - name: Separate Docker publications from outbound ports
-        if: steps.plan.outputs.tests == 'true' || steps.plan.outputs.pubsub == 'true'
+        if: steps.plan.outputs.docker == 'true'
         run: sudo bash scripts/Prepare-ContainerTests.sh
 
       # 28.0.4 misses conflicts between loopback PostgreSQL publications and
       # wildcard Testcontainers publications. 28.5.1 fixes that bookkeeping.
       - name: Set up Docker for container tests
-        if: steps.plan.outputs.tests == 'true' || steps.plan.outputs.pubsub == 'true'
+        if: steps.plan.outputs.docker == 'true'
         uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5
         with:
           version: v29.10.2
@@ -139,7 +139,7 @@ jobs:
           daemon-config: '{"userland-proxy": false}'
 
       - name: Verify mixed-address port allocation and forwarding
-        if: steps.plan.outputs.tests == 'true' || steps.plan.outputs.pubsub == 'true'
+        if: steps.plan.outputs.docker == 'true'
         run: bash scripts/Test-ContainerPortAllocation.sh
 
       - name: Test
@@ -170,17 +170,19 @@ jobs:
           if [[ '${{ steps.plan.outputs.proxy }}' == true ]]; then pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa; fi
 
           mkdir -p .artifacts/ci-test-failure .artifacts/docker-teardown
-          bash scripts/Watch-DockerTeardown.sh .artifacts/docker-teardown &
-          watcher=$!
-          stop_watcher() {
-            kill "$watcher" 2>/dev/null || true
-            if ! wait "$watcher"; then
-              echo "::warning::Docker teardown watcher failed"
-            fi
-          }
-          trap stop_watcher EXIT
-          # Floci creates its Artemis sidecar on the same daemon that owns the fixture network.
-          export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${DOCKER_HOST#unix://}"
+          if [[ '${{ steps.plan.outputs.docker }}' == true ]]; then
+            bash scripts/Watch-DockerTeardown.sh .artifacts/docker-teardown &
+            watcher=$!
+            stop_watcher() {
+              kill "$watcher" 2>/dev/null || true
+              if ! wait "$watcher"; then
+                echo "::warning::Docker teardown watcher failed"
+              fi
+            }
+            trap stop_watcher EXIT
+            # Floci creates its Artemis sidecar on the same daemon that owns the fixture network.
+            export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${DOCKER_HOST#unix://}"
+          fi
           # Bash pipefail preserves the test exit code; tee retains the original parallel run.
           dotnet test --solution "${{ steps.plan.outputs.solution }}" --no-build --minimum-expected-tests 1 -c Release -f ${{ matrix.framework }} 2>&1 | tee .artifacts/ci-test-failure/tests.log
 
