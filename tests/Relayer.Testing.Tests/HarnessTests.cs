@@ -777,10 +777,10 @@ public class HarnessTests
     }
 
     [Test]
-    public async Task Harness_dead_letter_snapshot_owns_byte_valued_error_headers()
+    public async Task Harness_dead_letter_snapshot_preserves_text_and_owns_binary_error_headers()
     {
         byte[] errorBytes = [0xFF, 0x00, 0x80];
-        KeyValuePair<string, WireString>[] errorHeaders = [new("error", new(errorBytes))];
+        KeyValuePair<string, WireString>[] errorHeaders = [new("error", new(errorBytes)), new("reason", new("café"))];
         await using var fixture = await Fixture.Start(new()
         {
             Handle = (_, context) =>
@@ -796,7 +796,12 @@ public class HarnessTests
         Array.Clear(errorBytes);
         Array.Clear(errorHeaders);
 
-        var error = fixture.Harness.DeadLettered.Single().Error.Headers.Span[0];
+        var headers = fixture.Harness.DeadLettered.Single().Error.Headers;
+        await Assert.That(headers.Length).IsEqualTo(2);
+        await Assert.That(headers.Span[1].Key).IsEqualTo("reason");
+        await Assert.That(headers.Span[1].Value.Text).IsEqualTo("café");
+
+        var error = headers.Span[0];
         await Assert.That(error.Key).IsEqualTo("error");
         await Assert.That(error.Value.Text).IsNull();
         await Assert.That(error.Value.Utf8.Span.SequenceEqual(new byte[] { 0xFF, 0x00, 0x80 })).IsTrue();
