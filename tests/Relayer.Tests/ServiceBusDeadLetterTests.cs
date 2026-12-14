@@ -116,7 +116,14 @@ public sealed class ServiceBusDeadLetterTests
     public async Task Filtered_redrive_sends_before_complete_and_preserves_native_properties()
     {
         var client = new Client();
-        client.Receiver.Messages = [Message("skip", 1), Message("copy", 2)];
+        var ttl = TimeSpan.FromMinutes(15);
+        var copy = Message("copy", 2);
+        var original = copy.GetRawAmqpMessage();
+        original.Header.TimeToLive = ttl;
+        original.Properties.CreationTime = DateTimeOffset.UnixEpoch;
+        original.Properties.AbsoluteExpiryTime = DateTimeOffset.UnixEpoch + ttl;
+        client.Receiver.Messages = [Message("skip", 1), copy];
+
         var count = await Manager(client).RedriveAsync("orders", m => m.MessageId == "copy", 2);
         await Assert.That(count).IsEqualTo(1);
         await Assert.That(client.Events.SequenceEqual(new[] { "abandon:skip", "send:copy", "complete:copy" })).IsTrue();
@@ -125,7 +132,10 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(sent.SessionId).IsEqualTo("session");
         await Assert.That(sent.CorrelationId).IsEqualTo("correlation");
         await Assert.That(sent.ApplicationProperties["traceparent"]).IsEqualTo("creation");
-        await Assert.That(sent.GetRawAmqpMessage().Properties.AbsoluteExpiryTime).IsNull();
+        await Assert.That(sent.TimeToLive).IsEqualTo(ttl);
+        var properties = sent.GetRawAmqpMessage().Properties;
+        await Assert.That(properties.CreationTime).IsNull();
+        await Assert.That(properties.AbsoluteExpiryTime).IsNull();
     }
 
     [Test]
@@ -281,12 +291,9 @@ public sealed class ServiceBusDeadLetterTests
 
     private static ServiceBusReceivedMessage Message(string id, long sequence)
     {
-        var message = ServiceBusModelFactory.ServiceBusReceivedMessage(
+        return ServiceBusModelFactory.ServiceBusReceivedMessage(
             body: new BinaryData(new byte[] { 1, 2 }), messageId: id, sessionId: "session", correlationId: "correlation",
             properties: new Dictionary<string, object> { ["traceparent"] = "creation" }, sequenceNumber: sequence);
-        message.GetRawAmqpMessage().Properties.AbsoluteExpiryTime = DateTimeOffset.UnixEpoch;
-        message.GetRawAmqpMessage().Properties.CreationTime = DateTimeOffset.UnixEpoch;
-        return message;
     }
 
     private sealed class Client : ServiceBusClient
