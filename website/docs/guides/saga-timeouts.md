@@ -167,3 +167,81 @@ For cancellation or rescheduling, change the wait identity in the same consumer 
 other state changes. This logically invalidates the previous timeout without racing a physical
 scheduler cancellation. Do not delete outbox rows or add an application timer, second inbox or
 retry loop. See [sending](sending.md) for the existing scheduling and transaction requirements.
+
+## Inspect a wait from Aspire
+
+The [order inspection sample](https://github.com/thomhurst/Relayer/tree/main/samples/SagaInspection)
+adds an optional read-only page to the application that owns the saga. It uses the same preview
+packages and PostgreSQL row as the handlers. The stock Aspire sample has no saga database or
+user authentication, so it leaves this page disabled.
+
+### Record the wait
+
+Copy the sample into your authenticated ASP.NET Core application. Merge its `OrderState`
+fields into the existing entity and apply an EF migration. Omit the illustrative `Customer`
+field. Use a globally unique order ID and a trusted, canonical tenant key. Scope **all** handler
+loads to that tenant as well as the order ID. Set `Tenant` from the trusted tenant context
+on creation. Backfill existing tenant keys before enabling inspection.
+
+In `BeginOrderWait`, persist the same deadline you give to `DeliverAt`, before calling the sender:
+
+```csharp
+state.DueAt = due;
+state.TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString();
+```
+
+Replace both values when replacing a wait. On a matching expiry or successful reply,
+clear `WaitId` and `DueAt` and update `TraceId` from the current activity in that transition.
+Increment `TimeoutCount` only on expiry. Complete the saga on reply. Keep these changes in
+the existing consumer transaction. A rollback leaves the previous committed snapshot visible.
+The sample assumes one active wait and a retained completion row. Adapt its
+[declared diagram](saga-diagrams.md) and step selection if your process differs.
+
+### Add the resource link
+
+Use the application's existing authentication and authorization middleware. Configure a
+trusted identity provider to issue the `SagaInspector` role and exactly one nonempty
+`tenant` claim. Use case-sensitive tenant keys in PostgreSQL. The page accepts only an
+order ID for lookup. A missing order and another tenant's order both return 404.
+Keep the resource private and use HTTPS.
+
+In the AppHost, opt in on the existing HTTPS orders resource:
+
+```csharp
+if (builder.Configuration["InspectSagas"] == "true")
+{
+    orders.WithEnvironment("InspectSagas", "true")
+          .WithUrl("/sagas", "Inspect order saga");
+}
+```
+
+In the orders API, import `SagaInspection` and map the page before `app.Run()`:
+
+```csharp
+if (app.Configuration["InspectSagas"] == "true")
+{
+    var origin = app.Configuration["TraceDashboardOrigin"];
+    app.MapOrderInspection<OrdersDbContext>(origin is null ? null : new Uri(origin));
+}
+```
+
+Set `TraceDashboardOrigin` in the API to the trusted Aspire dashboard HTTPS origin
+(for example, `https://localhost:17123`). Never include the dashboard login token.
+Without an origin, copy the trace ID into Aspire. Dashboard access requires its own sign-in.
+Avoid logging lookup query strings if correlation IDs are sensitive.
+
+### Read the result
+
+From **Resources**, open **Inspect order saga** on the orders resource, sign in and
+enter the order GUID from the consumer's correlated logs. Compare the committed instance
+with the separate Mermaid declaration. A declared edge alone says nothing about execution.
+
+- **Waiting** shows the active wait ID and UTC deadline. **Overdue** means the API clock
+  has reached that deadline while the wait remains active. Check dispatch and consumer
+  traces before inferring failure.
+- **Timed out** requires a committed expiry with no active wait. A replacement wait takes
+  precedence over past expirations. **Completed** hides any stale wait fields.
+- **Unknown** means the row establishes none of these steps. An absent deadline or trace
+  is unavailable. The page cannot reconstruct discarded outbox rows, failed attempts,
+  or unsampled or expired traces. Follow the last committed trace and check subsequent
+  failures in [Aspire](aspire.md).
