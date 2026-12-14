@@ -66,6 +66,14 @@ Check `capture.Result.SkipReason` for unavailable redelivery, dead-lettering or 
 
 For a broker adapter, configure native subscriptions independently in the fixture and capture SDK observations separately. Filter by the test's unique resource, scope or trace so parallel fixtures cannot contribute. Compare the two captures for each supported combination. Assert split request counts and shared commits at their native boundaries. Document client exclusions alongside the [ownership table](../guides/telemetry.md#signal-ownership). [Adapter coverage](https://github.com/thomhurst/Relayer/issues/2122) is tracked per client.
 
+### NATS JetStream telemetry
+
+The NATS tests use the shared JetStream server. They switch native tracing and metrics independently of Relayer tracing and metrics. For each isolated subject, NATS.Net reports a request and its child publish. A rejected stream precondition still receives a reply. Relayer marks the send as failed when it checks the acknowledgement. A three-message batch has one Relayer send span with three creation links and three individually timed publications.
+
+The hosted durable consumer retries a handler in process and copies a poison message to a dead-letter subject before confirmed ACK. The tests check the stored W3C headers, the durable ACK floor and the process and settlement spans. These cases exercise the production failure pipeline because JetStream has no portable retry or dead-letter operation with updated headers.
+
+The native meter selection includes bytes, active subscriptions and reconnects. The test expects a stable connection. Byte and subscription measurements have no subject tag and include protocol traffic, so the test checks their units and deltas within the originating execution context. It excludes worker callbacks that suppress context flow, inbox and management spans, and native messaging counters and durations from application counts. Allocation checks run in separate fixtures.
+
 ### Amazon SQS and SNS telemetry
 
 The AWS tests use the shared Floci instance and a separate SDK `TelemetryProvider` per client. They switch SDK tracing and metrics independently of Relayer sampling and metrics. The provider observes SDK client spans and measurements before export. It excludes internal spans, credential lookup, topology calls and variable empty long polls from exact call counts. The SDK reports call exceptions through `RecordException`. It records `client.call.attempt_duration` for every HTTP attempt and increments `client.call.attempts` only for retries.
