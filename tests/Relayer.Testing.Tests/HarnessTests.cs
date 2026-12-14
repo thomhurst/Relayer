@@ -2366,19 +2366,22 @@ public class HarnessTests
             }
         };
         await using var fixture = await Fixture.Start(control, serializerMarker: 11);
-        var predicateCalled = false;
-        var consumed = fixture.Harness.WaitForConsumedAsync<Probe>(_ =>
-        {
-            predicateCalled = true;
-            return true;
-        });
+        var firstCalled = false;
+        var secondCalled = false;
+        var first = fixture.Harness.WaitForConsumedAsync<Probe>(_ => firstCalled = true);
+        var second = fixture.Harness.WaitForConsumedAsync<Probe>(_ => secondCalled = true);
 
-        await fixture.Send(new Probe(1));
+        var sent = new Probe(1);
+        await fixture.Send(sent);
         await fixture.Idle();
 
-        var thrown = await Assert.That(async () => await consumed.WaitAsync(s_limit)).Throws<InvalidOperationException>();
+        var both = Task.WhenAll(first, second);
+        var thrown = await Assert.That(async () => await both.WaitAsync(s_limit)).Throws<InvalidOperationException>();
         await Assert.That(thrown).IsSameReferenceAs(error);
-        await Assert.That(predicateCalled).IsFalse();
+        var successful = first.IsFaulted ? second : first;
+        await Assert.That(await successful).IsEqualTo(sent);
+        await Assert.That(firstCalled).IsEqualTo(first.IsCompletedSuccessfully);
+        await Assert.That(secondCalled).IsEqualTo(second.IsCompletedSuccessfully);
         await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
         await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
         await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(0);
