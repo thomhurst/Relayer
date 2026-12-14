@@ -2069,6 +2069,55 @@ public class HarnessTests
         }
     }
 
+    [Test]
+    public async Task Consumed_history_preserves_the_original_version_and_value_after_an_upcast()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ProbeV2Handler>();
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.Infrastructure().Upcasters.Add(new ProbeUpgrade());
+            builder.InMemory("first", transport =>
+            {
+                transport.Send<Probe>("probes");
+                transport.Send<ProbeV2>("probes");
+                transport.Consume("probes", consumer => consumer.Handler<ProbeV2Handler>());
+            });
+        });
+        services.AddRelayerHarness();
+
+        await using var fixture = new Fixture(services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true }));
+        await fixture.StartServices();
+        var original = new Probe(1);
+        await fixture.Send(original);
+        await fixture.Idle();
+
+        var handler = fixture.Provider.GetRequiredService<ProbeV2Handler>();
+        await Assert.That(handler.Handled).IsEqualTo(new ProbeV2(2));
+        var recorded = await fixture.Harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit);
+        await Assert.That(recorded).IsEqualTo(original);
+
+        var waiting = fixture.Harness.WaitForConsumedAsync<ProbeV2>();
+        await Assert.That(waiting.IsCompleted).IsFalse();
+        var current = new ProbeV2(3);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<ISender>().SendAsync(current);
+        }
+
+        await Assert.That(await waiting.WaitAsync(s_limit)).IsEqualTo(current);
+    }
+
+    private sealed class ProbeUpgrade : IUpcaster<Probe, ProbeV2>
+    {
+        public ProbeV2 Upcast(Probe message)
+        {
+            return new ProbeV2(message.Value + 1);
+        }
+    }
+
     private sealed class Fixture(ServiceProvider provider) : IAsyncDisposable
     {
         internal ServiceProvider Provider => provider;
@@ -2327,6 +2376,23 @@ public class HarnessTests
 
 [Message("harness.probe")]
 public sealed record Probe(int Value);
+
+[Message("harness.probe", Version = 2)]
+public sealed record ProbeV2(int Value);
+
+public sealed class ProbeV2Handler : IHandler<ProbeV2>
+{
+    public ProbeV2? Handled
+    {
+        get; private set;
+    }
+
+    public ValueTask HandleAsync(ProbeV2 message, MessageContext context, CancellationToken cancellationToken)
+    {
+        Handled = message;
+        return default;
+    }
+}
 
 [Message("harness.other")]
 public sealed record OtherProbe(int Value);
