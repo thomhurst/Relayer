@@ -22,9 +22,9 @@ IN_MEMORY = {
 }
 
 
-def selected_projects(plan, solution):
-    # Impact --solution also emits benchmark projects outside Relayer.slnx
-    # (thomhurst/TUnit#8048). Only pass runnable solution hosts to MTP.
+def selected_projects(plan, solution, framework):
+    # The list includes non-test projects for AOT routing. MTP needs only
+    # runnable test projects for this framework from the same evaluation.
     selected = set()
     if not isinstance(plan, list):
         raise ValueError("Expected an Impact project list")
@@ -41,7 +41,10 @@ def selected_projects(plan, solution):
         if entry["isTest"] != project.endswith(".Tests.csproj"):
             raise ValueError(f"Unexpected test classification: {project}")
         # The full Release build already covered build-only entries.
-        if not entry["buildOnly"]:
+        targets = entry["targetFrameworks"]
+        if not isinstance(targets, list) or not targets or not set(targets) <= {"*", "net10.0", "net11.0"}:
+            raise ValueError(f"Unexpected target frameworks for {project}")
+        if not entry["buildOnly"] and ("*" in targets or framework in targets):
             selected.add(project)
     return selected
 
@@ -55,7 +58,7 @@ def plan_for_pull_request(base, framework):
             check=True, stdout=subprocess.PIPE, text=True, timeout=180,
         )
         solution = {node.attrib["Path"] for node in ET.parse(SOLUTION).iter("Project")}
-        return selected_projects(json.loads(result.stdout), solution)
+        return selected_projects(json.loads(result.stdout), solution, framework)
     except (subprocess.SubprocessError, ValueError, TypeError, KeyError) as error:
         print(f"::warning::Running the full suite because Impact could not narrow the plan ({error})")
         return None

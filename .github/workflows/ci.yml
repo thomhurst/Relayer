@@ -114,6 +114,10 @@ jobs:
       - name: Build
         run: dotnet build --no-restore -c Release
 
+      - name: Verify Impact routing
+        if: matrix.framework == 'net11.0'
+        run: python3 -m unittest discover -s .github/scripts -p test_impact_plan.py
+
       # Compare the tested merge commit to its exact base. Main, dispatches and forks run in full.
       - name: Select tests and Native AOT smokes with TUnit Impact
         id: plan

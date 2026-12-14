@@ -4,20 +4,8 @@
   "ignore": ["docs/**", "website/**", ".agents/**", "**/*.md"],
   "discoverServices": true,
   "components": {
-    "api": {
-      "projects": ["samples/RelayerSample.Api/RelayerSample.Api.csproj"],
-      "dependsOn": ["kafka", "outbox", "servicebus"]
-    },
-    "dispatcher": {
-      "projects": ["samples/RelayerSample.Api/RelayerSample.Api.csproj"],
-      "dependsOn": ["api", "outbox", "servicebus"]
-    },
-    "billing": {
-      "projects": ["samples/RelayerSample.Api/RelayerSample.Api.csproj"],
-      "dependsOn": ["servicebus"]
-    },
     "aspire-orders": {
-      "dependsOn": ["api", "dispatcher", "billing"],
+      "dependsOn": ["api", "dispatcher", "billing", "servicebus"],
       "projects": ["samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj"],
       "files": ["samples/RelayerSample.AppHost/aspire.config.json", "samples/RelayerSample.Api/wwwroot/**"],
       "tests": ["tests/Relayer.Aspire.Tests/Relayer.Aspire.Tests.csproj"]

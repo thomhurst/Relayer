@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def entry(project, **changes):
     return dict({
         "version": 1, "project": project, "confidence": "high", "reason": "input",
-        "isTest": project.endswith(".Tests.csproj"), "buildOnly": False,
+        "isTest": project.endswith(".Tests.csproj"), "buildOnly": False, "targetFrameworks": ["*"],
     }, **changes)
 
 
@@ -41,7 +41,7 @@ class ImpactPlanTests(unittest.TestCase):
     def test_empty_and_build_only_plans_skip_all_execution(self):
         project = "Example.Tests.csproj"
         for plan in ([], [entry(project, buildOnly=True)]):
-            flags, projects = self.render(impact_plan.selected_projects(plan, {project}))
+            flags, projects = self.render(impact_plan.selected_projects(plan, {project}, "net11.0"))
             self.assertEqual([], projects)
             self.assertNotIn("true", flags.values())
 
@@ -55,9 +55,20 @@ class ImpactPlanTests(unittest.TestCase):
         unit = "tests/Relayer.Sagas.Tests/Relayer.Sagas.Tests.csproj"
         smoke = "tests/Relayer.AotSmoke/Relayer.AotSmoke.csproj"
         plan = [entry(unit), entry(smoke), entry("benchmarks/Extra.csproj")]
-        flags, projects = self.render(impact_plan.selected_projects(plan, {unit, smoke}))
+        flags, projects = self.render(impact_plan.selected_projects(plan, {unit, smoke}, "net11.0"))
         self.assertEqual([unit], projects)
         self.assertEqual({"tests", "aot"}, {k for k, v in flags.items() if v == "true"})
+
+    def test_framework_specific_package_changes_only_start_the_affected_leg(self):
+        tests = "tests/Relayer.Kafka.Tests/Relayer.Kafka.Tests.csproj"
+        smoke = "tests/Relayer.AotSmoke/Relayer.AotSmoke.csproj"
+        rows = [entry(tests, targetFrameworks=["net10.0"]), entry(smoke)]
+        for framework, jobs in [("net10.0", {"tests", "docker", "kafka", "aot"}), ("net11.0", {"aot"})]:
+            flags, _ = self.render(impact_plan.selected_projects(rows, {tests, smoke}, framework))
+            self.assertEqual({key for key, value in flags.items() if value == "true"}, jobs)
+        for bad in ([], "net10.0", ["net12.0"]):
+            with self.assertRaises(ValueError):
+                impact_plan.selected_projects([entry(tests, targetFrameworks=bad)], {tests}, "net10.0")
 
     def test_postgres_needs_kafka_and_pubsub_smoke_needs_docker_without_mtp(self):
         for project, expected in (

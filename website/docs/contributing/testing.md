@@ -49,7 +49,8 @@ creates uniquely, for example with `TestContext.Current!.Isolation`. Do not add
 
 Ready pull requests from this repository use [TUnit Impact](https://tunit.dev/docs/execution/impact)
 to select whole test projects and Native AOT smoke applications on both target frameworks.
-CI still builds the solution and checks the packages. Main, manual runs and fork PRs run
+For a package change scoped to one framework, only the matching leg runs the
+affected tests and smokes. A wildcard keeps both legs. CI still builds the solution and checks the packages. Main, manual runs and fork PRs run
 the full suite. An empty plan skips test execution. An unknown input, an unavailable
 base or a failed plan falls back to the full suite. Invalid configuration fails validation.
 
@@ -75,7 +76,8 @@ The architecture project declares the source files it scans as MSBuild `Reposito
 items. Add similar items for files a test reads directly. Declare runtime dependencies
 in `tunit.impact.json` when a process, service or resource connects projects outside
 the build graph. The Aspire sample runs API, dispatcher and billing roles from one
-project through a local helper, so their dependencies are explicit. Inspect the
+project. Impact discovers the three literal calls to the local helper. The shared
+Service Bus dependency is explicit because the sample wires it in a loop. Inspect the
 result with `dotnet "$host" impact --action graph --configuration Release`.
 
 CI uses conservative project selection because direct call analysis can miss runtime
