@@ -1379,6 +1379,38 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Idle_wait_stays_pending_when_an_earlier_scheduled_message_arrives_first()
+    {
+        var clock = new Relayer.Tests.InMemoryTestClock();
+        await using var fixture = await Fixture.Start(clock: clock);
+        using var scope = fixture.Provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        var harness = fixture.Harness;
+        var now = clock.GetUtcNow();
+
+        await sender.SendAsync(new Probe(60), options => options.DeliverAt = now.AddHours(1));
+        await clock.NextTimer();
+        var idle = harness.WaitForIdleAsync();
+
+        await sender.SendAsync(new Probe(1), options => options.DeliverAt = now.AddMinutes(1));
+        await clock.NextTimer();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var first = await harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit);
+        await Assert.That(first.Value).IsEqualTo(1);
+        await clock.NextTimer();
+        await Assert.That(idle.IsCompleted).IsFalse();
+        await Assert.That(() => harness.Reset()).Throws<InvalidOperationException>();
+
+        clock.Advance(TimeSpan.FromMinutes(59));
+        await idle.WaitAsync(s_limit);
+        var consumed = harness.GetConsumed<Probe>();
+        await Assert.That(consumed.Count).IsEqualTo(2);
+        await Assert.That(consumed[0].Value).IsEqualTo(1);
+        await Assert.That(consumed[1].Value).IsEqualTo(60);
+        harness.Reset();
+    }
+
+    [Test]
     public async Task Delayed_native_message_keeps_harness_busy()
     {
         var clock = new Relayer.Tests.InMemoryTestClock();
