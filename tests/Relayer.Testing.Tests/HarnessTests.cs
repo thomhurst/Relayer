@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -1851,11 +1852,12 @@ public class HarnessTests
     }
 
     [Test]
-    [Arguments(true, false)]
-    [Arguments(false, false)]
-    [Arguments(false, true)]
+    [Arguments(1, false)]
+    [Arguments(2, false)]
+    [Arguments(3, false)]
+    [Arguments(2, true)]
     public async Task Wait_for_consumed_checks_history_before_deliveries_recorded_during_the_scan(
-        bool historyMatches, bool cancelDuringHistory)
+        int firstMatch, bool cancelDuringHistory)
     {
         await using var fixture = await Fixture.Start();
         await fixture.Send(new Probe(1));
@@ -1864,23 +1866,22 @@ public class HarnessTests
         var entered = Signal();
         using var release = new ManualResetEventSlim();
         using var cancellation = new CancellationTokenSource(s_limit);
-        int liveCalls = 0;
+        var calls = new ConcurrentQueue<int>();
         var wait = Task.Run(() => fixture.Harness.WaitForConsumedAsync<Probe>(message =>
         {
-            if (message.Value != 1)
+            calls.Enqueue(message.Value);
+
+            if (message.Value == 1)
             {
-                Interlocked.Increment(ref liveCalls);
-                return true;
+                entered.SetResult();
+
+                if (!release.Wait(s_limit))
+                {
+                    throw new TimeoutException("The historical predicate was not released.");
+                }
             }
 
-            entered.SetResult();
-
-            if (!release.Wait(s_limit))
-            {
-                throw new TimeoutException("The historical predicate was not released.");
-            }
-
-            return historyMatches;
+            return message.Value >= firstMatch;
         }, cancellation.Token));
 
         int callsDuringHistory;
@@ -1889,9 +1890,10 @@ public class HarnessTests
         {
             await entered.Task.WaitAsync(s_limit);
             await fixture.Send(new Probe(2));
+            await fixture.Idle();
             await fixture.Send(new Probe(3));
             await fixture.Idle();
-            callsDuringHistory = Volatile.Read(ref liveCalls);
+            callsDuringHistory = calls.Count;
 
             if (cancelDuringHistory)
             {
@@ -1909,11 +1911,11 @@ public class HarnessTests
         }
         else
         {
-            await Assert.That((await wait.WaitAsync(s_limit)).Value).IsEqualTo(historyMatches ? 1 : 2);
+            await Assert.That((await wait.WaitAsync(s_limit)).Value).IsEqualTo(firstMatch);
         }
 
-        await Assert.That(callsDuringHistory).IsEqualTo(0);
-        await Assert.That(Volatile.Read(ref liveCalls)).IsEqualTo(historyMatches || cancelDuringHistory ? 0 : 1);
+        await Assert.That(callsDuringHistory).IsEqualTo(1);
+        await Assert.That(calls.SequenceEqual(Enumerable.Range(1, cancelDuringHistory ? 1 : firstMatch))).IsTrue();
     }
 
     [Test]
@@ -2388,7 +2390,7 @@ public class HarnessTests
 
     private sealed class FailureLogger : ILoggerFactory, ILogger
     {
-        internal System.Collections.Concurrent.ConcurrentQueue<Exception> Errors
+        internal ConcurrentQueue<Exception> Errors
         {
             get;
         } = new();
