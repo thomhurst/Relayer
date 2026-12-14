@@ -8,6 +8,45 @@ namespace Relayer.Tests;
 public class HandlerDispatchTests
 {
     [Test]
+    public async Task Direct_batch_iteration_preserves_delivery_order_and_contexts_on_each_pass()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var first = new TestContext(provider);
+        var second = new TestContext(provider);
+        var batch = new Batch<int>([new(42, first), new(7, second)]);
+
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var deliveries = new List<BatchItem<int>>();
+
+            foreach (var item in batch)
+            {
+                deliveries.Add(item);
+            }
+
+            await Assert.That(deliveries.Count).IsEqualTo(2);
+            await Assert.That(deliveries[0].Message).IsEqualTo(42);
+            await Assert.That(deliveries[0].Context).IsSameReferenceAs(first);
+            await Assert.That(deliveries[1].Message).IsEqualTo(7);
+            await Assert.That(deliveries[1].Context).IsSameReferenceAs(second);
+        }
+    }
+
+    [Test]
+    public async Task Direct_iteration_of_an_empty_batch_yields_no_items()
+    {
+        var batch = new Batch<int>([]);
+        var count = 0;
+
+        foreach (var _ in batch)
+        {
+            count++;
+        }
+
+        await Assert.That(count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Consumer_only_registration_supports_single_batch_and_closed_generic_dispatch()
     {
         var services = new ServiceCollection();
