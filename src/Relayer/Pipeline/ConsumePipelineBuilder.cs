@@ -19,11 +19,24 @@ public sealed class ConsumePipelineBuilder
     private readonly List<HandlerDescriptor> _handlers = [];
     private readonly List<IConsumeMiddleware> _middleware = [];
     private readonly List<ConsumerMessageAlias> _accepted = [];
+    private RawMessageMapping? _raw;
     private bool _built;
     private EndpointTelemetry? _telemetry;
     private ConsumeDelegate? _settlement;
     private Action<Disposition>? _validateSettlementRequest;
     private ConsumeTracing? _tracing;
+
+    internal void MapRaw<TMessage>(string? header = null, string? value = null)
+    {
+        EnsureMutable();
+
+        if (!_messages.TryGetMessageType(typeof(TMessage), out var identity))
+        {
+            throw new InvalidOperationException($"Register a stable wire identity for '{typeof(TMessage)}' before mapping raw messages.");
+        }
+
+        (_raw ??= new(header)).Add(header, value, identity);
+    }
 
     /// <summary>Builds a homogeneous batch consumer using its existing size, wait and concurrency declaration.</summary>
     /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware and metrics are not.</remarks>
@@ -33,6 +46,11 @@ public sealed class ConsumePipelineBuilder
         EnsureMutable();
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(consumer);
+
+        if (_raw is not null)
+        {
+            throw new InvalidOperationException("Raw mapping requires a single-message handler. Remove Batch from this consumer.");
+        }
 
         if (_telemetry is not null)
         {
@@ -321,9 +339,13 @@ public sealed class ConsumePipelineBuilder
             }
         }
 
+        _raw?.Validate(_dispatch, HasInbox);
         _built = true;
         return new ConsumePipeline(_scopes, _dispatch.ToFrozenDictionary(), _middleware, _failure, _classifier,
-            contextPoolCapacity, _failures, _telemetry, _settlement, _tracing, SingletonHandlerServices(), _validateSettlementRequest, _tombstones.Count != 0);
+            contextPoolCapacity, _failures, _telemetry, _settlement, _tracing, SingletonHandlerServices(), _validateSettlementRequest, _tombstones.Count != 0)
+        {
+            Raw = _raw,
+        };
     }
 
     // The final registration of a service wins, matching how the container resolves it. Applications that

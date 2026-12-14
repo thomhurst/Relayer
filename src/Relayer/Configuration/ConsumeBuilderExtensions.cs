@@ -9,6 +9,22 @@ namespace Relayer;
 /// <summary>Registers concurrent consume middleware using the existing consume pipeline.</summary>
 public static class ConsumeBuilderExtensions
 {
+    /// <summary>Reads every native payload as the registered wire identity of TMessage, ignoring the CloudEvents type.</summary>
+    public static IConsumerBuilder Raw<TMessage>(this IConsumerBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.ConfigurePipeline(static pipeline => pipeline.MapRaw<TMessage>());
+    }
+
+    /// <summary>Maps an exact native header value to the registered wire identity of TMessage. Repeat for each value of the same header.</summary>
+    public static IConsumerBuilder Raw<TMessage>(this IConsumerBuilder builder, string header, string value)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(header);
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        return builder.ConfigurePipeline(pipeline => pipeline.MapRaw<TMessage>(header, value));
+    }
+
     /// <summary>Adds singleton middleware to every declared consumer, after consumer-specific middleware.</summary>
     /// <remarks>Middleware must be thread-safe and cannot capture scoped services. Registration order is execution order.</remarks>
     public static IRelayerBuilder UseConsumeMiddleware<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TMiddleware>(this IRelayerBuilder builder)

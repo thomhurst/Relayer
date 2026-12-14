@@ -607,6 +607,79 @@ public class KafkaReceiveTests
         await owner.StopAsync(token);
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Raw_json_survives_poison_and_preserves_native_headers(bool mixed)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        await Broker.Started.WaitAsync(token);
+        await using var fixture = await KafkaFixture.CreateAsync(tracing, Broker.Bootstrap, Topic(), token);
+        var control = new KafkaReceiveControl();
+        var topic = fixture.Destination;
+        using var host = BuildHost(fixture.Bootstrap, topic, control, raw: consumer =>
+        {
+            if (mixed)
+            {
+                consumer.Raw<KafkaReceiveMessage>("kind", "number");
+            }
+            else
+            {
+                consumer.Raw<KafkaReceiveMessage>();
+            }
+        });
+        await host.StartAsync(token);
+        await using var producer = new ProducerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap).Build();
+        await producer.InitializeAsync(token);
+
+        if (mixed)
+        {
+            await producer.ProduceAsync(new()
+            {
+                Topic = topic,
+                Value = "{\"Number\":7}"u8.ToArray(),
+                Headers = new Dekaf.Serialization.Headers().Add("kind", "other").Add("ce_type", "tests.kafka.receive;v=1").Add("ce_id", "wrong")
+            }, token);
+        }
+
+        await producer.ProduceAsync(new()
+        {
+            Topic = topic,
+            Value = "{"u8.ToArray(),
+            Headers = new Dekaf.Serialization.Headers().Add("kind", "number")
+        }, token);
+        var headers = new Dekaf.Serialization.Headers().Add("traceparent", Creation).Add("correlation", "order-1");
+
+        if (mixed)
+        {
+            headers.Add("kind", "number");
+        }
+
+        await producer.ProduceAsync(new()
+        {
+            Topic = topic,
+            Value = "{\"Number\":3}"u8.ToArray(),
+            Headers = headers,
+        }, token);
+        await Assert.That(await control.Handled.Reader.ReadAsync(token)).IsEqualTo(3);
+        await Assert.That(control.Correlation).IsEqualTo("order-1");
+        await Assert.That(control.TraceParent).IsEqualTo(Creation);
+        await host.StopAsync(token);
+        await using var reader = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
+            .WithAutoOffsetReset(AutoOffsetReset.Earliest).WithOffsetCommitMode(OffsetCommitMode.Manual).Build();
+        reader.Assign(new TopicPartition(topic + ".dead-letter", 0));
+        await reader.InitializeAsync(token);
+
+        for (var i = 0; i < (mixed ? 2 : 1); i++)
+        {
+            var dead = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(30), token))!.Value;
+            await Assert.That(dead.TryGetHeader(FailureHeaders.History, out _)).IsTrue();
+            await Assert.That(Encoding.UTF8.GetString(dead.Value)).IsEqualTo(mixed && i == 0 ? "{\"Number\":7}" : "{");
+        }
+    }
+
     private static string Topic()
     {
         return TestContext.Current!.Isolation.GetIsolatedName("receive").ToLowerInvariant();
@@ -677,7 +750,7 @@ public class KafkaReceiveTests
 
     private static IHost BuildHost(string bootstrap, string destination, KafkaReceiveControl control, bool missingDeadLetter = false,
         bool healthySibling = false, CircuitClock? circuitClock = null, bool circuitRetry = false, int concurrency = 1,
-        bool unacknowledgedProducer = false, bool configureProducer = true, bool observe = false)
+        bool unacknowledgedProducer = false, bool configureProducer = true, bool observe = false, Action<IConsumerBuilder>? raw = null)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
@@ -723,6 +796,7 @@ public class KafkaReceiveTests
                 kafka.Consume(destination, consumer =>
                 {
                     consumer.Options.Group = destination;
+                    raw?.Invoke(consumer);
                     consumer.Concurrency(concurrency);
 
                     if (circuitClock is not null)
@@ -777,6 +851,16 @@ public sealed record KafkaReceiveMessage(int Number);
 
 public sealed class KafkaReceiveControl
 {
+    public string? Correlation
+    {
+        get; set;
+    }
+
+    public string? TraceParent
+    {
+        get; set;
+    }
+
     internal TaskCompletionSource Entered
     {
         get;
@@ -835,6 +919,12 @@ public sealed class KafkaReceiveHandler(KafkaReceiveControl control) : IHandler<
     public async ValueTask HandleAsync(KafkaReceiveMessage message, MessageContext context, CancellationToken cancellationToken)
     {
         control.LastFeature = context.Kafka();
+
+        if (context.Kafka().ConsumeResult.TryGetHeader("correlation", out var correlation))
+        {
+            control.Correlation = correlation.GetValueAsString();
+            control.TraceParent = context.Headers.TryGetValue("traceparent", out var parent) ? parent.ToString() : null;
+        }
 
         if (message.Number == 1 && Interlocked.Increment(ref control.FirstAttempts) == 1)
         {

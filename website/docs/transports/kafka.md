@@ -48,6 +48,8 @@ Route `OrderingKey` selectors accept strings or `IUtf8SpanFormattable` values. R
 
 The serialized transport batch seam delegates same-topic batches to Dekaf's `ProduceAllAsync` in input order and awaits all admitted operations. Dekaf owns batching, per-key ordering and partial failures. For mixed-topic batches, Relayer validates all destinations and schedules first, then submits individual sends in input order without waiting for each acknowledgment. The entire batch can be in flight at once, subject to backpressure from Dekaf. Relayer waits for every submitted send before reporting failure. Later messages may reach Kafka even if an earlier send fails. Native byte limits still apply; a batch is not atomic. Cancellation may stop waiting after Kafka has accepted a message, so an exception does not prove that nothing was delivered.
 
+For topics whose producers send plain JSON, see [existing JSON producers](envelopes.md#existing-json-producers) for fixed and mixed types, inbox requirements and a runnable sample.
+
 Kafka has no native scheduled send or dead-letter operation. Scheduled direct sends fail with an actionable error.
 
 ## Topic topology

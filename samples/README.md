@@ -5,6 +5,7 @@ Use the .NET 11 SDK and the .NET 10 runtime from a repository checkout (the samp
 | Sample | Demonstrates | Infrastructure |
 | --- | --- | --- |
 | [ModularMonolith](ModularMonolith/README.md) | Checkout sends to billing through a process-local queue | None |
+| [KafkaRawJson](KafkaRawJson/README.md) | Native JSON producer and two versions of a typed consumer | Kafka |
 | [KafkaEfOutbox](KafkaEfOutbox/README.md) | PostgreSQL business transaction and EF outbox, Kafka dispatch and receive | PostgreSQL and Kafka |
 | [ServiceBusWebApi](ServiceBusWebApi/README.md) | HTTP send and hosted queue handler | Azure Service Bus namespace or emulator |
 | [RelayerSample.AppHost](RelayerSample.AppHost) | Existing Aspire orchestration and transport health | Docker and Aspire |
