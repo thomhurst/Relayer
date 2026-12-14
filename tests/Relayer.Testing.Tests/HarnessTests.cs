@@ -1736,6 +1736,30 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Wait_for_consumed_stops_at_the_first_matching_recorded_delivery()
+    {
+        await using var fixture = await Fixture.Start();
+
+        for (var value = 1; value <= 3; value++)
+        {
+            await fixture.Send(new Probe(value));
+            await fixture.Idle();
+        }
+
+        var seen = new List<int>();
+        var consumed = await fixture.Harness.WaitForConsumedAsync<Probe>(message =>
+        {
+            seen.Add(message.Value);
+            return message.Value > 1;
+        }).WaitAsync(s_limit);
+
+        await Assert.That(consumed).IsEqualTo(new Probe(2));
+        await Assert.That(seen.Count).IsEqualTo(2);
+        await Assert.That(seen[0]).IsEqualTo(1);
+        await Assert.That(seen[1]).IsEqualTo(2);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_matches_deliveries_handled_before_and_after_the_call()
     {
         await using var fixture = await Fixture.Start();
