@@ -21,6 +21,12 @@ if (builder.ExecutionContext.IsRunMode)
     api.WithEnvironment("DispatcherUrl", dispatcher.GetEndpoint("http"))
         .WithEnvironment("BillingUrl", billing.GetEndpoint("http"))
         .WithUrlForEndpoint("http", endpoint => new() { Url = "/routes", DisplayText = "Declared routes" });
+
+    if (!string.IsNullOrWhiteSpace(builder.Configuration["Parameters:billingToken"]))
+    {
+        billing.WithEnvironment("BillingManagementToken", builder.AddParameter("billingToken", secret: true))
+            .WithUrlForEndpoint("http", endpoint => new() { Url = "/dead-letters", DisplayText = "Billing dead letters" });
+    }
 }
 
 builder.Build().Run();

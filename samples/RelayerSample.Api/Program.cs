@@ -55,7 +55,14 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOIN
     });
 }
 
+builder.Services.AddSingleton<BillingFault>();
 await using var app = builder.Build();
+
+if (role == "billing")
+{
+    app.MapBillingDeadLetters();
+}
+
 app.MapHealthChecks("/health", new HealthCheckOptions
 {
     ResponseWriter = (http, report) => http.Response.WriteAsJsonAsync(
@@ -126,13 +133,13 @@ public sealed record ServiceBusOrder(string Id);
 [Message("sample.billing-order")]
 public sealed record BillingOrder(Guid Id, bool Fail);
 
-public sealed class BillingHandler(ILogger<BillingHandler> logger) : IHandler<BillingOrder>
+public sealed class BillingHandler(ILogger<BillingHandler> logger, BillingFault fault) : IHandler<BillingOrder>
 {
     public ValueTask HandleAsync(BillingOrder message, MessageContext context, CancellationToken cancellationToken)
     {
         logger.LogInformation("Processing billing request {MessageId}, attempt {Attempt}", context.MessageId, context.Attempt);
 
-        if (message.Fail)
+        if (message.Fail && !fault.Cleared)
         {
             throw new InvalidOperationException("Simulated billing failure.");
         }

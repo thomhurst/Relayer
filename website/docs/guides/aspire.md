@@ -263,3 +263,39 @@ be negative on the dispatcher. `relayer.outbox.dispatch_lag` samples age only
 when dispatch is attempted, so it stays silent while stopped.
 
 Stop the sample with `aspire stop --non-interactive --apphost $hostProject`.
+
+### Inspect and redrive billing dead letters
+
+The billing link and management endpoints are disabled by default. For a
+local demo on a trusted machine, stop the sample, set a fresh Aspire secret
+parameter in PowerShell, then repeat the startup commands above.
+
+```powershell
+$env:Parameters__billingToken = [Guid]::NewGuid().ToString("N")
+```
+
+Keep the sample on loopback. It uses HTTP and a shared bearer token.
+Anyone with the token can inspect and redrive billing messages and disable
+the simulated fault. Never put it in a URL or commit it.
+
+1. Send `Invoke-RestMethod -Method Post "$api/orders?fail=true"` and find both
+   failed billing attempts in the logs.
+2. In **Resources**, open **billing** and choose **Billing dead letters**.
+   Click **Inspect** with an empty token to see access denied. Paste the value
+   of `$env:Parameters__billingToken` and inspect again. The page peeks at up
+   to 20 messages from **commands** on **billing-orders**. Match the trace ID
+   with the order receipt. The page shows the native reason, attempt count and
+   retained attempt times and exception types when available. It omits bodies,
+   exception messages and stack traces.
+3. Choose the matching sequence and cancel the confirmation. Inspect again
+   to verify the message remains. Choose **Clear simulated fault** to let all
+   flagged orders succeed until billing restarts. This leaves the message intact.
+4. Redrive the selected sequence and confirm the duplicate-delivery risk.
+   The manager scans one batch of up to 20 deliveries, abandons nonmatches
+   and sends the match before completing the original. A locked or missing
+   sequence can result in zero sends. Refresh before retrying. A send can
+   succeed even if settlement fails, so check billing logs for duplicates.
+   Verify the successful attempt and inspect again. There is no purge action.
+
+Stop the AppHost and run `Remove-Item Env:Parameters__billingToken` before
+starting again to disable the integration.
