@@ -5,6 +5,7 @@ using Relayer.InMemory;
 using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -31,9 +32,12 @@ public class TenancyTests
         var receive = Receive(provider, boundary: boundary);
         await receive.ProcessAsync(new(new("東京"u8.ToArray())));
         await receive.ProcessAsync(new(default));
-        await Assert.That(seen).IsEquivalentTo(new[] { "東京", "" });
-        await Assert.That(boundary.Seen).IsEquivalentTo(seen);
-        await Assert.That(provider.GetRequiredService<Control>().ConstructorTenants).IsEquivalentTo(seen);
+
+        string[] expected = ["東京", ""];
+        await Assert.That(seen).IsEquivalentTo(expected, CollectionOrdering.Matching);
+        await Assert.That(boundary.Seen).IsEquivalentTo(expected, CollectionOrdering.Matching);
+        await Assert.That(provider.GetRequiredService<Control>().ConstructorTenants)
+            .IsEquivalentTo(expected, CollectionOrdering.Matching);
     }
 
     [Test]

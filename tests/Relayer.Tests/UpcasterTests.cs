@@ -4,6 +4,7 @@ using Relayer.InMemory;
 using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -73,7 +74,8 @@ public class UpcasterTests
 
         var observed = provider.GetRequiredService<Observed>();
         await Assert.That(observed.Messages).IsEquivalentTo(new[] { new V3(42, "GBP"), new V3(42, "GBP"), new V3(42, "GBP") });
-        await Assert.That(observed.Types.Select(type => type.Version)).IsEquivalentTo(new[] { 1, 2, 3 });
+        await Assert.That(observed.Types.Select(type => type.Version))
+            .IsEquivalentTo([1, 2, 3], CollectionOrdering.Matching);
         await Assert.That(observed.DisposedScopes).IsEqualTo(3);
     }
 
