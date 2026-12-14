@@ -1,7 +1,8 @@
 # Linux container tests
 
-The CI build job prepares its dedicated Linux runner before restoring or running
-tests:
+After the Release build, CI prepares its dedicated Linux runner when the selected
+tests or the Pub/Sub Native AOT smoke need Docker. For example, to run the
+PostgreSQL inbox crash tests on a dedicated runner, use the following commands.
 
 ```bash
 sudo bash scripts/Prepare-ContainerTests.sh
@@ -10,13 +11,13 @@ sudo systemctl restart docker
 bash scripts/Test-ContainerPortAllocation.sh
 docker pull apache/kafka:4.0.2
 docker pull postgres:18-alpine
-dotnet test -c Release
+dotnet test -c Release --project tests/Relayer.Outbox.PostgreSql.Tests --treenode-filter '/*/*/KafkaInboxCrashTests/*'
 ```
 
 Do not run this setup on a shared Docker host: it changes host networking settings
 and starts or restarts Docker. Ordinary local test runs do not require this setup.
 
-CI starts a pinned Docker 29.10.0 daemon with `docker/setup-docker-action` after
+CI starts the Docker version pinned in [ci.yml](../.github/workflows/ci.yml) with `docker/setup-docker-action` after
 preparation. Its `set-host: true` exports `DOCKER_HOST`, so both Testcontainers
 and the PostgreSQL fixture's Docker CLI use that daemon. Docker 28.0.4 does not
 track conflicts between its loopback and wildcard publications correctly: ten
@@ -52,7 +53,7 @@ is no automatic retry. Hosted failure logs do not identify their conflicting
 socket owners; an isolated reproduction establishes the allocator mechanism,
 not the destroyed runner's exact socket state.
 
-CI pulls the pinned Kafka and PostgreSQL images before starting the test process.
+CI pulls the pinned Kafka and PostgreSQL images before starting suites that need them.
 On a cold runner, downloading and unpacking Kafka consumed 48 seconds of its
 lifecycle tests' two-minute deadline (#195). PostgreSQL's `docker run` commands
 also have a 60-second deadline that includes any missing-image acquisition.

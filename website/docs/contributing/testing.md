@@ -45,6 +45,47 @@ When you add a broker test, use the shared instance and name everything the test
 creates uniquely, for example with `TestContext.Current!.Isolation`. Do not add
 `[ParallelLimiter]` or `[NotInParallel]` to make a test pass.
 
+## Inspect affected tests
+
+Ready pull requests from this repository use [TUnit Impact](https://tunit.dev/docs/execution/impact)
+to select whole test projects and Native AOT smoke applications on both target frameworks.
+For a package change scoped to one framework, only the matching leg runs the
+affected tests and smokes. A wildcard keeps both legs. CI still builds the solution and checks the packages. Main, manual runs and fork PRs run
+the full suite. An empty plan skips test execution. An unknown input, an unavailable
+base or a failed plan falls back to the full suite. Invalid configuration fails validation.
+
+Fetch the base branch and its history first. From the repository root, build one host
+and inspect the Release plan without starting containers:
+
+```bash
+dotnet restore
+dotnet build tests/Relayer.Architecture.Tests -c Release --no-restore
+host=tests/Relayer.Architecture.Tests/bin/Release/net10.0/Relayer.Architecture.Tests.dll
+dotnet "$host" impact --action validate --configuration Release
+dotnet "$host" impact --action explain --configuration Release --base origin/main
+```
+
+Use `--base HEAD` for uncommitted edits. Impact includes untracked files, so write
+reports outside the checkout or under `.artifacts/`. To apply selection within a
+single project, run `dotnet test -c Release --project tests/Relayer.Serialization.Protobuf.Tests --impact --base origin/main --impact-explain`.
+Add `--list-tests` to preview the selection. Keep local runs focused on the affected classes.
+
+Impact follows project references, including source generators and linked C# fixtures.
+For example, editing the shared inbox contract selects MySQL, PostgreSQL and SQL Server.
+The architecture project declares the source files it scans as MSBuild `RepositoryInput`
+items. Add similar items for files a test reads directly. Declare runtime dependencies
+in `tunit.impact.json` when a process, service or resource connects projects outside
+the build graph. The Aspire sample runs API, dispatcher and billing roles from one
+project. Impact discovers the three literal calls to the local helper. The shared
+Service Bus dependency is explicit because the sample wires it in a loop. Inspect the
+result with `dotnet "$host" impact --action graph --configuration Release`.
+
+CI uses conservative project selection because direct call analysis can miss runtime
+dispatch, generated handlers and shared fixtures. When adding a suite, reference
+`TUnit.Impact` alongside `TUnit`, include it in the solution and check its image
+requirements in `.github/scripts/impact_plan.py`. Keep the full run on main while
+Impact is in beta.
+
 ## PostgreSQL outbox suite
 
 `tests/Relayer.Outbox.PostgreSql.Tests` starts one PostgreSQL container per test run,

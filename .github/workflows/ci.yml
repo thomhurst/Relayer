@@ -93,7 +93,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # MinVer needs version tags and their history.
+          fetch-depth: 0 # MinVer and Impact need history, including the PR base.
+          persist-credentials: false
 
       - name: Require Relayer.slnx
         run: |
@@ -101,24 +102,6 @@ jobs:
             echo "::error::Relayer.slnx is missing. Restore it or update the CI workflow if the solution moved."
             exit 1
           fi
-
-      # This job owns its ephemeral runner. Prepare before starting the pinned
-      # daemon so Docker reads the reserved range, including for Ryuk's port.
-      - name: Separate Docker publications from outbound ports
-        run: sudo bash scripts/Prepare-ContainerTests.sh
-
-      # 28.0.4 misses conflicts between loopback PostgreSQL publications and
-      # wildcard Testcontainers publications. 28.5.1 fixes that bookkeeping.
-      - name: Set up Docker for container tests
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5
-        with:
-          version: v29.10.2
-          set-host: true
-          # Use kernel forwarding so network teardown has no docker-proxy process to wait for (#1197).
-          daemon-config: '{"userland-proxy": false}'
-
-      - name: Verify mixed-address port allocation and forwarding
-        run: bash scripts/Test-ContainerPortAllocation.sh
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -131,8 +114,41 @@ jobs:
       - name: Build
         run: dotnet build --no-restore -c Release
 
+      - name: Verify Impact routing
+        if: matrix.framework == 'net11.0'
+        run: python3 -m unittest discover -s .github/scripts -p test_impact_plan.py
+
+      # Compare the tested merge commit to its exact base. Main, dispatches and forks run in full.
+      - name: Select tests and Native AOT smokes with TUnit Impact
+        id: plan
+        env:
+          IMPACT_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.sha || '' }}
+        run: python3 .github/scripts/impact_plan.py ${{ matrix.framework }}
+
+      # This job owns its ephemeral runner. Prepare before starting the pinned
+      # daemon so Docker reads the reserved range, including for Ryuk's port.
+      - name: Separate Docker publications from outbound ports
+        if: steps.plan.outputs.docker == 'true'
+        run: sudo bash scripts/Prepare-ContainerTests.sh
+
+      # 28.0.4 misses conflicts between loopback PostgreSQL publications and
+      # wildcard Testcontainers publications. 28.5.1 fixes that bookkeeping.
+      - name: Set up Docker for container tests
+        if: steps.plan.outputs.docker == 'true'
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5
+        with:
+          version: v29.10.2
+          set-host: true
+          # Use kernel forwarding so network teardown has no docker-proxy process to wait for (#1197).
+          daemon-config: '{"userland-proxy": false}'
+
+      - name: Verify mixed-address port allocation and forwarding
+        if: steps.plan.outputs.docker == 'true'
+        run: bash scripts/Test-ContainerPortAllocation.sh
+
       - name: Test
         id: tests
+        if: steps.plan.outputs.tests == 'true'
         shell: bash
         env:
           # Experimental TUnit feature: tune the parallel test limit to the runner's load and
@@ -150,27 +166,29 @@ jobs:
               exit "$status"
             }
           }
-          pull_image apache/kafka:4.0.2
-          pull_image postgres:18-alpine
-          pull_image mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04
-          pull_image mysql:8.4
-          pull_image gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935
-          pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa
+          if [[ '${{ steps.plan.outputs.kafka }}' == true ]]; then pull_image apache/kafka:4.0.2; fi
+          if [[ '${{ steps.plan.outputs.postgres }}' == true ]]; then pull_image postgres:18-alpine; fi
+          if [[ '${{ steps.plan.outputs.mssql }}' == true ]]; then pull_image mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04; fi
+          if [[ '${{ steps.plan.outputs.mysql }}' == true ]]; then pull_image mysql:8.4; fi
+          if [[ '${{ steps.plan.outputs.emulator }}' == true ]]; then pull_image gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935; fi
+          if [[ '${{ steps.plan.outputs.proxy }}' == true ]]; then pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa; fi
 
           mkdir -p .artifacts/ci-test-failure .artifacts/docker-teardown
-          bash scripts/Watch-DockerTeardown.sh .artifacts/docker-teardown &
-          watcher=$!
-          stop_watcher() {
-            kill "$watcher" 2>/dev/null || true
-            if ! wait "$watcher"; then
-              echo "::warning::Docker teardown watcher failed"
-            fi
-          }
-          trap stop_watcher EXIT
-          # Floci creates its Artemis sidecar on the same daemon that owns the fixture network.
-          export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${DOCKER_HOST#unix://}"
+          if [[ '${{ steps.plan.outputs.docker }}' == true ]]; then
+            bash scripts/Watch-DockerTeardown.sh .artifacts/docker-teardown &
+            watcher=$!
+            stop_watcher() {
+              kill "$watcher" 2>/dev/null || true
+              if ! wait "$watcher"; then
+                echo "::warning::Docker teardown watcher failed"
+              fi
+            }
+            trap stop_watcher EXIT
+            # Floci creates its Artemis sidecar on the same daemon that owns the fixture network.
+            export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${DOCKER_HOST#unix://}"
+          fi
           # Bash pipefail preserves the test exit code; tee retains the original parallel run.
-          dotnet test --no-build -c Release -f ${{ matrix.framework }} 2>&1 | tee .artifacts/ci-test-failure/tests.log
+          dotnet test --solution "${{ steps.plan.outputs.solution }}" --no-build --minimum-expected-tests 1 -c Release -f ${{ matrix.framework }} 2>&1 | tee .artifacts/ci-test-failure/tests.log
 
       - name: Collect Docker teardown stacks
         if: ${{ !cancelled() && hashFiles('.artifacts/docker-teardown/fallbacks.log') != '' }}
@@ -227,6 +245,7 @@ jobs:
           python3 .github/scripts/verify_packages.py .artifacts/packages --commit "$GITHUB_SHA"
 
       - name: Native AOT smoke test
+        if: steps.plan.outputs.aot == 'true'
         id: aot-smoke
         shell: bash
         run: |
@@ -262,11 +281,13 @@ jobs:
           retention-days: 14
 
       - name: Native AOT dead-letter HTTP smoke
+        if: steps.plan.outputs.http == 'true'
         run: |
           dotnet publish tests/Relayer.AspNetCore.AotSmoke -c Release -f ${{ matrix.framework }} -r linux-x64 -o .artifacts/dead-letter-http-aot
           .artifacts/dead-letter-http-aot/Relayer.AspNetCore.AotSmoke
 
       - name: Google Pub/Sub Native AOT smoke test
+        if: steps.plan.outputs.pubsub == 'true'
         env:
           PUBSUB_EMULATOR_HOST: 127.0.0.1:8085
         run: |

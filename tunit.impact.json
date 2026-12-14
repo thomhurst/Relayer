@@ -1,0 +1,57 @@
+{
+  "$schema": "https://tunit.dev/tunit.impact.v1.schema.json",
+  "version": 1,
+  "ignore": [".mutato/**", "docs/**", "website/**", ".agents/**", "**/*.md"],
+  "discoverServices": true,
+  "components": {
+    "aspire-orders": {
+      "dependsOn": ["api", "dispatcher", "billing", "servicebus"],
+      "projects": ["samples/RelayerSample.AppHost/RelayerSample.AppHost.csproj"],
+      "files": ["samples/RelayerSample.AppHost/aspire.config.json", "samples/RelayerSample.Api/wwwroot/**"],
+      "tests": ["tests/Relayer.Aspire.Tests/Relayer.Aspire.Tests.csproj"]
+    },
+    "postgres-outbox": {
+      "files": ["src/Relayer.Outbox.PostgreSql/*.sql"],
+      "tests": [
+        "tests/Relayer.Outbox.PostgreSql.Tests/Relayer.Outbox.PostgreSql.Tests.csproj",
+        "tests/Relayer.Aspire.Tests/Relayer.Aspire.Tests.csproj"
+      ]
+    },
+    "crash-probe": {
+      "projects": ["tests/Relayer.Outbox.CrashProbe/Relayer.Outbox.CrashProbe.csproj"],
+      "tests": [
+        "tests/Relayer.Kafka.Tests/Relayer.Kafka.Tests.csproj",
+        "tests/Relayer.Outbox.PostgreSql.Tests/Relayer.Outbox.PostgreSql.Tests.csproj",
+        "tests/Relayer.Outbox.SqlServer.Tests/Relayer.Outbox.SqlServer.Tests.csproj"
+      ]
+    },
+    "kafka-raw-json": {
+      "projects": ["samples/KafkaRawJson/KafkaRawJson.csproj"],
+      "tests": ["tests/Relayer.Kafka.Tests/Relayer.Kafka.Tests.csproj"]
+    },
+    "kafka-ef-outbox": {
+      "projects": ["samples/KafkaEfOutbox/KafkaEfOutbox.csproj"],
+      "tests": ["tests/Relayer.Outbox.PostgreSql.Tests/Relayer.Outbox.PostgreSql.Tests.csproj"]
+    },
+    "saga-inspection": {
+      "files": ["samples/SagaInspection/**"],
+      "tests": ["tests/Relayer.Outbox.PostgreSql.Tests/Relayer.Outbox.PostgreSql.Tests.csproj"]
+    },
+    "modular-monolith": {
+      "projects": ["samples/ModularMonolith/ModularMonolith.csproj"],
+      "tests": ["tests/Relayer.Tests/Relayer.Tests.csproj"]
+    },
+    "servicebus-web-api": {
+      "projects": ["samples/ServiceBusWebApi/ServiceBusWebApi.csproj"],
+      "tests": ["tests/Relayer.Tests/Relayer.Tests.csproj"]
+    },
+    "servicebus-emulator": {
+      "files": ["tests/Relayer.Tests/servicebus-config.json"],
+      "tests": ["tests/Relayer.Tests/Relayer.Tests.csproj"]
+    },
+    "generator-snapshots": {
+      "files": ["tests/Relayer.SourceGenerators.Tests/Snapshots/**"],
+      "tests": ["tests/Relayer.SourceGenerators.Tests/Relayer.SourceGenerators.Tests.csproj"]
+    }
+  }
+}

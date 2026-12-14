@@ -32,6 +32,7 @@
     <Project Path="src/Relayer.Outbox.PostgreSql/Relayer.Outbox.PostgreSql.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Relayer.Architecture.Tests/Relayer.Architecture.Tests.csproj" />
     <Project Path="tests/Relayer.TestContracts.Orders/Relayer.TestContracts.Orders.csproj" />
     <Project Path="tests/Relayer.TestContracts.Billing/Relayer.TestContracts.Billing.csproj" />
     <Project Path="tests/Relayer.Aspire.Tests/Relayer.Aspire.Tests.csproj" />

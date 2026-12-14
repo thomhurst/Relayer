@@ -16,6 +16,20 @@ var api = AddRole("api")
 var dispatcher = AddRole("dispatcher").WithReference(outbox).WaitFor(api);
 var billing = AddRole("billing");
 
+foreach (var role in new[] { api, dispatcher, billing })
+{
+    role.WithEnvironment("SampleRole", role.Resource.Name)
+        .WithReference(serviceBus)
+        .WaitFor(serviceBus)
+        .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
+        .WithHttpHealthCheck("/health");
+
+    if (builder.ExecutionContext.IsRunMode)
+    {
+        role.WithEnvironment("ShowDeclaredRoutes", "true");
+    }
+}
+
 if (builder.ExecutionContext.IsRunMode)
 {
     api.WithEnvironment("DispatcherUrl", dispatcher.GetEndpoint("http"))
@@ -33,17 +47,5 @@ builder.Build().Run();
 
 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource> AddRole(string name)
 {
-    var role = builder.AddDotnetProject(name, "../RelayerSample.Api/RelayerSample.Api.csproj")
-        .WithEnvironment("SampleRole", name)
-        .WithReference(serviceBus)
-        .WaitFor(serviceBus)
-        .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
-        .WithHttpHealthCheck("/health");
-
-    if (builder.ExecutionContext.IsRunMode)
-    {
-        role.WithEnvironment("ShowDeclaredRoutes", "true");
-    }
-
-    return role;
+    return builder.AddDotnetProject(name, "../RelayerSample.Api/RelayerSample.Api.csproj");
 }

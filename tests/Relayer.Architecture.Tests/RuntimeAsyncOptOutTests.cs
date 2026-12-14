@@ -1,4 +1,4 @@
-namespace Relayer.Tests;
+namespace Relayer.Architecture.Tests;
 
 public class RuntimeAsyncOptOutTests
 {

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="TUnit" />
+    <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
+    <!-- RuntimeAsyncOptOutTests reads these directly from the checkout. -->
+    <RepositoryInput Include="../../src/**/*.cs" Exclude="../../src/**/obj/**;../../src/**/bin/**" />
+  </ItemGroup>
+</Project>

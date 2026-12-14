@@ -20,6 +20,7 @@
     <PackageReference Include="Dapper" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="TUnit" />
+    <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <PackageReference Include="Testcontainers.Kafka" />
     <Compile Include="../Relayer.Kafka.Tests/KafkaTestBroker.cs" Link="KafkaTestBroker.cs" />
   </ItemGroup>
