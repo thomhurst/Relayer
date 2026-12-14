@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -94,7 +95,8 @@ public class ReceivePipelineTests
             await receive.ProcessAsync(new Incoming { Type = new(System.Text.Encoding.UTF8.GetBytes(type)) });
         }
 
-        await Assert.That(calls).IsEquivalentTo(new[] { 2, 2, 3, 3, 1, 1, 2, 2 });
+        await Assert.That(calls)
+            .IsEquivalentTo(new[] { 2, 2, 3, 3, 1, 1, 2, 2 }, CollectionOrdering.Matching);
         await Assert.That(errors.Count).IsEqualTo(4);
         await Assert.That(errors[0]).IsTypeOf<UnknownMessageTypeException>();
         await Assert.That(errors[2]).IsTypeOf<MessageEnvelopeException>();

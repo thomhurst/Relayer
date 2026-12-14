@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging;
 using Relayer.AzureServiceBus;
 using Relayer.HealthChecks;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -106,7 +107,8 @@ public sealed class ServiceBusReceiveEmulatorTests
         }
 
         await Assert.That(delivered.Order().ToArray()).IsEquivalentTo(new[] { 1, 10, 20, 21 });
-        await Assert.That(control.SessionValues.ToArray()).IsEquivalentTo(new[] { 20, 21 });
+        await Assert.That(control.SessionValues.ToArray())
+            .IsEquivalentTo(new[] { 20, 21 }, CollectionOrdering.Matching);
         // Real deliveries establish AMQP readiness before the native connectivity assertion.
         await Assert.That((await probe.CheckAsync(token)).Status).IsEqualTo(HealthStatus.Healthy);
 
