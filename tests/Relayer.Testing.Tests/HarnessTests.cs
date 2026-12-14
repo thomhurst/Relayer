@@ -125,9 +125,19 @@ public class HarnessTests
         await Assert.That(await legacyWait.WaitAsync(s_limit)).IsEqualTo(legacy);
         await Assert.That(currentWait.IsCompleted).IsFalse();
 
+        var delivery = fixture.Harness.Consumed.Single();
+        await Assert.That(fixture.Harness.GetConsumed<OtherProbe>().Single()).IsEqualTo(legacy);
+        await Assert.That(fixture.Harness.GetConsumed<Probe>()).IsEmpty();
+        await Assert.That(fixture.Harness.Read<OtherProbe>(delivery)).IsEqualTo(legacy);
+        await Assert.That(() => fixture.Harness.Read<Probe>(delivery)).Throws<InvalidOperationException>();
+
         var current = new Probe(2);
         await fixture.Send(current);
         await Assert.That(await currentWait.WaitAsync(s_limit)).IsEqualTo(current);
+        await fixture.Idle();
+
+        await Assert.That(fixture.Harness.GetConsumed<Probe>().Single()).IsEqualTo(current);
+        await Assert.That(fixture.Harness.GetConsumed<OtherProbe>().Single()).IsEqualTo(legacy);
     }
 
     [Test]
@@ -2322,6 +2332,13 @@ public class HarnessTests
 
         var waiting = fixture.Harness.WaitForConsumedAsync<ProbeV2>();
         await Assert.That(waiting.IsCompleted).IsFalse();
+
+        var delivery = fixture.Harness.Consumed.Single();
+        await Assert.That(fixture.Harness.GetConsumed<Probe>().Single()).IsEqualTo(original);
+        await Assert.That(fixture.Harness.GetConsumed<ProbeV2>()).IsEmpty();
+        await Assert.That(fixture.Harness.Read<Probe>(delivery)).IsEqualTo(original);
+        await Assert.That(() => fixture.Harness.Read<ProbeV2>(delivery)).Throws<InvalidOperationException>();
+
         var current = new ProbeV2(3);
 
         using (var scope = fixture.Provider.CreateScope())
@@ -2330,6 +2347,10 @@ public class HarnessTests
         }
 
         await Assert.That(await waiting.WaitAsync(s_limit)).IsEqualTo(current);
+        await fixture.Idle();
+
+        await Assert.That(fixture.Harness.GetConsumed<ProbeV2>().Single()).IsEqualTo(current);
+        await Assert.That(fixture.Harness.GetConsumed<Probe>().Single()).IsEqualTo(original);
     }
 
     private sealed class ProbeUpgrade : IUpcaster<Probe, ProbeV2>
