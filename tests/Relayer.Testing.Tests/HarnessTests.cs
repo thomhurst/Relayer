@@ -1398,6 +1398,34 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Idle_wait_tracks_scheduled_delivery_across_transport_restart()
+    {
+        var clock = new Relayer.Tests.InMemoryTestClock();
+        await using var fixture = await Fixture.Start(clock: clock);
+        var transport = fixture.Provider.GetServices<ITransport>().Single(item => item.Name == "first");
+        var delay = TimeSpan.FromMinutes(1);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<ISender>().SendAsync(new Probe(1), options => options.DeliverAt = clock.GetUtcNow().Add(delay));
+        }
+
+        await clock.NextTimer();
+        var idle = fixture.Harness.WaitForIdleAsync();
+        await Assert.That(idle.IsCompleted).IsFalse();
+
+        await transport.StopAsync(default).WaitAsync(s_limit);
+        clock.Advance(delay);
+        await Assert.That(idle.IsCompleted).IsFalse();
+        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(0);
+
+        await transport.StartAsync(default).WaitAsync(s_limit);
+        await idle.WaitAsync(s_limit);
+        await Assert.That(fixture.Harness.GetConsumed<Probe>().Single().Value).IsEqualTo(1);
+        fixture.Harness.Reset();
+    }
+
+    [Test]
     public async Task Native_batch_dispatch_copies_borrowed_payloads()
     {
         await using var fixture = await Fixture.Start();
