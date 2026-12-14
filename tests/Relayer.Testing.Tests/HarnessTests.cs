@@ -1781,6 +1781,27 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Wait_for_consumed_completes_the_next_live_wait_when_a_predicate_throws()
+    {
+        await using var fixture = await Fixture.Start();
+        var probe = new Probe(1);
+        var error = new InvalidOperationException("predicate");
+        var throwing = fixture.Harness.WaitForConsumedAsync<Probe>(_ => throw error);
+        var matching = fixture.Harness.WaitForConsumedAsync<Probe>(message => message.Value == probe.Value);
+
+        await fixture.Send(probe);
+
+        var thrown = await Assert.That(async () => await throwing.WaitAsync(s_limit)).Throws<InvalidOperationException>();
+        await Assert.That(thrown).IsSameReferenceAs(error);
+        await Assert.That(await matching.WaitAsync(s_limit)).IsEqualTo(probe);
+
+        await fixture.Idle();
+        await Assert.That(fixture.Harness.Consumed.Count).IsEqualTo(1);
+        await Assert.That(fixture.Harness.Failed.Count).IsEqualTo(0);
+        await Assert.That(fixture.Harness.DeadLettered.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_skips_the_history_predicate_when_already_canceled()
     {
         await using var fixture = await Fixture.Start();
