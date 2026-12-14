@@ -924,6 +924,26 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Disposing_an_old_work_lease_again_does_not_complete_a_later_idle_wait()
+    {
+        var harness = new RelayerHarness();
+        using var first = harness.TrackWork();
+        first.Dispose();
+        await harness.WaitForIdleAsync().WaitAsync(s_limit);
+
+        using var second = harness.TrackWork();
+        var idle = harness.WaitForIdleAsync();
+        first.Dispose();
+
+        await Assert.That(idle.IsCompleted).IsFalse();
+        await Assert.That(() => harness.Reset()).Throws<InvalidOperationException>();
+
+        second.Dispose();
+        await idle.WaitAsync(s_limit);
+        harness.Reset();
+    }
+
+    [Test]
     public async Task Committing_outbox_rows_are_tracked_by_id_and_failed_commits_withdraw_work()
     {
         await using var fixture = await Fixture.Start();
