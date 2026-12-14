@@ -60,8 +60,7 @@ public class MessageLookupTests
             await command.ExecuteNonQueryAsync();
         }
 
-        var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
-        start.ArgumentList.Add(typeof(RelayerCommand).Assembly.Location);
+        var start = CliProcess.CreateStartInfo();
 
         foreach (var argument in new[] { "message", "locate", "--id", scheduled.ToString(), "--schema", options.Schema!, "--prefix", options.TablePrefix })
         {

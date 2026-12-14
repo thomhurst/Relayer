@@ -14,12 +14,14 @@
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
     <Compile Include="../Shared/OutboxRowBufferAssertions.cs" Link="OutboxRowBufferAssertions.cs" />
     <Compile Include="../Shared/OutboxStoreContractTests.cs" Link="OutboxStoreContractTests.cs" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+    <Compile Include="../../samples/SagaInspection/*.cs" />
     <PackageReference Include="Dapper" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="Testcontainers.Kafka" />
     <Compile Include="../Relayer.Kafka.Tests/KafkaTestBroker.cs" Link="KafkaTestBroker.cs" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Relayer.Outbox.CrashProbe/Relayer.Outbox.CrashProbe.csproj" />

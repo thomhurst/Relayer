@@ -4,7 +4,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Relayer.Tool;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -281,8 +280,7 @@ public class SentHistoryTests
             await Assert.That((string)(await columns.ExecuteScalarAsync())!).IsEqualTo("id,destination,sent_at");
         }
 
-        var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
-        start.ArgumentList.Add(typeof(RelayerCommand).Assembly.Location);
+        var start = CliProcess.CreateStartInfo();
 
         foreach (var argument in new[] { "message", "locate", "--sent-history", "--id", id.ToString() })
         {
