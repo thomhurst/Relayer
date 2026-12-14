@@ -8,9 +8,13 @@ namespace Relayer.Aspire.Tests;
 public class AppHostWiringTests
 {
     [Test]
-    public async Task Only_the_writer_and_dispatcher_share_the_store_and_all_roles_report_health()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Only_the_writer_and_dispatcher_share_the_store_and_all_roles_report_health(bool enableBillingManagement)
     {
-        var builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.RelayerSample_AppHost>();
+        var token = enableBillingManagement ? "test-token" : "";
+        var builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.RelayerSample_AppHost>(
+            [$"--Parameters:billingToken={token}"]);
         await using var app = await builder.BuildAsync();
         var model = app.Services.GetRequiredService<DistributedApplicationModel>();
 
@@ -21,7 +25,7 @@ public class AppHostWiringTests
 
         await CheckRole("api", "kafka", "servicebus", "outbox", "dispatcher", "billing");
         await CheckRole("dispatcher", "servicebus", "outbox");
-        await CheckRole("billing", "servicebus");
+        await CheckRole("billing", enableBillingManagement ? ["servicebus", "billingToken"] : ["servicebus"]);
 
         var api = model.Resources.Single(resource => resource.Name == "api");
         var urls = new List<ResourceUrlAnnotation>();
@@ -45,6 +49,9 @@ public class AppHostWiringTests
             await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "SampleRole").Value).IsEqualTo(name);
 
             await Assert.That(configuration.EnvironmentVariables.Single(pair => pair.Key == "ShowDeclaredRoutes").Value).IsEqualTo("true");
+
+            await Assert.That(configuration.EnvironmentVariables.Any(pair => pair.Key == "BillingManagementToken"))
+                .IsEqualTo(name == "billing" && enableBillingManagement);
 
             if (name == "api")
             {
