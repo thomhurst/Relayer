@@ -66,6 +66,12 @@ Check `capture.Result.SkipReason` for unavailable redelivery, dead-lettering or 
 
 For a broker adapter, configure native subscriptions independently in the fixture and capture SDK observations separately. Filter by the test's unique resource, scope or trace so parallel fixtures cannot contribute. Compare the two captures for each supported combination. Assert split request counts and shared commits at their native boundaries. Document client exclusions alongside the [ownership table](../guides/telemetry.md#signal-ownership). [Adapter coverage](https://github.com/thomhurst/Relayer/issues/2122) is tracked per client.
 
+### Amazon SQS and SNS telemetry
+
+The AWS tests use the shared Floci instance and a separate SDK `TelemetryProvider` per client. They switch SDK tracing and metrics independently of Relayer sampling and metrics. The provider observes SDK client spans and measurements before export. It excludes internal spans, credential lookup, topology calls and variable empty long polls from exact call counts. The SDK reports call exceptions through `RecordException`. It records `client.call.attempt_duration` for every HTTP attempt and increments `client.call.attempts` only for retries.
+
+SQS checks W3C propagation, visibility redelivery and stored batch links. A test handler returns HTTP 503 once before forwarding the retry to Floci. Another test sends one entry to Floci and supplies a rejection for the withheld entry. The API call succeeds, while Relayer reports a failed batch and counts both attempted entries. Sending to a deleted queue exercises terminal failure. The production consumer copies poison messages before a shared batch delete. SNS checks publishing only, including one logical batch split across two API calls. Allocation checks stay in focused fixtures outside broker tests.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.
