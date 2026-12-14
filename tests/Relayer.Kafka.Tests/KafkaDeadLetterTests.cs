@@ -278,6 +278,8 @@ public class KafkaDeadLetterTests
         await using var producer = new ProducerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap).Build();
         await producer.InitializeAsync(token);
 
+        var startMs = DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds() * 1000;
+
         for (var partition = 1; partition <= 2; partition++)
         {
             await producer.ProduceAsync(new Dekaf.Producer.ProducerMessage<byte[], byte[]>
@@ -285,6 +287,7 @@ public class KafkaDeadLetterTests
                 Topic = source,
                 Partition = partition,
                 Key = [],
+                Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(startMs + partition),
                 Value = [(byte)partition]
             }, token);
         }
@@ -305,8 +308,14 @@ public class KafkaDeadLetterTests
         // EOF events must not consume the record limit and starve nonempty partitions.
         await Assert.That(await manager.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
         await Assert.That(await manager.RedriveAsync(source, maxMessages: 1, cancellationToken: token)).IsEqualTo(1);
-        await Assert.That(records[0].Features.GetRequired<KafkaDeadLetterFeature>().Record.IsKeyNull).IsFalse();
-        await Assert.That(records[0].Features.GetRequired<KafkaDeadLetterFeature>().Record.Key!.Length).IsEqualTo(0);
+
+        var first = records[0].Features.GetRequired<KafkaDeadLetterFeature>().Record;
+        var second = records[1].Features.GetRequired<KafkaDeadLetterFeature>().Record;
+        await Assert.That(first.IsKeyNull).IsFalse();
+        await Assert.That(first.Key!.Length).IsEqualTo(0);
+        await Assert.That(first.TimestampMs).IsEqualTo(startMs + 1);
+        await Assert.That(second.TimestampMs).IsEqualTo(startMs + 2);
+
         // The callback's ordinary group must not make purge skip a retained prefix.
         await admin.AlterConsumerGroupOffsetsAsync(OrdinaryGroup(fixture.Destination), [new(source, 1, 1)], token);
         await Assert.That(await manager.PurgeAsync(source, 1, token)).IsEqualTo(1);
