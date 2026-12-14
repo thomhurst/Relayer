@@ -75,9 +75,19 @@ public static class DeadLetterEndpointRouteBuilderExtensions
                     return;
                 }
 
-                request = await context.Request.ReadFromJsonAsync(DeadLetterJsonContext.Default.MaintenanceRequest,
-                    cancellationToken).ConfigureAwait(false)
-                    ?? throw new ArgumentException("A JSON request body is required.");
+                try
+                {
+                    request = await context.Request.ReadFromJsonAsync(DeadLetterJsonContext.Default.MaintenanceRequest,
+                        cancellationToken).ConfigureAwait(false)
+                        ?? throw new ArgumentException("A JSON request body is required.");
+                }
+                catch (JsonException)
+                {
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await WriteErrorAsync(context, "Invalid JSON body. Specify source, maxMessages (1–100) and optional messageIds for redrive at most once.").ConfigureAwait(false);
+                    return;
+                }
+
                 source = request.Source;
                 maxMessages = request.MaxMessages;
             }
@@ -127,11 +137,6 @@ public static class DeadLetterEndpointRouteBuilderExtensions
                 : await manager.PurgeAsync(source, maxMessages, cancellationToken).ConfigureAwait(false);
             await context.Response.WriteAsJsonAsync(new OperationResult(affected),
                 DeadLetterJsonContext.Default.OperationResult, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (JsonException)
-        {
-            context.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await WriteErrorAsync(context, "Invalid JSON body; provide source, maxMessages (1–100), and optional messageIds for redrive.").ConfigureAwait(false);
         }
         catch (ArgumentException exception)
         {

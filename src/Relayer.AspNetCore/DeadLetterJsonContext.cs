@@ -24,7 +24,7 @@ internal sealed record MaintenanceRequest(string Source, int MaxMessages = 20)
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-    UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
+    AllowDuplicateProperties = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
 [JsonSerializable(typeof(DeadLetterSource[]))]
 [JsonSerializable(typeof(PageSnapshot))]
 [JsonSerializable(typeof(OperationResult))]

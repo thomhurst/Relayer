@@ -157,6 +157,12 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Test]
+    [Arguments("purge", """{"source":"orders","source":"returns"}""")]
+    [Arguments("redrive", """{"source":"orders","source":"returns"}""")]
+    [Arguments("purge", """{"source":"orders","maxMessages":1,"maxMessages":100}""")]
+    [Arguments("redrive", """{"source":"orders","maxMessages":1,"maxMessages":100}""")]
+    [Arguments("purge", """{"source":"orders","messageIds":["selected"],"messageIds":null}""")]
+    [Arguments("redrive", """{"source":"orders","messageIds":["selected"],"messageIds":null}""")]
     [Arguments("redrive", "null")]
     [Arguments("redrive", """{"source":"orders","messageId":["x"]}""")]
     [Arguments("redrive", "{")]
@@ -246,6 +252,21 @@ public sealed class DeadLetterEndpointTests
         using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         await Assert.That(error.RootElement.GetProperty("error").GetString()).IsNotNullOrWhiteSpace();
         await Assert.That(fixture.Manager.Calls).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Manager_json_exception_reaches_application_middleware(bool purge)
+    {
+        await using var fixture = await Fixture.Start();
+        fixture.Manager.Failure = new JsonException("Manager failure");
+
+        using var response = purge
+            ? await fixture.Post("purge", """{"source":"orders"}""")
+            : await fixture.Client.GetAsync("/manage/");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.InternalServerError);
     }
 
     [Test]
@@ -380,6 +401,17 @@ public sealed class DeadLetterEndpointTests
                 });
             builder.Services.AddAuthorization(options => options.AddPolicy("operator", policy => policy.RequireClaim("operator")));
             var app = builder.Build();
+            app.Use(async (context, next) =>
+            {
+                try
+                {
+                    await next(context);
+                }
+                catch (JsonException exception) when (ReferenceEquals(exception, manager.Failure))
+                {
+                    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                }
+            });
             app.UseAuthentication();
             app.UseAuthorization();
             var group = app.MapRelayerDeadLetters("bus", "/manage");
@@ -424,6 +456,7 @@ public sealed class DeadLetterEndpointTests
         public int Count;
         public int Calls;
         public bool Purged;
+        public JsonException? Failure;
         public bool WaitForCancellation;
         public Func<DeadLetterMessage, bool>? Filter;
         public readonly TaskCompletionSource<string> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -431,7 +464,8 @@ public sealed class DeadLetterEndpointTests
 
         public IReadOnlyList<DeadLetterSource> List()
         {
-            Calls++;
+            RecordCall();
+
             return [new("events/Subscriptions/audit", "events")];
         }
 
@@ -490,7 +524,7 @@ public sealed class DeadLetterEndpointTests
 
         private void Record(string source, int count)
         {
-            Calls++;
+            RecordCall();
 
             if (source == "unknown")
             {
@@ -499,6 +533,16 @@ public sealed class DeadLetterEndpointTests
 
             Source = source;
             Count = count;
+        }
+
+        private void RecordCall()
+        {
+            Calls++;
+
+            if (Failure is not null)
+            {
+                throw Failure;
+            }
         }
     }
 }
