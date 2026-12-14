@@ -2008,6 +2008,32 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Rejected_reset_preserves_consumed_history_until_idle_reset()
+    {
+        await using var fixture = await Fixture.Start();
+        var harness = fixture.Harness;
+        await fixture.Send(new Probe(1));
+        await fixture.Idle();
+
+        using (harness.TrackWork())
+        {
+            await Assert.That(() => harness.Reset()).Throws<InvalidOperationException>();
+            await Assert.That(harness.GetConsumed<Probe>().Single().Value).IsEqualTo(1);
+            var earlier = await harness.WaitForConsumedAsync<Probe>().WaitAsync(s_limit);
+            await Assert.That(earlier.Value).IsEqualTo(1);
+        }
+
+        await fixture.Idle();
+        harness.Reset();
+        await Assert.That(harness.GetConsumed<Probe>()).IsEmpty();
+
+        var afterReset = harness.WaitForConsumedAsync<Probe>();
+        await Assert.That(afterReset.IsCompleted).IsFalse();
+        await fixture.Send(new Probe(2));
+        await Assert.That((await afterReset.WaitAsync(s_limit)).Value).IsEqualTo(2);
+    }
+
+    [Test]
     public async Task Wait_for_consumed_matches_deliveries_handled_before_and_after_the_call()
     {
         await using var fixture = await Fixture.Start();
