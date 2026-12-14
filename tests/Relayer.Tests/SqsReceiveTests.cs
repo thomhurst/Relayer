@@ -12,6 +12,7 @@ using Microsoft.Extensions.Options;
 using Relayer.AmazonSqs;
 using Relayer.HealthChecks;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -142,16 +143,26 @@ public sealed class SqsReceiveTests
         time.Advance(TimeSpan.FromHours(11));
         await settlement.SettleAsync(delivery, Disposition.Redeliver(TimeSpan.FromSeconds(1.1)), default);
         await Assert.That(client.Visibility.ToArray()).IsEquivalentTo(new[] { 2 });
+        await AssertOperations("change_visibility");
+
         time.Advance(TimeSpan.FromMinutes(59));
         await Assert.That(async () => await settlement.SettleAsync(delivery, Disposition.Redeliver(TimeSpan.FromMinutes(2)), default)).Throws<InvalidOperationException>();
         await Assert.That(client.Deletes).IsEqualTo(0);
+        await AssertOperations("change_visibility");
+
         await settlement.SettleAsync(delivery, Disposition.Complete, default);
         await Assert.That(client.Deletes).IsEqualTo(1);
-        await settlement.SettleAsync(delivery, Disposition.SettledByHandler, default);
+        await AssertOperations("change_visibility", "delete");
 
-        var operations = metrics.Values.Where(value => value.Name == "messaging.client.operation.duration")
-            .Select(value => value.Tags["messaging.operation.name"]).ToArray();
-        await Assert.That(operations).IsEquivalentTo(new[] { "change_visibility", "delete" });
+        await settlement.SettleAsync(delivery, Disposition.SettledByHandler, default);
+        await AssertOperations("change_visibility", "delete");
+
+        async Task AssertOperations(params string[] expected)
+        {
+            var operations = metrics.Values.Where(value => value.Name == "messaging.client.operation.duration")
+                .Select(value => (string)value.Tags["messaging.operation.name"]!).ToArray();
+            await Assert.That(operations).IsEquivalentTo(expected, CollectionOrdering.Matching);
+        }
     }
 
     [Test]

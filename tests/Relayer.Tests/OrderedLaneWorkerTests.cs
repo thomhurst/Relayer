@@ -1,3 +1,5 @@
+using TUnit.Assertions.Enums;
+
 namespace Relayer.Tests;
 
 public sealed class OrderedLaneWorkerTests
@@ -78,7 +80,7 @@ public sealed class OrderedLaneWorkerTests
             return new(1);
         };
         await Run(worker, TimeProvider.System);
-        await Assert.That(worker.Sent).IsEquivalentTo(new[] { 0, 1 });
+        await Assert.That(worker.Sent).IsEquivalentTo(new[] { 0, 1 }, CollectionOrdering.Matching);
         await Assert.That(worker.Errors).IsEqualTo(1);
         await Assert.That(worker.Releases).IsEqualTo(1);
     }

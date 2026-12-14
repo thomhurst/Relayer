@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using Relayer.AzureServiceBus;
 using Relayer.InMemory;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -167,7 +168,7 @@ public class SendCounterTests
             await transport.SendBatchAsync(messages, default);
         }
 
-        await Assert.That(metrics.Sent.Select(item => item.Count)).IsEquivalentTo(fail ? new long[] { 2 } : new long[] { 2, 2, 1 });
+        await Assert.That(metrics.Sent.Select(item => item.Count)).IsEquivalentTo(fail ? new long[] { 2 } : new long[] { 2, 2, 1 }, CollectionOrdering.Matching);
         await Assert.That(metrics.Sent.All(item => item.Destination == "orders")).IsTrue();
     }
 
@@ -208,7 +209,7 @@ public class SendCounterTests
             await transport.SendBatchAsync(messages, default);
         }
 
-        await Assert.That(metrics.Sent.Select(item => item.Destination!)).IsEquivalentTo(fail ? new[] { "orders" } : new[] { "orders", "events", "orders" });
+        await Assert.That(metrics.Sent.Select(item => item.Destination!)).IsEquivalentTo(fail ? new[] { "orders" } : new[] { "orders", "events", "orders" }, CollectionOrdering.Matching);
         await Assert.That(metrics.Sent.Sum(item => item.Count)).IsEqualTo(fail ? 1 : 3);
     }
 
