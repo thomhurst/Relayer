@@ -12,6 +12,42 @@ foreach ($definition in $ast.EndBlock.Statements) {
     }
 }
 
+# Exercise the real issue sort without a live survey or starting a worker.
+& {
+    function Get-MainCandidate { }
+    function Get-OpenPrs { }
+    function Get-StrandedBranches { @{} }
+    function Get-IssueFingerprint { 'unchanged' }
+    function Get-OpenIssues {
+        foreach ($number in 1..5) {
+            [pscustomobject]@{
+                number = $number
+                title = @('', 'General', 'Logging', 'Fix .NET unread count', 'Other', 'Blocked')[$number]
+                labels = @{ nodes = @(if ($number -eq 2) { @{ name = 'accessibility' } }) }
+                assignees = @{ nodes = @() }
+                issueDependenciesSummary = @{ blockedBy = [int]($number -eq 5); blocking = 0 }
+                subIssuesSummary = @{ total = 0; completed = 0 }
+                closedByPullRequestsReferences = @{ nodes = @() }
+                comments = @{ totalCount = 0 }
+            }
+        }
+    }
+    $surveyStats = @{}
+    $script:promoted = [Collections.Generic.HashSet[int]]::new()
+    $skill = Join-Path $PSScriptRoot 'SKILL.md'
+    $InitialPrompt = "Prioritise .NET unread count, accessibility and #4 and #5.`nCheck logging."
+    $focusTerms = Get-FocusTerms $InitialPrompt
+    $guided = @(Get-Candidates)
+    if (($guided.Number -join ',') -ne '4,3,2,1') { throw "Unexpected prompt order: $($guided.Number)" }
+    foreach ($item in $guided[0,1] + @([pscustomobject]@{ Kind = 'triage'; Items = $guided })) {
+        if (-not (Get-Prompt $item).Contains($InitialPrompt)) { throw "Missing guidance for $($item.Kind)" }
+    }
+    foreach ($text in '', 'Check logging.', 'Prefer networking') {
+        $focusTerms = Get-FocusTerms $text
+        if (((Get-Candidates).Number -join ',') -ne '1,2,3,4') { throw "Unexpected priority for '$text'" }
+    }
+}
+
 function Assert-Equal($Actual, $Expected, [string]$Message) {
     $actualJson = ConvertTo-Json -InputObject $Actual -Compress -Depth 10
     $expectedJson = ConvertTo-Json -InputObject $Expected -Compress -Depth 10
@@ -379,23 +415,25 @@ Assert-Equal (Get-DeferCategory 'deferred #50 [human]: x') 'human' 'A deferral n
 # the same workflow on the same head.
 $script:runs = @{ 'view 111' = '{"headSha":"abc","workflowDatabaseId":9}'; 'list abc 9' = '[{"status":"in_progress"}]' }
 # Keep simulated gh failures out of the Actions wrapper, which exits with the global status.
-$beforeRunChecks = $global:LASTEXITCODE
-function gh {
-    $script:LASTEXITCODE = 0
-    $key = if ($args[1] -eq 'view') { "view $($args[2])" } else { "list $($args[$args.IndexOf('--commit') + 1]) $($args[$args.IndexOf('--workflow') + 1])" }
-    if (-not $script:runs.ContainsKey($key)) { $script:LASTEXITCODE = 1; return }
-    $script:runs[$key]
+$beforeRunChecks = $LASTEXITCODE
+& {
+    $local:LASTEXITCODE = 0
+    $mockExitCode = Get-Variable LASTEXITCODE -Scope Local
+    function gh {
+        $mockExitCode.Value = 0
+        $key = if ($args[1] -eq 'view') { "view $($args[2])" } else { "list $($args[$args.IndexOf('--commit') + 1]) $($args[$args.IndexOf('--workflow') + 1])" }
+        if (-not $script:runs.ContainsKey($key)) { $mockExitCode.Value = 1; return }
+        $script:runs[$key]
+    }
+    $runCompleted = @{}
+    Assert-Equal (Test-RunCompleted '111') $false 'A wait on a cancelled run must follow the newest run for its head'
+    $script:runs['list abc 9'] = '[{"status":"completed"}]'
+    $runCompleted = @{}
+    Assert-Equal (Test-RunCompleted '111') $true 'A wait ends when the newest run for its head completes'
+    $runCompleted = @{}
+    Assert-Equal (Test-RunCompleted '404') $true 'A run that cannot be read cannot be waited on'
+    Assert-Equal $mockExitCode.Value 1 'Missing run must simulate a failed gh command'
 }
-$runCompleted = @{}
-Assert-Equal (Test-RunCompleted '111') $false 'A wait on a cancelled run must follow the newest run for its head'
-$script:runs['list abc 9'] = '[{"status":"completed"}]'
-$runCompleted = @{}
-Assert-Equal (Test-RunCompleted '111') $true 'A wait ends when the newest run for its head completes'
-$runCompleted = @{}
-Assert-Equal (Test-RunCompleted '404') $true 'A run that cannot be read cannot be waited on'
-Assert-Equal $script:LASTEXITCODE 1 'Missing run must simulate a failed gh command'
-Remove-Item Function:gh
-Remove-Variable LASTEXITCODE -Scope Script
 Assert-Equal $LASTEXITCODE $beforeRunChecks 'Mock gh failure must not change the caller exit code'
 
 # -Stop touches the shared stop file, which every running driver honours.
