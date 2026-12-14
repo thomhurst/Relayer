@@ -52,15 +52,25 @@ await using (var scope = app.Services.CreateAsyncScope())
     await schema.ExecuteNonQueryAsync();
 }
 
-app.MapPost("/orders/{id}", async (string id, OrdersDbContext db, CancellationToken cancellationToken) =>
+if (app.Configuration["CommitOnly"] is { Length: > 0 } orderId)
+{
+    // Leave a committed row for recovery without ever starting the hosted dispatchers.
+    await using var scope = app.Services.CreateAsyncScope();
+    await SaveOrderAsync(orderId, scope.ServiceProvider.GetRequiredService<OrdersDbContext>(), CancellationToken.None);
+    return;
+}
+
+app.MapPost("/orders/{id}", SaveOrderAsync);
+app.Run();
+
+static async Task<IResult> SaveOrderAsync(string id, OrdersDbContext db, CancellationToken cancellationToken)
 {
     using var outbox = db.EnlistRelayerOutbox();
     db.Orders.Add(new Order { Id = id });
     await outbox.EnqueueAsync(new OrderPlaced(id), cancellationToken);
     await db.SaveChangesAsync(cancellationToken);
     return Results.Accepted();
-});
-app.Run();
+}
 
 [Message("samples.kafka.order-placed", Version = 1)]
 public sealed record OrderPlaced(string OrderId);
@@ -78,11 +88,17 @@ public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) :
     public DbSet<Order> Orders => Set<Order>();
 }
 
-public sealed class OrderPlacedHandler(ILogger<OrderPlacedHandler> logger) : IHandler<OrderPlaced>
+public sealed class OrderPlacedHandler(ILogger<OrderPlacedHandler> logger, IConfiguration configuration) : IHandler<OrderPlaced>
 {
     public ValueTask HandleAsync(OrderPlaced message, MessageContext context, CancellationToken cancellationToken)
     {
         logger.LogInformation("Received committed order {OrderId}", message.OrderId);
+
+        if (context.Attempt == 1 && message.OrderId == configuration["FailFirstFor"])
+        {
+            throw new InvalidOperationException("Simulated failure after logging and before inbox commit.");
+        }
+
         return ValueTask.CompletedTask;
     }
 }

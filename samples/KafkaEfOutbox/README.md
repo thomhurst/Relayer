@@ -59,6 +59,40 @@ docker exec relayer-sample-postgres psql -U postgres -d orders -c 'SELECT id, de
 
 After successful dispatch the outbox row is deleted. Delivery is at-least-once: a crash after Kafka accepts a record but before row deletion may send it again. The sample sends unkeyed records through unordered outbox dispatch. Its Kafka consumer uses the default concurrency of one. With [key-ordered parallelism](https://relayer.tomlonghurst.dev/docs/transports/kafka#parallelism-commits-and-rebalances), unkeyed records still share one lane within each partition. See [EF enlistment](https://relayer.tomlonghurst.dev/docs/reference/ef-core-outbox), [direct dispatch](https://relayer.tomlonghurst.dev/docs/reference/direct-dispatch) and [recovery](https://relayer.tomlonghurst.dev/docs/reference/postgres-maintenance).
 
+## Replay a committed order
+
+Stop all sample hosts using this database. Keep both containers running and use a fresh order ID.
+With the same environment variables, commit one order and exit before any hosted worker starts:
+
+```shell
+dotnet run -c Release --project samples/KafkaEfOutbox -- --CommitOnly recovery-1
+```
+
+This uses the HTTP endpoint's save routine without starting the web server. It leaves the same
+database state as a crash between commit and dispatch. Run the queries above. Expect `recovery-1`
+and a pending `sample-orders` row. Note its `id`. No handler has run for that row.
+
+Restart without `--CommitOnly`. Fail the first billing attempt for this order after logging:
+
+```shell
+dotnet run -c Release --project samples/KafkaEfOutbox -- --urls http://localhost:5081 --FailFirstFor recovery-1
+```
+
+Allow time for the recovery delay and maintenance sweep. Expect `Received committed order recovery-1`,
+a simulated failure, then the same log line on retry. The first transaction rolls back its inbox
+insert. It cannot retract the log line. After retry succeeds, repeat the queries and inspect receipts:
+
+```shell
+docker exec relayer-sample-postgres psql -U postgres -d orders -c 'SELECT consumer, message_id FROM relayer_inbox;'
+```
+
+The order remains, the pending row is gone and one `sample-billing` receipt matches the original
+outbox ID. Restart normally with the same database and consumer group. Expect no further billing
+log for this order, even if Kafka replays it while the receipt exists. See
+[what survives a failure](../../website/docs/guides/reliability.md) for the other crash windows.
+
+## Clean up
+
 Stop the application first, then remove only these demonstration containers:
 
 ```shell

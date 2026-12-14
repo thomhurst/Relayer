@@ -3,6 +3,8 @@ title: Failure handling
 description: "Classify errors, retry in process, redeliver with delay and dead-letter with full error history, using native broker features where they exist."
 ---
 
+See [what survives a failure](reliability.md) to decide which effects must be safe to repeat.
+
 Configure the failure policy on the consumer you register with your transport. For example,
 Kafka supports in-process retries and durable dead-letter copies:
 
