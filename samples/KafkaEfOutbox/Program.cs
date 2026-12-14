@@ -10,6 +10,8 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Orders")
     ?? throw new InvalidOperationException("Set ConnectionStrings__Orders to a PostgreSQL connection string.");
 var bootstrapServers = builder.Configuration["Kafka:BootstrapServers"] ?? "localhost:9092";
+var ordersTopic = builder.Configuration["Kafka:OrdersTopic"] ?? "sample-orders";
+var billingGroup = builder.Configuration["Kafka:BillingGroup"] ?? "sample-billing";
 // Application-owned data source outlives every hosted dispatcher and DbContext.
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
 builder.Services.AddDbContext<OrdersDbContext>(options => options.UseNpgsql(dataSource));
@@ -28,14 +30,14 @@ builder.Services.AddRelayer(relayer =>
             options.ConfigureConsumer = consumer => consumer.WithAutoOffsetReset(AutoOffsetReset.Earliest);
         });
         // The combined outbox registration also handles ordered and scheduled rows when needed.
-        kafka.Send<OrderPlaced>("sample-orders");
-        kafka.Consume("sample-orders", consumer =>
+        kafka.Send<OrderPlaced>(ordersTopic);
+        kafka.Consume(ordersTopic, consumer =>
         {
-            consumer.Options.Group = "sample-billing";
+            consumer.Options.Group = billingGroup;
             consumer.Failures(new FailureOptions
             {
                 RetryDelays = [TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500)],
-                DeadLetterEndpoint = "sample-orders.errors"
+                DeadLetterEndpoint = ordersTopic + ".errors"
             });
             consumer.EntityFrameworkCore<OrdersDbContext>("sample-billing");
             consumer.Handler<OrderPlacedHandler>();
