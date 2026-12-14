@@ -575,7 +575,14 @@ public class ChangeCaptureTests
         var interval = TimeSpan.FromTicks(ticks);
         var expectedPeriod = TimeSpan.FromMilliseconds(milliseconds);
         using var worker = new PostgreSqlChangeCaptureWorker(source,
-            () => new(fixture.ConnectionString) { WalReceiverStatusInterval = TimeSpan.FromMilliseconds(25) },
+            // Keep Npgsql's feedback timer from breaking the connector while the reader observes
+            // pg_terminate_backend (npgsql/npgsql#6700). Only the replacement needs to acknowledge WAL.
+            () => new(fixture.ConnectionString)
+            {
+                WalReceiverStatusInterval = clock.ReconnectDelay.Task.IsCompleted
+                    ? TimeSpan.FromMilliseconds(25)
+                    : Timeout.InfiniteTimeSpan
+            },
             new()
             {
                 Slot = new(Slot),
