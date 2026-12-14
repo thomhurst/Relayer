@@ -72,9 +72,47 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Test]
+    [Arguments("/manage/messages?source=orders&maxMessages=1", 1)]
+    [Arguments("/manage/messages?source=orders&maxMessages=100", 100)]
+    [Arguments("/manage/messages?source=orders", 20)]
+    public async Task Messages_forwards_inclusive_bounds_and_default_page_size(string path, int expectedCount)
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Client.GetAsync(path);
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(fixture.Manager.Count).IsEqualTo(expectedCount);
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(100)]
+    public async Task Purge_forwards_inclusive_scan_bounds(int maxMessages)
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Post("purge", $$"""{"source":"orders","maxMessages":{{maxMessages}}}""");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(fixture.Manager.Purged).IsTrue();
+        await Assert.That(fixture.Manager.Count).IsEqualTo(maxMessages);
+    }
+
+    [Test]
+    [Arguments("no")]
+    [Arguments("0")]
+    [Arguments("101")]
+    public async Task Messages_rejects_invalid_max_messages_before_calling_manager(string maxMessages)
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Client.GetAsync($"/manage/messages?source=orders&maxMessages={maxMessages}");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
+        await Assert.That(await response.Content.ReadAsStringAsync()).Contains("error");
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(0);
+    }
+
+    [Test]
     [Arguments("/manage/messages")]
-    [Arguments("/manage/messages?source=orders&maxMessages=no")]
-    [Arguments("/manage/messages?source=orders&maxMessages=0")]
     [Arguments("/manage/messages?source=a&source=b")]
     [Arguments("/manage/messages?source=orders&cursor=a&cursor=b")]
     [Arguments("/manage/messages?source=unknown")]
