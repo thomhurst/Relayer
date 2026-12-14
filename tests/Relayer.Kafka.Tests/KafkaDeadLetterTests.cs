@@ -101,12 +101,18 @@ public class KafkaDeadLetterTests
         }, token);
         await producer.ForTopic(source).ProduceAsync("last"u8.ToArray(), "last"u8.ToArray(), new Headers(), token);
         var first = await manager.PeekAsync(source, 1, cancellationToken: token);
-        var native = first.Messages.Single().Features.GetRequired<KafkaDeadLetterFeature>().Record;
+        var tombstone = first.Messages.Single();
+        await Assert.That(tombstone.HasByteBody).IsTrue();
+        await Assert.That(tombstone.Body.IsEmpty).IsTrue();
+        var native = tombstone.Features.GetRequired<KafkaDeadLetterFeature>().Record;
         await Assert.That(native.Value).IsNull();
         await Assert.That(native.Key!).IsEquivalentTo(new byte[] { 0, 255 }, CollectionOrdering.Matching);
         await Assert.That(native.Headers[1].IsValueNull).IsTrue();
         var second = await manager.PeekAsync(source, 1, first.NextCursor, token);
-        await Assert.That(second.Messages.Single().Features.GetRequired<KafkaDeadLetterFeature>().Record.Value.Length).IsEqualTo(0);
+        var emptyMessage = second.Messages.Single();
+        await Assert.That(emptyMessage.HasByteBody).IsTrue();
+        await Assert.That(emptyMessage.Body.IsEmpty).IsTrue();
+        await Assert.That(emptyMessage.Features.GetRequired<KafkaDeadLetterFeature>().Record.Value.Length).IsEqualTo(0);
         await Assert.That((await manager.PeekAsync(source, 1, cancellationToken: token)).Messages.Single().MessageId).IsEqualTo(first.Messages[0].MessageId);
 
         // A filter cannot acknowledge past an unmatched record in the same partition.
@@ -142,6 +148,8 @@ public class KafkaDeadLetterTests
         await Assert.That(await manager.PurgeAsync(source, 2, token)).IsEqualTo(2);
         var remaining = await manager.PeekAsync(source, 3, cancellationToken: token);
         await Assert.That(remaining.Messages.Count).IsEqualTo(1);
+        await Assert.That(remaining.Messages[0].HasByteBody).IsTrue();
+        await Assert.That(remaining.Messages[0].Body.ToArray()).IsEquivalentTo("last"u8.ToArray(), CollectionOrdering.Matching);
         await Assert.That(remaining.Messages[0].Features.GetRequired<KafkaDeadLetterFeature>().Record.Offset).IsEqualTo(2L);
         await Assert.That(await resumed.RedriveAsync(source, maxMessages: 3, cancellationToken: token)).IsEqualTo(1);
         await Assert.That(await resumed.RedriveAsync(source, maxMessages: 3, cancellationToken: token)).IsEqualTo(0);
