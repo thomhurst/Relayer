@@ -104,6 +104,14 @@ Count one `StreamingPull` call per stream, which can carry many deliveries. The 
 
 Relayer’s ack and nack spans cover callback decisions. The SDK can group acknowledgements in one RPC. The fixture verifies acknowledged IDs separately and checks immediate nack through a zero deadline and redelivery. Pub/Sub cannot update failure attributes on redelivery or dead-letter on demand with those attributes. The hosted pipeline tests an in-process retry and a dead-letter publish that preserves the original W3C context. The emulator does not verify production dead-letter policies or exactly-once delivery. Allocation checks stay in `GooglePubSubAllocationTests`.
 
+### PostgreSQL local transport
+
+Run `dotnet test -c Release --project tests/Relayer.Outbox.PostgreSql.Tests --treenode-filter "/*/*/LocalTelemetryTests/*"` with Docker. Set `TUNIT_DISABLE_HTML_REPORTER=true` to exercise the drop sampler directly. If another listener overrides sampling, the fixture detaches its own Relayer source. Npgsql listeners are process-wide, so the tests filter by a unique pool name. Another listener can still enable native work.
+
+The tests enable pooling for each isolated database. Npgsql records SQL command spans, execution counter changes, command durations and physical connection creation times. Schema setup, polling and settlement can all issue SQL. Compare durations with command starts and stops. Count Relayer sends at insertion, process attempts per claimed row and completion on successful settlement. Local sends have no separate broker timer.
+
+The maximum batch size is one. A duplicate UUID rejects the second batch insert. The first row fails processing twice and moves to the dead-letter table. Both attempts link to the original creation span. The dispatcher owns retries and dead letters, so the shared broker disposition cases skip them. The test makes the retry due explicitly and excludes elapsed backoff, server-side statistics and allocation measurements.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.
