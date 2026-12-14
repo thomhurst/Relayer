@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.TestFixtures;
 
@@ -208,7 +209,7 @@ public abstract class OutboxMaintenanceContractTests
         await Assert.That(await worker.SweepAsync()).IsEqualTo(1);
         await Assert.That(await worker.SweepAsync()).IsEqualTo(0);
         await Assert.That(transport.Ids.SequenceEqual([Id(2), Id(8)])).IsTrue();
-        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 7, 8, 9 });
+        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 7, 8, 9 }, CollectionOrdering.Matching);
         await Assert.That(transport.LastDeliverAt).IsNull();
         await Assert.That(transport.LastOutboxDelayElapsed).IsTrue();
         await Assert.That(await fixture.Count(Table.Outbox)).IsEqualTo(6L);

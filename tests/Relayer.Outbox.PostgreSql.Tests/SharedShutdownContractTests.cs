@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using Relayer.TestFixtures;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -200,7 +201,7 @@ public sealed class SharedShutdownContractTests : OutboxShutdownContractTests
             while (await reader.ReadAsync())
             {
                 ids.Add(reader.GetGuid(0));
-                await Assert.That(reader.GetFieldValue<byte[]>(1)).IsEquivalentTo(new byte[] { 7, 8, 9 });
+                await Assert.That(reader.GetFieldValue<byte[]>(1)).IsEquivalentTo(new byte[] { 7, 8, 9 }, CollectionOrdering.Matching);
             }
 
             await Assert.That(ids).IsEquivalentTo(kind == "direct" ? new[] { _future } : new[] { _first, _second, _future });

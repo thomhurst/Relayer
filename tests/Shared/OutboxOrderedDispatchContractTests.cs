@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.TestFixtures;
 
@@ -62,7 +63,7 @@ public abstract class OutboxOrderedDispatchContractTests
         await fixture.MakeReady(Id(2)); // Retry eligibility may include a durable backoff.
         await Assert.That(await worker.DispatchLaneAsync(0)).IsEqualTo(2);
         await Assert.That(transport.Ids.SequenceEqual([Id(2), Id(1)])).IsTrue();
-        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 7, 8, 9 });
+        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 7, 8, 9 }, CollectionOrdering.Matching);
         await Assert.That(transport.LastKey).IsEqualTo("customer-Ã©");
         await Assert.That(transport.LastDeliverAt).IsNull();
         await Assert.That(await fixture.ReadRows()).IsEquivalentTo(new[] { new Row(Id(3), 0, null, false, false) });

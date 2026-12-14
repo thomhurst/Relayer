@@ -9,6 +9,7 @@ using Dekaf.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Kafka.Tests;
 
@@ -102,7 +103,7 @@ public class KafkaDeadLetterTests
         var first = await manager.PeekAsync(source, 1, cancellationToken: token);
         var native = first.Messages.Single().Features.GetRequired<KafkaDeadLetterFeature>().Record;
         await Assert.That(native.Value).IsNull();
-        await Assert.That(native.Key!).IsEquivalentTo(new byte[] { 0, 255 });
+        await Assert.That(native.Key!).IsEquivalentTo(new byte[] { 0, 255 }, CollectionOrdering.Matching);
         await Assert.That(native.Headers[1].IsValueNull).IsTrue();
         var second = await manager.PeekAsync(source, 1, first.NextCursor, token);
         await Assert.That(second.Messages.Single().Features.GetRequired<KafkaDeadLetterFeature>().Record.Value.Length).IsEqualTo(0);
@@ -122,7 +123,7 @@ public class KafkaDeadLetterTests
         var deleted = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token))!.Value;
         var empty = (await reader.ConsumeOneAsync(TimeSpan.FromSeconds(10), token))!.Value;
         await Assert.That(deleted.Value).IsNull();
-        await Assert.That(deleted.Key!).IsEquivalentTo(native.Key!);
+        await Assert.That(deleted.Key!).IsEquivalentTo(native.Key!, CollectionOrdering.Matching);
         await Assert.That(deleted.Headers[0].Key).IsEqualTo("duplicate");
         await Assert.That(deleted.Headers[1].IsValueNull).IsTrue();
         await Assert.That(empty.Value.Length).IsEqualTo(0);
