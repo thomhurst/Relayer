@@ -12,6 +12,7 @@ using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Testing;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Nats.Tests;
 
@@ -570,7 +571,7 @@ public class NatsExecutionTests
         var dead = await js.GetConsumerAsync(events, "dead_reader", token);
         var copy = await dead.NextAsync(NatsRawSerializer<byte[]>.Default, cancellationToken: token);
         await Assert.That(copy).IsNotNull();
-        await Assert.That(copy!.Data).IsEquivalentTo(poison);
+        await Assert.That(copy!.Data).IsEquivalentTo(poison, CollectionOrdering.Matching);
         await Assert.That(copy.Headers!["original"].ToArray()).IsEquivalentTo(new string?[] { "first", "second" });
         await Assert.That(copy.Headers.TryGetLastValue("original", out var last)).IsTrue();
         await Assert.That(last).IsEqualTo("second");
@@ -765,7 +766,7 @@ public class NatsExecutionTests
         var reader = await js.GetConsumerAsync(deadStream, "dead_reader", token);
         var copy = await reader.NextAsync(NatsRawSerializer<byte[]>.Default, cancellationToken: token);
         await Assert.That(copy).IsNotNull();
-        await Assert.That(copy!.Data).IsEquivalentTo(poison);
+        await Assert.That(copy!.Data).IsEquivalentTo(poison, CollectionOrdering.Matching);
         await Assert.That(copy.Headers!["ce-id"].ToString()).IsEqualTo("preserved-id");
         await Assert.That(copy.Headers["application"].ToString()).IsEqualTo("preserved-value");
 
@@ -864,14 +865,14 @@ public class NatsExecutionTests
         var reader = await js.GetConsumerAsync(deadStream, "dead_reader", token);
         var previous = await reader.NextAsync(NatsRawSerializer<byte[]>.Default, cancellationToken: token);
         await Assert.That(previous).IsNotNull();
-        await Assert.That(previous!.Data).IsEquivalentTo(retained);
+        await Assert.That(previous!.Data).IsEquivalentTo(retained, CollectionOrdering.Matching);
         await previous.AckAsync(new()
         {
             DoubleAck = true
         }, token);
         var copy = await reader.NextAsync(NatsRawSerializer<byte[]>.Default, cancellationToken: token);
         await Assert.That(copy).IsNotNull();
-        await Assert.That(copy!.Data).IsEquivalentTo(poison);
+        await Assert.That(copy!.Data).IsEquivalentTo(poison, CollectionOrdering.Matching);
         await Assert.That(copy.Headers!["application"].ToString()).IsEqualTo("preserved-value");
         await Assert.That((await js.GetStreamAsync(deadStream, cancellationToken: token)).Info.State.Messages).IsEqualTo(2L);
         await Assert.That(copy.Headers.ContainsKey("Nats-Rollup")).IsFalse();
@@ -964,7 +965,7 @@ public class NatsExecutionTests
             Expires = TimeSpan.FromSeconds(5)
         }, token);
         await Assert.That(copy).IsNotNull();
-        await Assert.That(copy!.Data).IsEquivalentTo(JsonSerializer.SerializeToUtf8Bytes(message, NatsExecutionJson.Default.ExecutionMessage));
+        await Assert.That(copy!.Data).IsEquivalentTo(JsonSerializer.SerializeToUtf8Bytes(message, NatsExecutionJson.Default.ExecutionMessage), CollectionOrdering.Matching);
         await Assert.That(copy.Headers!.ContainsKey("Nats-TTL")).IsFalse();
         await Assert.That(copy.Headers["ce-id"].ToString()).IsEqualTo("ttl-message");
         await Assert.That(copy.Headers["custom"].ToString()).IsEqualTo("native");
@@ -1075,7 +1076,7 @@ public class NatsExecutionTests
             Expires = TimeSpan.FromSeconds(5)
         }, token);
         await Assert.That(copy).IsNotNull();
-        await Assert.That(copy!.Data).IsEquivalentTo(JsonSerializer.SerializeToUtf8Bytes(message, NatsExecutionJson.Default.ExecutionMessage));
+        await Assert.That(copy!.Data).IsEquivalentTo(JsonSerializer.SerializeToUtf8Bytes(message, NatsExecutionJson.Default.ExecutionMessage), CollectionOrdering.Matching);
         var headers = copy.Headers!;
         await Assert.That(headers.ContainsKey("Nats-Schedule")).IsFalse();
         await Assert.That(headers.ContainsKey("Nats-Schedule-Target")).IsFalse();
