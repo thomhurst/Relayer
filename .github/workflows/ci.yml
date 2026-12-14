@@ -141,12 +141,22 @@ jobs:
         # Keep image acquisition outside Kafka's lifecycle deadline and
         # PostgreSQL/MySQL bounded docker run commands.
         run: |
-          docker pull apache/kafka:4.0.2
-          docker pull postgres:18-alpine
-          docker pull mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04
-          docker pull mysql:8.4
-          docker pull gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935
-          docker pull ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa
+          # Bound each cold pull separately so a stalled layer cannot consume the job.
+          pull_image() {
+            echo "Pulling $1"
+            timeout --kill-after=10s 3m docker pull "$1" || {
+              status=$?
+              echo "::error::Failed to pull $1 (exit $status, timeout 3m)"
+              exit "$status"
+            }
+          }
+          pull_image apache/kafka:4.0.2
+          pull_image postgres:18-alpine
+          pull_image mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04
+          pull_image mysql:8.4
+          pull_image gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935
+          pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa
+
           mkdir -p .artifacts/ci-test-failure .artifacts/docker-teardown
           bash scripts/Watch-DockerTeardown.sh .artifacts/docker-teardown &
           watcher=$!
