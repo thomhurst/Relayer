@@ -268,9 +268,10 @@ internal sealed class RabbitMqSendOperation : IValueTaskSource
                         break;
                     case Stage.Recover:
                         _pending.GetResult();
-                        // Channel contention and recovery must not extend an absolute delivery deadline.
+                        _publisher!.Prepare(_message);
+                        // Native configuration can outlast the deadline. Use one sample for headers and routing.
                         var delay = _endpoint.Delay(_message.DeliverAt);
-                        _publisher!.Prepare(_message, delay);
+                        _publisher.ApplyDelay(delay);
                         _token.ThrowIfCancellationRequested();
 
                         _endpoint.Telemetry?.RecordSent();

@@ -32,14 +32,14 @@ public class RabbitMqPublisherTests
         {
             new("traceparent", new("original")),
             new("tracestate", new("original-state")),
-        }), 0);
+        }));
         var headers = publisher.Properties.Headers!;
         headers["tracestate"] = "replacement-state";
         headers["traceparent"] = "replacement";
         await Assert.That(headers["traceparent"]).IsEqualTo("original");
         await Assert.That(headers["tracestate"]).IsEqualTo("original-state");
         publisher.Clear();
-        publisher.Prepare(new("orders", default), 0);
+        publisher.Prepare(new("orders", default));
         headers = publisher.Properties.Headers!;
         headers["traceparent"] = "new";
         headers["tracestate"] = "new-state";
@@ -88,7 +88,7 @@ public class RabbitMqPublisherTests
             new("second", new(bytes.AsMemory(8, 6))),
         };
         var message = new OutgoingMessage("orders", default, headers);
-        publisher.Prepare(message, 0);
+        publisher.Prepare(message);
         var first = publisher.Properties.Headers!["first"]!;
         var second = publisher.Properties.Headers["second"]!;
         await Assert.That((ReadOnlyMemory<byte>)first).IsEqualTo(headers[0].Value.Utf8);
@@ -99,7 +99,7 @@ public class RabbitMqPublisherTests
 
         headers[0] = new("first", new(new byte[1026].AsMemory(1, 1024)));
         var before = GC.GetAllocatedBytesForCurrentThread();
-        publisher.Prepare(message, 0);
+        publisher.Prepare(message);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         await Assert.That(allocated).IsEqualTo(0L);
         await Assert.That(ReferenceEquals(first, publisher.Properties.Headers!["first"])).IsTrue();
@@ -116,7 +116,7 @@ public class RabbitMqPublisherTests
         for (var i = 0; i <= RabbitMqPublisher.CacheCapacity; i++)
         {
             headers[0] = new("content-type", new(System.Text.Encoding.UTF8.GetBytes($"application/type-{i}")));
-            publisher.Prepare(new("orders", default, headers), 0);
+            publisher.Prepare(new("orders", default, headers));
 
             if (i == 0)
             {
@@ -128,7 +128,7 @@ public class RabbitMqPublisherTests
         }
 
         headers[0] = new("content-type", new("application/type-0"u8.ToArray()));
-        publisher.Prepare(new("orders", default, headers), 0);
+        publisher.Prepare(new("orders", default, headers));
         await Assert.That(publisher.Properties.ContentType).IsEqualTo(first);
         await Assert.That(ReferenceEquals(first, publisher.Properties.ContentType)).IsFalse();
     }
@@ -165,7 +165,8 @@ public class RabbitMqPublisherTests
 
         for (var i = 0; i < 1000; i++)
         {
-            publisher.Prepare(i % 2 == 0 ? first : second, i);
+            publisher.Prepare(i % 2 == 0 ? first : second);
+            publisher.ApplyDelay(i);
             publisher.Clear();
         }
 
@@ -173,7 +174,8 @@ public class RabbitMqPublisherTests
 
         for (var i = 0; i < 1000; i++)
         {
-            publisher.Prepare(i % 2 == 0 ? first : second, i);
+            publisher.Prepare(i % 2 == 0 ? first : second);
+            publisher.ApplyDelay(i);
             publisher.Clear();
         }
 

@@ -41,7 +41,8 @@ public class RabbitMqHeaderCacheBenchmarks
     [Benchmark]
     public void Prepare()
     {
-        _publisher.Prepare(_messages[_next], 0);
+        _publisher.Prepare(_messages[_next]);
+        _publisher.ApplyDelay(0);
         _publisher.Clear();
 
         if (++_next == Shapes)

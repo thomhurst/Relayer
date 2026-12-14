@@ -11,6 +11,10 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
     private readonly RabbitMqTopology _topology;
     // Startup, topology and shutdown only. No per-message synchronization is introduced here.
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    // An expired stop can bypass _lifecycle. Serialize its invalidation with publisher installation.
+    private readonly Lock _admission = new();
+    private long _stopVersion;
+    private int _activeStops;
     private IConnection? _connection;
     private bool _disposed;
 
@@ -92,16 +96,52 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
     // Opens the connection and publisher channels so sending works before the consumers start.
     internal async Task ConnectAsync(CancellationToken cancellationToken)
     {
+        long version;
+
+        lock (_admission)
+        {
+            if (_activeStops != 0)
+            {
+                throw new InvalidOperationException($"RabbitMQ transport '{Name}' is stopping.");
+            }
+
+            version = _stopVersion;
+        }
+
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _connection ??= await _factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
 
             if (_publishers is not null)
             {
                 return;
+            }
+
+            var connection = _connection;
+
+            if (connection is null)
+            {
+                connection = await _factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                bool interrupted;
+
+                lock (_admission)
+                {
+                    interrupted = version != _stopVersion;
+
+                    if (!interrupted)
+                    {
+                        _connection = connection;
+                    }
+                }
+
+                if (interrupted)
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                    throw new InvalidOperationException($"RabbitMQ transport '{Name}' is not connected. Stop interrupted startup.");
+                }
             }
 
             var publishers = System.Threading.Channels.Channel.CreateBounded<RabbitMqPublisher>(
@@ -114,11 +154,19 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
             {
                 for (var i = 0; i < _publisherCount; i++)
                 {
-                    publishers.Writer.TryWrite(new(await _connection.CreateChannelAsync(
+                    publishers.Writer.TryWrite(new(await connection.CreateChannelAsync(
                         _publisherChannelOptions, cancellationToken).ConfigureAwait(false)));
                 }
 
-                Volatile.Write(ref _publishers, publishers);
+                lock (_admission)
+                {
+                    if (version != _stopVersion)
+                    {
+                        throw new InvalidOperationException($"RabbitMQ transport '{Name}' is not connected. Stop interrupted startup.");
+                    }
+
+                    Volatile.Write(ref _publishers, publishers);
+                }
             }
             catch
             {
@@ -197,12 +245,23 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
     {
         var entered = await EnterStopAsync(cancellationToken).ConfigureAwait(false);
 
+        lock (_admission)
+        {
+            _stopVersion++;
+            _activeStops++;
+        }
+
         try
         {
             await CloseAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
+            lock (_admission)
+            {
+                _activeStops--;
+            }
+
             if (entered)
             {
                 _lifecycle.Release();

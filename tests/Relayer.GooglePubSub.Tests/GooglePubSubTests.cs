@@ -332,6 +332,70 @@ public class GooglePubSubTests
     }
 
     [Test]
+    public async Task Startup_waits_for_rollback_and_preserves_both_failures()
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(relayer => relayer.GooglePubSub("events", transport =>
+            transport.Options.Configure(options =>
+            {
+                options.Publisher = new UnusedPublisher();
+                options.Subscriber = new UnusedSubscriber();
+            })));
+        await using var provider = services.BuildServiceProvider();
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var transport = provider.GetRequiredKeyedService<GooglePubSubTransport>("events");
+        var startup = new InvalidOperationException("startup");
+        var shutdown = new InvalidOperationException("shutdown");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new RollbackSubscriber(Task.FromException(shutdown));
+        var second = new RollbackSubscriber(release.Task);
+        transport.Consumers.Add(new(() => first, tracing, "orders", transport));
+        transport.Consumers.Add(new(() => second, tracing, "orders", transport));
+        transport.Consumers.Add(new(() => throw startup, tracing, "orders", transport));
+
+        var starting = transport.StartAsync(default);
+
+        try
+        {
+            await Task.WhenAll(first.Stopping.Task, second.Stopping.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            await Assert.That(starting.IsCompleted).IsFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        var failure = await Assert.That(() => starting).Throws<AggregateException>();
+        var errors = failure!.Flatten().InnerExceptions;
+        await Assert.That(errors.Count).IsEqualTo(2);
+        await Assert.That(errors[0]).IsSameReferenceAs(startup);
+        await Assert.That(errors[1]).IsSameReferenceAs(shutdown);
+
+        var disposal = await Assert.That(async () => await provider.DisposeAsync()).Throws<AggregateException>();
+        await Assert.That(disposal!.Flatten().InnerExceptions.Single()).IsSameReferenceAs(shutdown);
+    }
+
+    private sealed class UnusedPublisher : PublisherServiceApiClient;
+
+    private sealed class UnusedSubscriber : SubscriberServiceApiClient;
+
+    private sealed class RollbackSubscriber(Task shutdown) : SubscriberClient
+    {
+        internal readonly TaskCompletionSource Stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override Task StartAsync(Func<PubsubMessage, CancellationToken, Task<Reply>> handlerAsync)
+        {
+            return Task.CompletedTask;
+        }
+
+        public override Task StopAsync(ShutdownOptions shutdownOptions, CancellationToken cancellationToken = default)
+        {
+            Stopping.SetResult();
+            return shutdown;
+        }
+    }
+
+    [Test]
     public async Task Hosted_startup_failure_stops_earlier_subscribers()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
