@@ -96,6 +96,14 @@ The shared Floci emulator runs queue delivery, abandon and redelivery, native de
 
 A separate test splits three messages across two partition keys. Expect one logical batch span, two SDK sends, sent counter deltas of two and one, and two send timings. A missing queue exercises terminal rejection. An explicit lock renewal checks the SDK operation without depending on automatic renewal timing. These tests do not measure cloud throttling, session renewal or Azure Monitor service metrics. Azure.Messaging.ServiceBus 7.21.0 publishes no Service Bus meter, so the native metric check watches for new instruments. Allocation checks stay in `ServiceBusSendAllocationTests`.
 
+### Google Pub/Sub
+
+Run [GooglePubSubTelemetryTests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.GooglePubSub.Tests/GooglePubSubTelemetryTests.cs) with Docker and `TUNIT_DISABLE_HTML_REPORTER=true` to exercise the drop sampler directly. The tests share the Google emulator and use separate topics, subscriptions and listeners. If another listener overrides sampling, the fixture detaches its own Relayer source. The process-wide `Grpc.Net.Client` source can still do work for other listeners.
+
+Count one `StreamingPull` call per stream, which can carry many deliveries. The tests compare gRPC activity starts with calls on the fixture’s invoker. They check unary status codes and exclude stream shutdown status, topology calls, lease renewals and test reads. Google.Cloud.PubSub.V1 3.40.0 and Grpc.Net.Client 2.71.0 expose no messaging Meter. The native metric listener checks for new instruments on upgrade. Relayer counts attempted messages and times each formed publish request. [Send duration tests](https://github.com/thomhurst/Relayer/blob/main/tests/Relayer.GooglePubSub.Tests/GooglePubSubSendDurationTests.cs) group four callers or split one batch into two requests, and check a missing topic.
+
+Relayer’s ack and nack spans cover callback decisions. The SDK can group acknowledgements in one RPC. The fixture verifies acknowledged IDs separately and checks immediate nack through a zero deadline and redelivery. Pub/Sub cannot update failure attributes on redelivery or dead-letter on demand with those attributes. The hosted pipeline tests an in-process retry and a dead-letter publish that preserves the original W3C context. The emulator does not verify production dead-letter policies or exactly-once delivery. Allocation checks stay in `GooglePubSubAllocationTests`.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.

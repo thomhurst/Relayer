@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Google.Cloud.PubSub.V1;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
@@ -20,7 +21,7 @@ public class GooglePubSubSendDurationTests
         await using var broker = await PubSubBroker.StartAsync(token);
         var topic = TopicName.FromProjectTopic("relayer-test", TestContext.Current!.Isolation.GetIsolatedName("send-duration").ToLowerInvariant());
         await broker.Publisher.CreateTopicAsync(topic, token);
-        var publishes = new PublishObserver();
+        using var publishes = new PubSubRpcCapture(true);
         await using var provider = CreateProvider(broker, topic, publishes);
         using var capture = new SendDurationCapture(provider.GetRequiredService<RelayerInstrumentation>());
         var transport = provider.GetRequiredService<ITransport>();
@@ -36,8 +37,9 @@ public class GooglePubSubSendDurationTests
             await Task.WhenAll(messages.Select(item => transport.SendAsync(item, token).AsTask())).WaitAsync(token);
         }
 
-        await Assert.That(publishes.MessageCounts.ToArray()).IsEquivalentTo(new[] { 2, 2 });
-        await Assert.That(capture.Values.Count).IsEqualTo(publishes.MessageCounts.Count);
+        await Assert.That(publishes.Publishes.ToArray()).IsEquivalentTo(new[] { 2, 2 });
+        await publishes.CheckPublishesAsync(StatusCode.OK);
+        await Assert.That(capture.Values.Count).IsEqualTo(publishes.Publishes.Count);
         await Assert.That(capture.Values.All(value => value.Seconds > 0 &&
             Equals(value.Tags["messaging.system"], "gcp_pubsub") &&
             Equals(value.Tags["messaging.destination.name"], topic.ToString()) &&
@@ -52,7 +54,7 @@ public class GooglePubSubSendDurationTests
         var token = timeout.Token;
         await using var broker = await PubSubBroker.StartAsync(token);
         var missingTopic = TopicName.FromProjectTopic("relayer-test", TestContext.Current!.Isolation.GetIsolatedName("failed-send").ToLowerInvariant());
-        var publishes = new PublishObserver();
+        using var publishes = new PubSubRpcCapture(true);
         await using var provider = CreateProvider(broker, missingTopic, publishes);
         using var capture = new SendDurationCapture(provider.GetRequiredService<RelayerInstrumentation>());
         var transport = provider.GetRequiredService<ITransport>();
@@ -60,20 +62,33 @@ public class GooglePubSubSendDurationTests
             options: new SendOptions().GooglePubSub(static _ => throw new InvalidOperationException("Preparation failed")));
 
         await Assert.That(async () => await transport.SendBatchAsync(new[] { rejected }, token)).Throws<InvalidOperationException>();
-        await Assert.That(publishes.MessageCounts.Count).IsEqualTo(0);
+        await Assert.That(publishes.Publishes.Count).IsEqualTo(0);
         await Assert.That(capture.Values.Count).IsEqualTo(0);
 
+        var source = provider.GetRequiredService<MessageTracing>().Source;
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
         var message = new OutgoingMessage(missingTopic.ToString(), new byte[] { 1 });
         await Assert.That(async () => await transport.SendBatchAsync(new[] { message, message }, token).AsTask().WaitAsync(token)).Throws<RpcException>();
 
-        await Assert.That(publishes.MessageCounts.ToArray()).IsEquivalentTo(new[] { 2 });
+        await Assert.That(publishes.Publishes.ToArray()).IsEquivalentTo(new[] { 2 });
+        await publishes.CheckPublishesAsync(StatusCode.NotFound);
+        var send = spans.Single(span => span.OperationName == $"send {missingTopic}");
+        await Assert.That(send.Status).IsEqualTo(ActivityStatusCode.Error);
+        await Assert.That(send.GetTagItem("error.type")).IsNotNull();
         var duration = capture.Values.Single();
         await Assert.That(duration.Seconds > 0).IsTrue();
         await Assert.That(duration.Tags["messaging.destination.name"]).IsEqualTo(missingTopic.ToString());
         await Assert.That(duration.Tags["error.type"]).IsEqualTo("_OTHER");
     }
 
-    private static ServiceProvider CreateProvider(PubSubBroker broker, TopicName topic, PublishObserver observer)
+    private static ServiceProvider CreateProvider(PubSubBroker broker, TopicName topic, PubSubRpcCapture observer)
     {
         var publisher = new PublisherServiceApiClientImpl(new Publisher.PublisherClient(broker.Invoker.Intercept(observer)), null, null);
         var services = new ServiceCollection();
@@ -89,24 +104,5 @@ public class GooglePubSubSendDurationTests
             });
         }));
         return services.BuildServiceProvider();
-    }
-
-    private sealed class PublishObserver : Interceptor
-    {
-        internal ConcurrentQueue<int> MessageCounts
-        {
-            get;
-        } = new();
-
-        public override AsyncUnaryCall<TResponse> AsyncUnaryCall<TRequest, TResponse>(TRequest request,
-            ClientInterceptorContext<TRequest, TResponse> context, AsyncUnaryCallContinuation<TRequest, TResponse> continuation)
-        {
-            if (request is PublishRequest publish)
-            {
-                MessageCounts.Enqueue(publish.Messages.Count);
-            }
-
-            return continuation(request, context);
-        }
     }
 }

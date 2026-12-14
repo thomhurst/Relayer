@@ -64,7 +64,8 @@ public class GooglePubSubTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = deadline.Token;
         using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
-        await using var lease = await PubSubFixture.CreateAsync(tracing, token);
+        using var calls = new PubSubRpcCapture(true);
+        await using var lease = await PubSubFixture.CreateAsync(tracing, token, diagnostics: calls);
         var fixture = (PubSubFixture)lease;
         var redelivered = new TaskCompletionSource<PubsubMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var spans = new ConcurrentQueue<Activity>();
@@ -93,10 +94,13 @@ public class GooglePubSubTests
         await fixture.Transport.SendAsync(new(fixture.Destination, "payload"u8.ToArray(), new[] { new KeyValuePair<string, WireString>("traceparent", new(parent)) }), token);
         var actual = await redelivered.Task.WaitAsync(token);
         await fixture.Transport.StopAsync(token);
+        await calls.CheckAsync(1, nacks: 1);
+        fixture.AssertAcknowledgements(count - 1);
         await Assert.That(actual.Data.ToStringUtf8()).IsEqualTo("payload");
         await Assert.That(actual.Attributes["traceparent"]).IsEqualTo(parent);
         await Assert.That(count).IsGreaterThanOrEqualTo(2);
         var decisions = spans.Where(activity => activity.GetTagItem("messaging.operation.type") is "settle").ToArray();
+        await Assert.That(decisions.Length).IsEqualTo(count);
         await Assert.That(decisions[0].DisplayName).IsEqualTo($"nack {fixture.Destination}");
         await Assert.That(decisions[0].GetTagItem("messaging.operation.name")).IsEqualTo("nack");
         await Assert.That(decisions[1].DisplayName).IsEqualTo($"ack {fixture.Destination}");
@@ -601,6 +605,68 @@ public class GooglePubSubTests
         var deadLetter = topic + "-dead";
         var deadSubscription = subscription + "-dead";
         var handled = new PubSubControl();
+        using var host = CreateOrderHost(broker.Publisher, broker.Subscriber, handled, topic, subscription, keyedRoute, orderedSubscription);
+
+        if (keyedRoute && !orderedSubscription)
+        {
+            await Assert.That(() => host.StartAsync(token)).Throws<OptionsValidationException>()
+                .WithMessageContaining("OrderedByKey is unavailable");
+            return;
+        }
+
+        await host.StartAsync(token);
+
+        using (var scope = host.Services.CreateScope())
+        {
+            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+            await sender.SendWithoutOutboxAsync(new PubSubOrder(-1), static options => options.GooglePubSub(static message => message.OrderingKey = "external-key"), cancellationToken: token);
+            await sender.SendWithoutOutboxAsync(new PubSubOrder(42), cancellationToken: token);
+        }
+
+        await Assert.That(await handled.Values.Reader.ReadAsync(token)).IsEqualTo(42);
+        var poison = await ReadPoisonAsync(broker, deadSubscription, token);
+        await Assert.That(poison.Data.ToStringUtf8()).Contains("-1");
+        await Assert.That(poison.OrderingKey).IsEqualTo("external-key");
+        await Assert.That(GooglePubSubBinding.TryGetHeader(new(poison, null!), FailureHeaders.History, out var history)).IsTrue();
+        await Assert.That(history.ToString()).Contains("poison");
+        await Assert.That(poison.Attributes.Values.All(value => System.Text.Encoding.UTF8.GetByteCount(value) <= 1024)).IsTrue();
+        await Assert.That(poison.Attributes.ContainsKey("ce-type")).IsTrue();
+        await host.StopAsync(token);
+        var transport = host.Services.GetRequiredService<ITransport>();
+        await Assert.That(transport.GetCapabilities(deadLetter).OrderedByKey).IsFalse();
+        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Provision, token)).Differences.Count).IsEqualTo(0);
+        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Validate, token)).Differences.Count).IsEqualTo(0);
+        // Existing subscriptions are never rewritten to satisfy a changed declaration.
+        var native = await broker.Subscriber.GetSubscriptionAsync(subscription, token);
+        native.AckDeadlineSeconds = 20;
+        await broker.Subscriber.UpdateSubscriptionAsync(new()
+        {
+            Subscription = native,
+            UpdateMask = new()
+            {
+                Paths = { "ack_deadline_seconds" }
+            }
+        }, token);
+        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Provision, token)).Differences.Single()).Contains("AckDeadlineSeconds");
+    }
+
+    internal static async Task<PubsubMessage> ReadPoisonAsync(PubSubBroker broker, string deadSubscription, CancellationToken token)
+    {
+        var dead = await broker.Subscriber.PullAsync(deadSubscription, 1, token);
+
+        while (dead.ReceivedMessages.Count == 0)
+        {
+            dead = await broker.Subscriber.PullAsync(deadSubscription, 1, token);
+        }
+
+        return dead.ReceivedMessages.Single().Message;
+    }
+
+    internal static IHost CreateOrderHost(PublisherServiceApiClient publisher, SubscriberServiceApiClient subscriber,
+        PubSubControl handled, string topic, string subscription, bool keyedRoute, bool orderedSubscription)
+    {
+        var deadLetter = topic + "-dead";
+        var deadSubscription = subscription + "-dead";
         var builder = Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(handled);
         builder.Services.AddRelayer(relayer =>
@@ -612,8 +678,8 @@ public class GooglePubSubTests
                 transport.TopologyMode = TopologyMode.Provision;
                 transport.Options.Configure(options =>
                 {
-                    options.Publisher = broker.Publisher;
-                    options.Subscriber = broker.Subscriber;
+                    options.Publisher = publisher;
+                    options.Subscriber = subscriber;
                     options.PublisherSettings = new()
                     {
                         EnableMessageOrdering = true
@@ -654,56 +720,7 @@ public class GooglePubSubTests
                 });
             });
         });
-        using var host = builder.Build();
-
-        if (keyedRoute && !orderedSubscription)
-        {
-            await Assert.That(() => host.StartAsync(token)).Throws<OptionsValidationException>()
-                .WithMessageContaining("OrderedByKey is unavailable");
-            return;
-        }
-
-        await host.StartAsync(token);
-
-        using (var scope = host.Services.CreateScope())
-        {
-            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
-            await sender.SendWithoutOutboxAsync(new PubSubOrder(-1), static options => options.GooglePubSub(static message => message.OrderingKey = "external-key"), cancellationToken: token);
-            await sender.SendWithoutOutboxAsync(new PubSubOrder(42), cancellationToken: token);
-        }
-
-        await Assert.That(await handled.Values.Reader.ReadAsync(token)).IsEqualTo(42);
-        var dead = await broker.Subscriber.PullAsync(deadSubscription, 1, token);
-
-        while (dead.ReceivedMessages.Count == 0)
-        {
-            dead = await broker.Subscriber.PullAsync(deadSubscription, 1, token);
-        }
-
-        var poison = dead.ReceivedMessages[0].Message;
-        await Assert.That(poison.Data.ToStringUtf8()).Contains("-1");
-        await Assert.That(poison.OrderingKey).IsEqualTo("external-key");
-        await Assert.That(GooglePubSubBinding.TryGetHeader(new(poison, null!), FailureHeaders.History, out var history)).IsTrue();
-        await Assert.That(history.ToString()).Contains("poison");
-        await Assert.That(poison.Attributes.Values.All(value => System.Text.Encoding.UTF8.GetByteCount(value) <= 1024)).IsTrue();
-        await Assert.That(poison.Attributes.ContainsKey("ce-type")).IsTrue();
-        await host.StopAsync(token);
-        var transport = host.Services.GetRequiredService<ITransport>();
-        await Assert.That(transport.GetCapabilities(deadLetter).OrderedByKey).IsFalse();
-        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Provision, token)).Differences.Count).IsEqualTo(0);
-        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Validate, token)).Differences.Count).IsEqualTo(0);
-        // Existing subscriptions are never rewritten to satisfy a changed declaration.
-        var native = await broker.Subscriber.GetSubscriptionAsync(subscription, token);
-        native.AckDeadlineSeconds = 20;
-        await broker.Subscriber.UpdateSubscriptionAsync(new()
-        {
-            Subscription = native,
-            UpdateMask = new()
-            {
-                Paths = { "ack_deadline_seconds" }
-            }
-        }, token);
-        await Assert.That((await transport.ApplyTopologyAsync(TopologyMode.Provision, token)).Differences.Single()).Contains("AckDeadlineSeconds");
+        return builder.Build();
     }
 }
 
