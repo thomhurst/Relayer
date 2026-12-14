@@ -280,6 +280,37 @@ public class BatchPipelineTests
     }
 
     [Test]
+    public async Task Items_enforce_visible_bounds_after_deserialization_failure()
+    {
+        await using var provider = Provider();
+        var input = Input(3);
+        input[1] = input[1] with
+        {
+            Value = 0
+        };
+        var output = Sentinels(3);
+        var invoked = false;
+        provider.GetRequiredService<Control>().Invoke = async (batch, _) =>
+        {
+            await Assert.That(batch.Count).IsEqualTo(2);
+            await Assert.That(batch.Items[0].Context.MessageId).IsEqualTo("0");
+            await Assert.That(batch.Items[1].Context.MessageId).IsEqualTo("2");
+            await Assert.That(() => batch.Items[-1]).Throws<ArgumentOutOfRangeException>();
+            await Assert.That(() => batch.Items[batch.Count]).Throws<ArgumentOutOfRangeException>();
+            invoked = true;
+            return BatchResult.Success;
+        };
+
+        var failures = new FailurePipeline(provider, "test", "source", "batch", FailureOptions.None);
+        await Pipeline(provider, failures: failures).ProcessBatchAsync(input, output);
+
+        await Assert.That(invoked).IsTrue();
+        await Assert.That(output[0].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(output[1].Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(output[2].Kind).IsEqualTo(DispositionKind.Complete);
+    }
+
+    [Test]
     public async Task Poison_items_are_excluded_and_failed_items_map_to_original_deliveries()
     {
         await using var provider = Provider();
