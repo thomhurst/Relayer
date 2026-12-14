@@ -4,6 +4,7 @@ using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -164,7 +165,8 @@ public sealed class ServiceBusCircuitTests
         probeRelease.SetResult();
         await probe.WaitAsync(token);
         await Assert.That(sessions ? successfulSession.Completions : successful.Operations.Count(op => op == "complete")).IsEqualTo(1);
-        await Assert.That(states.ToArray()).IsEquivalentTo(new[] { 0, 1, 2, 0 });
+        await Assert.That(states.ToArray())
+            .IsEquivalentTo(new[] { 0, 1, 2, 0 }, CollectionOrdering.Matching);
         await ServiceBusReceiveTests.Stop(provider, token);
         await Assert.That(await lifecycle.Reader.ReadAsync(token)).IsEqualTo("stop");
         clock.Recovery.Fire();
@@ -332,7 +334,8 @@ public sealed class ServiceBusCircuitTests
         await Assert.That(calls).IsEqualTo(4);
         await processor.Emit(ServiceBusReceiveTests.Args(receiver));
         await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("stop");
-        await Assert.That(receiver.Operations.ToArray()).IsEquivalentTo(new[] { "dead_letter", "dead_letter", "complete" });
+        await Assert.That(receiver.Operations.ToArray())
+            .IsEquivalentTo(new[] { "dead_letter", "dead_letter", "complete" }, CollectionOrdering.Matching);
         await ServiceBusReceiveTests.Stop(provider, token);
     }
 
