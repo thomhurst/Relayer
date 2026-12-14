@@ -220,6 +220,34 @@ public class HarnessTests
         await Assert.That(harness.Read<Tombstone<Probe>>(consumed).Key.Text).IsEqualTo(ExpectedKey);
     }
 
+    [Test]
+    public async Task Reset_clears_send_correlation_when_a_receive_reuses_the_message_id()
+    {
+        const string MessageId = "replayed";
+        await using var provider = CreateTombstoneProvider();
+        var harness = provider.GetRequiredService<RelayerHarness>();
+        var receive = CreateTombstoneReceiver(provider, provider.GetRequiredService<IMessageSerializer>());
+        var headers = new KeyValuePair<string, WireString>[] { new("ce_type", new("harness.probe;v=1")), new("ce_id", new(MessageId)) };
+        var message = new OutgoingMessage("probes", default, headers, orderingKey: new WireString("key"), isTombstone: true);
+
+        await provider.GetRequiredService<ITransport>().SendAsync(message, default);
+        await receive.ProcessAsync(message);
+        await harness.WaitForIdleAsync().WaitAsync(s_limit);
+
+        var original = harness.Consumed.Single();
+        await Assert.That(original.MessageId).IsEqualTo(MessageId);
+        await Assert.That(original.TransportName).IsEqualTo("tombstones");
+        await Assert.That(original.Destination).IsEqualTo("probes");
+
+        harness.Reset();
+        await receive.ProcessAsync(message);
+
+        var replay = harness.Consumed.Single();
+        await Assert.That(replay.MessageId).IsEqualTo(MessageId);
+        await Assert.That(replay.TransportName).IsNull();
+        await Assert.That(replay.Destination).IsNull();
+    }
+
     private static ReceivePipeline<OutgoingMessage, TombstoneBinding> CreateTombstoneReceiver(
         ServiceProvider provider, IMessageSerializer serializer)
     {
