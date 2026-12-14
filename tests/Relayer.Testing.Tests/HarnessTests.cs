@@ -1017,6 +1017,27 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Idle_waits_span_overlapping_work_leases()
+    {
+        var harness = new RelayerHarness();
+        using var first = harness.TrackWork();
+        var firstWait = harness.WaitForIdleAsync();
+        using var second = harness.TrackWork();
+        var secondWait = harness.WaitForIdleAsync();
+
+        first.Dispose();
+
+        await Assert.That(firstWait.IsCompleted).IsFalse();
+        await Assert.That(secondWait.IsCompleted).IsFalse();
+        await Assert.That(() => harness.Reset()).Throws<InvalidOperationException>();
+
+        second.Dispose();
+
+        await Task.WhenAll(firstWait, secondWait).WaitAsync(s_limit);
+        harness.Reset();
+    }
+
+    [Test]
     public async Task Disposing_an_old_work_lease_again_does_not_complete_a_later_idle_wait()
     {
         var harness = new RelayerHarness();
