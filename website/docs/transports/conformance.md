@@ -37,6 +37,35 @@ After transport shutdown, the suite waits for fixture disposal with a separate f
 
 The scenario deadline and caller cancellation also bound the asynchronous fixture creation wait. A creation failure identifies the `fixture creation` phase and retains the original exception. If the caller token is already canceled, the suite fails before invoking the fixture factory and retains the `OperationCanceledException` as the inner exception. If the suite stops waiting before the factory completes, it disposes any fixture returned later exactly once. Late factory and disposal failures are observed in background cleanup; they cannot be added to the failure already returned to the caller. The factory must return promptly with its asynchronous operation, honor the supplied cancellation token, and clean up partially provisioned resources when it fails or cancels before returning a fixture. The suite can dispose only a fixture the factory returns.
 
+## Check telemetry ownership
+
+Use `RunTelemetryAsync` to compare [signal ownership](../guides/telemetry.md#signal-ownership) before export. Pass the supplied tracing owner to the adapter. The suite scopes its activity listener by source instance and its metric listener by meter scope. Each result contains stopped Relayer activities and individual counter deltas and histogram observations. Check the instrument name, unit, tags and value. Count observations separately from the sum of message deltas.
+
+```csharp
+var capture = await suite.RunTelemetryAsync(
+    TransportConformanceCase.TracePropagation,
+    System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+    metrics: true,
+    cancellationToken: cancellationToken);
+
+var attempts = capture.Measurements
+    .Where(point => point.Instrument.Name == "messaging.client.sent.messages")
+    .Sum(point => point.Value);
+```
+
+Run each case with `null` (no trace listener), `ActivitySamplingResult.None` (drop) and `ActivitySamplingResult.AllDataAndRecorded`, each with metrics on and off. Run in a process without other listeners sampling Relayer. For example, the in-memory reference tests use a dedicated test executable because the TUnit HTML reporter subscribes to all activity sources.
+
+| Case | Expected boundary |
+|---|---|
+| `TracePropagation` | One send from an ambient W3C parent, one delivery and native settlement. A dropped send preserves the ambient parent. |
+| `Retry` | One send and two deliveries after a native redelivery. This case does not invoke application retry middleware. |
+| `DeadLetter` | One poison message and a healthy follow-up. The handler requests dead-letter settlement directly. Check the original creation headers on the dead letter. |
+| `CreationContextCopies` | In telemetry mode, one logical batch of three stored envelopes. Check creation links separately from the number of native calls. |
+
+Check `capture.Result.SkipReason` for unavailable redelivery, dead-lettering or a batch limit below three. The in-memory adapter counts each enqueue and has no SDK, broker timer or shared settlement. Its process histogram has one observation per delivery.
+
+For a broker adapter, configure native subscriptions independently in the fixture and capture SDK observations separately. Filter by the test's unique resource, scope or trace so parallel fixtures cannot contribute. Compare the two captures for each supported combination. Assert split request counts and shared commits at their native boundaries. Document client exclusions alongside the [ownership table](../guides/telemetry.md#signal-ownership). [Adapter coverage](https://github.com/thomhurst/Relayer/issues/2122) is tracked per client.
+
 ## Fixture responsibilities
 
 - Provision an empty, isolated endpoint with capacity for at least 32 small messages. Supply its destination, CloudEvents `HeaderNames`, expected OpenTelemetry `messaging.system` and native completion operation name.
