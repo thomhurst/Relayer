@@ -226,12 +226,34 @@ public sealed class ServiceBusDeadLetterTests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Filtered_redrive_receives_one_short_batch_at_requested_limit(bool matchSecond)
+    {
+        var client = new Client();
+        client.Receiver.Messages = [Message("first", 1), Message("second", 2)];
+        client.Receiver.FailOnSecondReceive = true;
+
+        var count = await Manager(client).RedriveAsync("orders", message => matchSecond && message.MessageId == "second", 5);
+
+        await Assert.That(client.Receiver.ReceiveCalls).IsEqualTo(1);
+        await Assert.That(client.Receiver.Maximum).IsEqualTo(5);
+        await Assert.That(count).IsEqualTo(matchSecond ? 1 : 0);
+        string[] expected = matchSecond
+            ? ["abandon:first", "send:second", "complete:second"]
+            : ["abandon:first", "abandon:second"];
+        await Assert.That(client.Events.SequenceEqual(expected)).IsTrue();
+    }
+
+    [Test]
     public async Task Purge_only_completes_bounded_native_batch_and_rejects_invalid_requests()
     {
         var client = new Client();
         client.Receiver.Messages = [Message("delete", 1)];
+        client.Receiver.FailOnSecondReceive = true;
         var manager = Manager(client);
         await Assert.That(await manager.PurgeAsync("orders", 7)).IsEqualTo(1);
+        await Assert.That(client.Receiver.ReceiveCalls).IsEqualTo(1);
         await Assert.That(client.Receiver.Maximum).IsEqualTo(7);
         await Assert.That(client.Events.ToArray()).IsEquivalentTo(new[] { "complete:delete" });
         await Assert.That(async () => await manager.PurgeAsync("other")).Throws<ArgumentException>();
@@ -371,6 +393,8 @@ public sealed class ServiceBusDeadLetterTests
         internal int PeekMaximum;
         internal CancellationToken PeekToken;
         internal int Maximum;
+        internal int ReceiveCalls;
+        internal bool FailOnSecondReceive;
         internal int Disposals;
         internal string? FailComplete;
         internal string? FailAbandon;
@@ -388,6 +412,13 @@ public sealed class ServiceBusDeadLetterTests
 
         public override Task<IReadOnlyList<ServiceBusReceivedMessage>> ReceiveMessagesAsync(int maxMessages, TimeSpan? maxWaitTime = null, CancellationToken cancellationToken = default)
         {
+            ReceiveCalls++;
+
+            if (FailOnSecondReceive && ReceiveCalls > 1)
+            {
+                throw new InvalidOperationException("Unexpected second receive.");
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             Maximum = maxMessages;
             return Task.FromResult(Messages);
