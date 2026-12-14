@@ -22,6 +22,18 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Logical_send_reads_with_an_explicit_serializer_use_the_original_object()
+    {
+        await using var fixture = await Fixture.Start();
+        var sent = new Probe(42);
+        await fixture.Send(sent);
+        var observation = fixture.Harness.Sent.Single();
+
+        await Assert.That(observation.Read<Probe>(fixture.Serializer)).IsSameReferenceAs(sent);
+        await Assert.That(() => observation.Read<OtherProbe>(fixture.Serializer)).Throws<InvalidOperationException>();
+    }
+
+    [Test]
     public async Task Typed_reads_reject_null_arguments_even_for_a_logical_send()
     {
         await using var fixture = await Fixture.Start();
