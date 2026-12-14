@@ -140,6 +140,33 @@ public sealed class ServiceBusDeadLetterTests
     }
 
     [Test]
+    public async Task Filtered_redrive_counts_both_matches_around_a_rejected_delivery()
+    {
+        var client = new Client();
+        client.Receiver.Messages = [Message("first", 1), Message("middle", 2), Message("last", 3)];
+
+        var count = await Manager(client).RedriveAsync("orders", message => message.MessageId != "middle", 3);
+
+        await Assert.That(count).IsEqualTo(2);
+        await Assert.That(client.Events).IsEquivalentTo(new[]
+        {
+            "send:first", "complete:first", "abandon:middle", "send:last", "complete:last"
+        }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task Purge_counts_all_three_completions_without_sending()
+    {
+        var client = new Client();
+        client.Receiver.Messages = [Message("first", 1), Message("middle", 2), Message("last", 3)];
+
+        var count = await Manager(client).PurgeAsync("orders", 3);
+
+        await Assert.That(count).IsEqualTo(3);
+        await Assert.That(client.Events).IsEquivalentTo(new[] { "complete:first", "complete:middle", "complete:last" });
+    }
+
+    [Test]
     public async Task Filtered_redrive_sends_before_complete_and_preserves_native_properties()
     {
         var client = new Client();
