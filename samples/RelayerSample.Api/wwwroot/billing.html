@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Billing dead letters</title>
+<h1>Billing dead letters</h1>
+<p>Service Bus · commands · billing-orders · up to 20 messages</p>
+<label>Billing token <input id="token" type="password" autocomplete="off"></label>
+<button id="peek">Inspect</button>
+<button id="clear">Clear simulated fault until billing restarts</button>
+<p role="status" id="status"></p>
+<section id="messages"></section>
+<script>
+const byId = id => document.getElementById(id);
+async function call(path, body) {
+    const response = await fetch('/dead-letters/' + path, {
+        method: body ? 'POST' : 'GET',
+        headers: {Authorization: 'Bearer ' + byId('token').value, 'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+    });
+    if (!response.ok) throw new Error(response.status === 401 ? 'Access denied.' : 'Operation failed. Inspect before retrying.');
+    if (response.status !== 204) return response.json();
+}
+function action(button, run) {
+    button.onclick = async () => {
+        button.disabled = true;
+        byId('status').textContent = 'Working…';
+        try { byId('status').textContent = await run(); }
+        catch (error) { byId('status').textContent = error.message; }
+        finally { button.disabled = false; }
+    };
+}
+action(byId('clear'), async () => {
+    await call('clear-fault', {});
+    return 'Simulated failure disabled for all billing orders until restart.';
+});
+action(byId('peek'), async () => {
+    const list = byId('messages');
+    list.replaceChildren();
+    const messages = await call('messages');
+    for (const message of messages) {
+        const details = document.createElement('pre');
+        details.textContent = JSON.stringify(message, null, 2);
+        const button = document.createElement('button');
+        button.textContent = 'Redrive sequence ' + message.sequence;
+        action(button, async () => {
+            if (!confirm('Redrive sequence ' + message.sequence + ' to billing-orders? Duplicate delivery is possible.')) {
+                return 'Cancelled. Nothing sent.';
+            }
+            const result = await call('redrive', {sequence: message.sequence, confirmDuplicateRisk: true});
+            if (result.sent) button.remove();
+            return result.sent ? 'Sent sequence ' + result.sequence + ' to billing-orders. Check billing logs.'
+                : 'No match in this batch. Inspect again.';
+        });
+        list.append(details, button);
+    }
+    return messages.length + ' dead letters shown.';
+});
+</script>
+</html>
