@@ -592,6 +592,25 @@ public class HarnessTests
     }
 
     [Test]
+    public async Task Typed_dispatch_reads_require_an_exact_case_match_for_the_wire_name()
+    {
+        await using var fixture = await Fixture.Create();
+        var transport = fixture.Provider.GetServices<ITransport>().Single(item => item.Name == "first");
+        await transport.SendAsync(new("probes", "invalid JSON"u8.ToArray(),
+            new KeyValuePair<string, WireString>[] { new("ce_type", new("Harness.Probe;v=1")) }), default);
+        await fixture.Send(new Probe(5));
+
+        var harness = fixture.Harness;
+        var dispatched = harness.Dispatched;
+        await Assert.That(dispatched.Count).IsEqualTo(2);
+        await Assert.That(dispatched[0].WireType).IsEqualTo("Harness.Probe;v=1");
+        await Assert.That(dispatched[1].WireType).IsEqualTo("harness.probe;v=1");
+        await Assert.That(harness.GetDispatched<Probe>().Single().Value).IsEqualTo(5);
+        await Assert.That(() => harness.Read<Probe>(dispatched[0])).Throws<InvalidOperationException>();
+        await Assert.That(harness.Read<Probe>(dispatched[1]).Value).IsEqualTo(5);
+    }
+
+    [Test]
     public async Task Typed_reads_use_named_serializers_and_keep_providers_isolated()
     {
         await using var first = await Fixture.Start(serializerMarker: 11);
