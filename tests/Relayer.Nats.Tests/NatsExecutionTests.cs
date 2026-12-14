@@ -494,50 +494,7 @@ public class NatsExecutionTests
         var orders = TestContext.Current!.Isolation.GetIsolatedName("orders");
         var deadSubject = TestContext.Current!.Isolation.GetIsolatedName("dead");
         var control = new ExecutionControl();
-        var builder = Host.CreateApplicationBuilder();
-        builder.Services.AddSingleton(control);
-        builder.Services.AddRelayer(relayer =>
-        {
-            relayer.AddMessageTypesFromThisAssembly();
-            relayer.UseJsonSerializer(NatsExecutionJson.Default);
-            relayer.Nats("execution", transport =>
-            {
-                transport.TopologyMode = TopologyMode.Provision;
-                transport.Options.Configure(options =>
-                {
-                    options.ConnectionOptions = broker.Options();
-                    options.Streams.Add(new(events)
-                    {
-                        Configuration = new(events, [orders, deadSubject])
-                    });
-                    options.Consumers.Add(new(events, "worker")
-                    {
-                        Configuration = new("worker")
-                        {
-                            FilterSubject = orders
-                        }
-                    });
-                });
-                transport.Send<ExecutionMessage>(orders);
-                transport.Consume("worker", consumer =>
-                {
-                    consumer.Options.Stream = events;
-                    consumer.Options.Settings = new()
-                    {
-                        MaxMsgs = 1,
-                        Expires = TimeSpan.FromSeconds(1),
-                        DrainOnCancel = true
-                    };
-                    consumer.Failures(new()
-                    {
-                        RetryDelays = new[] { TimeSpan.Zero },
-                        DeadLetterEndpoint = deadSubject
-                    });
-                    consumer.Handler<ExecutionHandler>();
-                });
-            });
-        });
-        var host = builder.Build();
+        var host = CreateRetryHost(broker, events, orders, deadSubject, control);
         await using var lifetime = (IAsyncDisposable)host;
         await host.StartAsync(token);
         await using var native = new NatsConnection(broker.Options());
@@ -593,6 +550,54 @@ public class NatsExecutionTests
         await Assert.That(settled.Info.NumAckPending).IsEqualTo(0L);
         await Assert.That(settled.Info.AckFloor.ConsumerSeq).IsEqualTo(2UL);
         await Assert.That(control.Attempts).IsEqualTo(2);
+    }
+
+    internal static IHost CreateRetryHost(NatsTopologyTests.Broker broker, string events, string orders, string deadSubject, ExecutionControl control)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddSingleton(control);
+        builder.Services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.UseJsonSerializer(NatsExecutionJson.Default);
+            relayer.Nats("execution", transport =>
+            {
+                transport.TopologyMode = TopologyMode.Provision;
+                transport.Options.Configure(options =>
+                {
+                    options.ConnectionOptions = broker.Options();
+                    options.Streams.Add(new(events)
+                    {
+                        Configuration = new(events, [orders, deadSubject])
+                    });
+                    options.Consumers.Add(new(events, "worker")
+                    {
+                        Configuration = new("worker")
+                        {
+                            FilterSubject = orders
+                        }
+                    });
+                });
+                transport.Send<ExecutionMessage>(orders);
+                transport.Consume("worker", consumer =>
+                {
+                    consumer.Options.Stream = events;
+                    consumer.Options.Settings = new()
+                    {
+                        MaxMsgs = 1,
+                        Expires = TimeSpan.FromSeconds(1),
+                        DrainOnCancel = true
+                    };
+                    consumer.Failures(new()
+                    {
+                        RetryDelays = new[] { TimeSpan.Zero },
+                        DeadLetterEndpoint = deadSubject
+                    });
+                    consumer.Handler<ExecutionHandler>();
+                });
+            });
+        });
+        return builder.Build();
     }
 
     [Test]

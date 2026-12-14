@@ -41,13 +41,13 @@ internal sealed class NatsFixture : ITransportConformanceFixture<NatsDelivery>, 
 {
     private readonly NatsTopologyTests.Broker _broker;
     private readonly bool _ownsBroker;
-    private readonly string _stream = TestContext.Current!.Isolation.GetIsolatedName("events");
-    private readonly string _subject = TestContext.Current!.Isolation.GetIsolatedName("orders");
+    private readonly string _stream = TestContext.Current!.Isolation.GetIsolatedName("events_" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string _subject = TestContext.Current!.Isolation.GetIsolatedName("orders_" + Guid.NewGuid().ToString("N")[..8]);
     private readonly ServiceProvider _provider;
     private readonly ILoggerFactory _logs;
     private readonly NatsConnection _admin;
     private readonly NatsJSContext _js;
-    private readonly ActivityListener _nativeInstrumentation;
+    private readonly ActivityListener? _nativeInstrumentation;
     private NatsConsumerWorker? _worker;
     private INatsConnection? _receiver;
     private readonly TaskCompletionSource _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,7 +85,7 @@ internal sealed class NatsFixture : ITransportConformanceFixture<NatsDelivery>, 
         return error is NatsException or TimeoutException;
     }
 
-    private NatsFixture(NatsTopologyTests.Broker broker, MessageTracing tracing, bool ownsBroker)
+    private NatsFixture(NatsTopologyTests.Broker broker, MessageTracing tracing, bool ownsBroker, bool nativeTracing)
     {
         _broker = broker;
         _ownsBroker = ownsBroker;
@@ -110,12 +110,19 @@ internal sealed class NatsFixture : ITransportConformanceFixture<NatsDelivery>, 
 
             return default;
         };
-        _nativeInstrumentation = new()
+
+        if (nativeTracing)
         {
-            ShouldListenTo = source => source.Name == NatsTelemetry.SourceName,
-            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-        };
-        ActivitySource.AddActivityListener(_nativeInstrumentation);
+            _nativeInstrumentation = new()
+            {
+                ShouldListenTo = source => source.Name == NatsTelemetry.SourceName,
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
+                    options.Tags?.Any(tag => tag.Key == "messaging.destination.name" && Equals(tag.Value, _subject)) == true
+                        ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.None,
+            };
+            ActivitySource.AddActivityListener(_nativeInstrumentation);
+        }
+
         var services = new ServiceCollection();
         services.AddLogging(builder => builder.AddProvider(Logs));
         services.AddRelayer(builder => builder.Nats("conformance", transport =>
@@ -142,14 +149,14 @@ internal sealed class NatsFixture : ITransportConformanceFixture<NatsDelivery>, 
         Adapter = (NatsNativeTransport)_provider.GetRequiredService<ITransport>();
     }
 
-    internal static async ValueTask<ITransportConformanceFixture<NatsDelivery>> CreateAsync(MessageTracing tracing, bool ownsBroker, CancellationToken token)
+    internal static async ValueTask<ITransportConformanceFixture<NatsDelivery>> CreateAsync(MessageTracing tracing, bool ownsBroker, CancellationToken token, bool nativeTracing = true)
     {
         var broker = ownsBroker ? await NatsTopologyTests.Broker.StartAsync(token) : await NatsSessionBroker.Current.WaitAsync(token);
         NatsFixture? fixture = null;
 
         try
         {
-            fixture = new(broker, tracing, ownsBroker);
+            fixture = new(broker, tracing, ownsBroker, nativeTracing);
             await fixture._admin.PingAsync(token);
             var report = await fixture.Adapter.ApplyTopologyAsync(TopologyMode.Provision, token);
 
@@ -259,7 +266,7 @@ internal sealed class NatsFixture : ITransportConformanceFixture<NatsDelivery>, 
         finally
         {
             await _admin.DisposeAsync();
-            _nativeInstrumentation.Dispose();
+            _nativeInstrumentation?.Dispose();
             _logs.Dispose();
 
             if (_ownsBroker)
