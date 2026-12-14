@@ -149,8 +149,7 @@ public sealed class TopologyCommandTests
     [Test]
     public async Task Managed_tool_runs_the_documented_contract_in_a_separate_process()
     {
-        var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
-        start.ArgumentList.Add(typeof(RelayerCommand).Assembly.Location);
+        var start = CliProcess.CreateStartInfo();
 
         foreach (var arg in Command(typeof(ServiceBusDeclarations), "--format", "bicep", "--transport", "events"))
         {
