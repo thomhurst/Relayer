@@ -228,9 +228,16 @@ public abstract class OutboxDirectDispatchContractTests
     [Arguments(true, true, false)]
     [Arguments(false, false, true)]
     [Arguments(true, false, true)]
+    [Arguments(false, true, true)]
+    [Arguments(true, true, true)]
     public async Task Rejected_row_does_not_charge_healthy_neighbours(bool recovery, bool confirmed, bool rejectedFirst)
     {
-        var transport = new RecordingTransport { RejectValue = rejectedFirst ? (byte)1 : (byte)2, ConfirmPartial = confirmed };
+        byte rejectedValue = rejectedFirst ? (byte)1 : (byte)2;
+        var transport = new RecordingTransport
+        {
+            RejectValue = rejectedValue,
+            ConfirmedIndex = confirmed ? (rejectedFirst ? 1 : 0) : null
+        };
         await using var fixture = await CreateFixtureAsync(transport);
         // Recovery exercises the same store dispatcher after losing the commit notification.
         if (recovery)
@@ -253,6 +260,7 @@ public abstract class OutboxDirectDispatchContractTests
         }
 
         await Assert.That(transport.Received.Select(sent => sent.Body[0])).IsEquivalentTo(new byte[] { rejectedFirst ? (byte)2 : (byte)1 });
+        await Assert.That(transport.SingleAttempts).IsEquivalentTo(confirmed ? new[] { rejectedValue } : new byte[] { 1, 2 });
         await Assert.That(transport.Calls.Select(call => call.Count)).IsEquivalentTo(confirmed ? new[] { 2, 1 } : new[] { 2, 1, 1 });
         await Assert.That(await fixture.ReadRowsAsync()).IsEquivalentTo(new[]
         { new Row(rejected.Id, 1, "System.InvalidOperationException: native send rejected", false, false) });
@@ -369,10 +377,16 @@ public abstract class OutboxDirectDispatchContractTests
             get; init;
         }
 
-        public bool ConfirmPartial
+        public int? ConfirmedIndex
         {
             get; init;
         }
+
+        public ConcurrentQueue<byte> SingleAttempts
+        {
+            get;
+        } = new();
+
         public int FailFirst;
         public int PartialFirst;
 
@@ -438,9 +452,15 @@ public abstract class OutboxDirectDispatchContractTests
                 throw new InvalidOperationException("native send failed");
             }
 
-            if (message.Body.Span[0] == RejectValue)
+            if (RejectValue is byte rejected)
             {
-                throw new InvalidOperationException("native send rejected");
+                var value = message.Body.Span[0];
+                SingleAttempts.Enqueue(value);
+
+                if (value == rejected)
+                {
+                    throw new InvalidOperationException("native send rejected");
+                }
             }
 
             Record(message);
@@ -459,12 +479,13 @@ public abstract class OutboxDirectDispatchContractTests
 
             if (RejectValue.HasValue)
             {
-                if (ConfirmPartial)
+                if (ConfirmedIndex is int index)
                 {
-                    Record(messages.Span[0]);
+                    Record(messages.Span[index]);
+                    throw new PartialFailure(index);
                 }
 
-                throw ConfirmPartial ? new PartialFailure() : new InvalidOperationException("native batch rejected");
+                throw new InvalidOperationException("native batch rejected");
             }
 
             if (Interlocked.Exchange(ref PartialFirst, 0) != 0)
@@ -484,11 +505,11 @@ public abstract class OutboxDirectDispatchContractTests
             }
         }
 
-        private sealed class PartialFailure : Exception, IBatchSendFailure
+        private sealed class PartialFailure(int confirmedIndex) : Exception, IBatchSendFailure
         {
             public bool IsConfirmed(int messageIndex)
             {
-                return messageIndex == 0;
+                return messageIndex == confirmedIndex;
             }
         }
 
