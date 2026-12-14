@@ -7,6 +7,7 @@ on:
       - 'scripts/Compare-RabbitMqSend.ps1'
       - 'benchmarks/Relayer.Benchmarks/RabbitMqSendBenchmarks*.cs'
       - 'benchmarks/Relayer.Benchmarks/DirectJsonSend.cs'
+      - 'benchmarks/ConfirmedSend/**'
 
 permissions:
   contents: read
@@ -35,6 +36,8 @@ jobs:
       - name: Record host and broker
         run: |
           mkdir comparison
+          sed -n '/^## Compare confirmed direct sends$/,$p' website/docs/transports/rabbitmq.md > comparison/protocol.md
+          test -s comparison/protocol.md
           { git rev-parse HEAD; uname -a; lscpu; free -b; dotnet --info; } > comparison/host.txt
           docker exec "${{ job.services.rabbitmq.id }}" rabbitmq-diagnostics environment > comparison/broker.txt
       - name: Compare fresh senders

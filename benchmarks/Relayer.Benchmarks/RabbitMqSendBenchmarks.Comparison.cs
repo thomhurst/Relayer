@@ -8,7 +8,8 @@ namespace Relayer.Benchmarks;
 public partial class RabbitMqSendBenchmarks
 {
     // One fresh process per sample. Keep the verifier idle during measurement.
-    internal async Task CompareAsync(string sender)
+    public async Task CompareAsync(string sender,
+        Func<Uri, string, DirectJsonOrder, Task<Func<ValueTask>>>? createSender = null)
     {
         const int Warmup = 100;
         const int Count = 1000;
@@ -29,7 +30,11 @@ public partial class RabbitMqSendBenchmarks
             ConfigureJson(factory);
             Func<ValueTask> send;
 
-            if (sender == "native")
+            if (createSender is not null)
+            {
+                send = await createSender(factory.Uri, _queue, _json.Order);
+            }
+            else if (sender == "native")
             {
                 _connection = await factory.CreateConnectionAsync();
                 _channel = await _connection.CreateChannelAsync(new(true, true));
@@ -67,7 +72,7 @@ public partial class RabbitMqSendBenchmarks
             process.Refresh();
             cpu = process.TotalProcessorTime - cpu;
             var workingSetBytes = process.WorkingSet64;
-            var delivered = await VerifyAsync(reader, 1 + Warmup + Count);
+            var delivered = await VerifyAsync(reader, 1 + Warmup + Count, createSender is null);
             Array.Sort(ticks);
 
             double LatencyUs(int percentile)
@@ -97,10 +102,15 @@ public partial class RabbitMqSendBenchmarks
         {
             await Cleanup();
             await reader.QueueDeleteAsync(_queue, ifUnused: false, ifEmpty: false);
+
+            if (sender == "masstransit")
+            {
+                await reader.ExchangeDeleteAsync(_queue, ifUnused: true);
+            }
         }
     }
 
-    private async Task<int> VerifyAsync(IChannel reader, int expected)
+    private async Task<int> VerifyAsync(IChannel reader, int expected, bool cloudEvents)
     {
         var ids = new HashSet<string>();
         var body = _json.Serialize();
@@ -108,11 +118,13 @@ public partial class RabbitMqSendBenchmarks
         while (await reader.BasicGetAsync(_queue, autoAck: true) is { } delivery)
         {
             var properties = delivery.BasicProperties;
+            var id = cloudEvents
+                ? properties.Headers?["cloudEvents:id"] is byte[] bytes ? Encoding.UTF8.GetString(bytes) : null
+                : properties.MessageId;
 
             if (!properties.Persistent || properties.ContentType != _json.ContentType ||
                 !delivery.Body.Span.SequenceEqual(body.Span) ||
-                properties.Headers?["cloudEvents:id"] is not byte[] { Length: > 0 } id ||
-                !ids.Add(Encoding.UTF8.GetString(id)))
+                string.IsNullOrEmpty(id) || !ids.Add(id))
             {
                 throw new InvalidDataException($"Invalid or duplicate delivery after {ids.Count} distinct messages.");
             }

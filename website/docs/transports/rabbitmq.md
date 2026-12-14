@@ -305,10 +305,13 @@ Open [Confirmed RabbitMQ sends](https://github.com/thomhurst/Relayer/actions/wor
 | --- | --- | --- | --- |
 | RabbitMQ.Client 7.3.0 | Native baseline | Unmeasured | No native database outbox |
 | Relayer at the recorded commit | Measured against that baseline | Unmeasured | Unmeasured |
-| Wolverine, Brighter, MassTransit, Rebus | Equivalence pending | Unmeasured | Unmeasured |
+| [MassTransit.RabbitMQ 8.5.13](https://github.com/MassTransit/MassTransit/blob/74a143bdf21c491de30066ee6645a8c6f6097925/src/Transports/MassTransit.RabbitMqTransport/RabbitMqTransport/RabbitMqChannelContext.cs#L43-L78) | Queue endpoint with raw JSON, mandatory routing and awaited confirms | Unmeasured | Unmeasured |
+| [Rebus.RabbitMq 11.0.0](https://github.com/rebus-org/Rebus.RabbitMq/blob/7e8933d9d242b9d972502f2796ef1303c4b0bc46/Rebus.RabbitMq/RabbitMq/RabbitMqTransport.cs#L890-L950) with Rebus 8.10.0 | One-way client with publisher confirms and mandatory delivery | Unmeasured | Unmeasured |
+| [WolverineFx.RabbitMQ 7.1.1](https://github.com/jasperfx/wolverine/blob/a5e99670a431b0f9bab07895ef745da6140d888f/src/Transports/RabbitMQ/Wolverine.RabbitMQ/Internal/RabbitMqSender.cs#L104-L115) | Excluded. Enabling tracked confirms alone leaves ordinary inline queue sends non-mandatory. Mandatory routing applies to serverless outbox sends and requeue copies. | Unmeasured | Unmeasured |
+| [Brighter RMQ Async 10.8.2](https://github.com/BrighterCommand/Brighter/blob/d79d5cd70fe830d061f382ad5c416056c055d304/src/Paramore.Brighter.MessagingGateway.RMQ.Async/RmqMessageProducer.cs#L202-L211) | Excluded. The producer uses the [publisher's default](https://github.com/BrighterCommand/Brighter/blob/d79d5cd70fe830d061f382ad5c416056c055d304/src/Paramore.Brighter.MessagingGateway.RMQ.Async/RmqMessagePublisher.cs#L94-L111) of `mandatory: false`. RabbitMQ can confirm an unroutable message. | Unmeasured | Unmeasured |
 | CAP | Outside this direct-send comparison | Outside this comparison | Unmeasured |
 
-**Native AOT** is untested here. Both samples use the .NET 10 JIT. Missing measurements say nothing about library support.
+**Native AOT** is untested here. All four senders use the .NET 10 JIT. Missing measurements say nothing about library support.
 
 ### Reproduce the run
 
@@ -332,12 +335,15 @@ try {
 }
 ```
 
-The [workflow](https://github.com/thomhurst/Relayer/blob/main/.github/workflows/confirmed-send.yml) uses Ubuntu 24.04 and one RabbitMQ 4.1.4 container with default settings, two CPUs and 1 GiB RAM. Hosted CPU models and disk latency vary. Match `host.txt` and `broker.txt` for a hardware-controlled repeat. The six fresh processes run in native, Relayer, Relayer, native, native, Relayer order.
+The [workflow](https://github.com/thomhurst/Relayer/blob/main/.github/workflows/confirmed-send.yml) uses Ubuntu 24.04 and one RabbitMQ 4.1.4 container with default settings, two CPUs and 1 GiB RAM. Hosted CPU models and disk latency vary. Match `host.txt` and `broker.txt` for a hardware-controlled repeat. Each run starts twelve fresh processes in three rounds. The first follows table order, the second reverses it and the third runs Relayer, native, Rebus, then MassTransit.
 
-Both paths reuse the BenchmarkDotNet JSON methods with the same System.Text.Json serializer, order 42 for `customer-1`, CloudEvents headers and a fresh durable classic queue. The native path includes Relayer envelope generation. Each sender publishes persistent, mandatory messages through the default exchange, one at a time, awaiting each tracked confirm. No batching, application retries or automatic connection recovery. After timing, the reader drains the queue and checks persistence, content type, exact bytes and 1,101 unique CloudEvents IDs. Any mismatch invalidates the run.
+Each sender uses RabbitMQ.Client 7.3.0 and System.Text.Json to publish order 42 for `customer-1` to a fresh durable classic queue. Each publish is persistent and mandatory. The sender awaits one tracked confirm before sending again. There is no batching, application retry or RabbitMQ.Client automatic recovery. MassTransit retains its transport retry policy for connection failures. Use healthy runs only.
+
+The native and Relayer paths reuse the BenchmarkDotNet JSON methods, including Relayer CloudEvents envelope generation. Rebus uses its own headers and the same default exchange. MassTransit uses its own headers and binds a queue through a same-name fanout exchange. These routing, metadata and startup differences contribute to the measurements. After timing, the reader checks persistence, content type, exact JSON bytes and 1,101 distinct IDs (CloudEvents ID for native and Relayer, AMQP message ID for MassTransit and Rebus). Any mismatch invalidates the run.
 
 ### Read the artifact
 
+- `protocol.md` preserves these settings and exclusions for the hosted run. `packages.txt` records resolved dependencies.
 - `samples.csv` records sender setup through first confirmation in milliseconds, including shared serializer setup. Process launch, broker startup and verifier connection are excluded. After 100 additional warmups, 1,000 sends determine throughput and nearest-rank p50, p95 and p99 confirmation latency in microseconds.
 - Allocation bytes per send, CPU seconds extrapolated to one million sends and final working set in bytes cover the client process, including native client and runtime activity. Short samples make CPU estimates noisy. These figures cannot isolate pipeline allocations.
 - `ranges.csv` gives minimum, median and maximum across three samples per sender. Compare spread before interpreting differences. This closed-loop workload includes disk and network latency and excludes concurrent producers, consumer work and crash recovery.
