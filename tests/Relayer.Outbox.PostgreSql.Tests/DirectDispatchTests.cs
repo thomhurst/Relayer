@@ -11,6 +11,7 @@ using Relayer.Outbox.EntityFrameworkCore;
 using Relayer.Outbox.PostgreSql;
 using Relayer.Serialization;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 using Transport = Relayer.TestFixtures.OutboxDirectDispatchContractTests.RecordingTransport;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -185,7 +186,7 @@ public class DirectDispatchTests
             await Stop(worker);
             var sent = transport.Received.Single();
             await Assert.That(sent.Body).IsEquivalentTo(new byte[] { 7 });
-            await Assert.That(sent.Headers.Single(header => header.Key == "custom").Value).IsEquivalentTo("café"u8.ToArray());
+            await Assert.That(sent.Headers.Single(header => header.Key == "custom").Value).IsEquivalentTo("café"u8.ToArray(), CollectionOrdering.Matching);
             await Assert.That(Guid.Parse(System.Text.Encoding.UTF8.GetString(sent.Headers.Single(header => header.Key == "ce_id").Value)).Version).IsEqualTo(7);
             await Assert.That(await database.Count()).IsEqualTo(0L);
         }
@@ -276,10 +277,10 @@ public class DirectDispatchTests
             transport.Release.TrySetResult();
             await Stop(worker);
             var firstSent = transport.Received.Single(sent => sent.Body.Length == 3);
-            await Assert.That(firstSent.Body).IsEquivalentTo(new byte[] { 1, 255, 0 });
+            await Assert.That(firstSent.Body).IsEquivalentTo(new byte[] { 1, 255, 0 }, CollectionOrdering.Matching);
             await Assert.That(firstSent.Headers.Select(header => header.Key)).IsEquivalentTo(new[] { "same", "same" });
-            await Assert.That(firstSent.Headers[0].Value).IsEquivalentTo(new byte[] { 0xff, 0, 0xfe });
-            await Assert.That(firstSent.Headers[1].Value).IsEquivalentTo("second"u8.ToArray());
+            await Assert.That(firstSent.Headers[0].Value).IsEquivalentTo(new byte[] { 0xff, 0, 0xfe }, CollectionOrdering.Matching);
+            await Assert.That(firstSent.Headers[1].Value).IsEquivalentTo("second"u8.ToArray(), CollectionOrdering.Matching);
             await Assert.That(transport.Received.Select(sent => sent.Body[0])).IsEquivalentTo(new byte[] { 1, 2, 3, 4 });
             await Assert.That(await database.Count()).IsEqualTo(0L);
         }

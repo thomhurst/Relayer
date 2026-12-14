@@ -1,5 +1,6 @@
 using System.Buffers;
 using Relayer.Outbox.PostgreSql;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -48,7 +49,7 @@ public class OutboxHeaderCodecTests
         await Assert.That(allocated).IsEqualTo(0L);
         await Assert.That(entries[1].Key).IsSameReferenceAs(decodedName);
         await Assert.That(entries[1].Key).IsEqualTo(headers[1].Key);
-        await Assert.That(entries[1].Value.Utf8.ToArray()).IsEquivalentTo(new byte[] { 255, 0, 254 });
+        await Assert.That(entries[1].Value.Utf8.ToArray()).IsEquivalentTo(new byte[] { 255, 0, 254 }, CollectionOrdering.Matching);
     }
 
     [Test]

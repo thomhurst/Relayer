@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Relayer.Testing;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -42,7 +43,7 @@ public class PoisonTests
         await Assert.That(details.Record.Attempts).IsEqualTo(2);
         await Assert.That(details.Record.LastError).IsEqualTo("broker failed");
         await Assert.That(details.Record.TenantId).IsEqualTo("tenant");
-        await Assert.That(page.Messages[0].Body.ToArray()).IsEquivalentTo(new byte[] { 0, 255, 1 });
+        await Assert.That(page.Messages[0].Body.ToArray()).IsEquivalentTo(new byte[] { 0, 255, 1 }, CollectionOrdering.Matching);
         await Assert.That(await manager.RedriveAsync("store", _ => false)).IsEqualTo(0);
         await Assert.That(async () => await manager.RedriveAsync("store", _ => throw new InvalidOperationException("filter"))).Throws<InvalidOperationException>();
         await Assert.That((await manager.PeekAsync("store")).Messages.Count).IsEqualTo(1);

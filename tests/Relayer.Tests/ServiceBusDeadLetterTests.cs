@@ -3,6 +3,7 @@ using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -54,7 +55,7 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(client.Receiver.From).IsEqualTo(12L);
         await Assert.That(page.NextCursor).IsEqualTo("43");
         await Assert.That(page.Messages[0].Features.GetRequired<ServiceBusReceivedMessage>()).IsSameReferenceAs(message);
-        await Assert.That(page.Messages[0].Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 });
+        await Assert.That(page.Messages[0].Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 }, CollectionOrdering.Matching);
         await Assert.That(client.Events.Count).IsEqualTo(0);
     }
 
@@ -81,7 +82,7 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(page.Messages[2].HasByteBody).IsTrue();
         await Assert.That(page.Messages[2].Body.IsEmpty).IsTrue();
         await Assert.That(page.Messages[3].HasByteBody).IsTrue();
-        await Assert.That(page.Messages[3].Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 });
+        await Assert.That(page.Messages[3].Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 }, CollectionOrdering.Matching);
         await Assert.That(page.NextCursor).IsEqualTo("43");
     }
 
@@ -120,7 +121,7 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(count).IsEqualTo(1);
         await Assert.That(client.Events.SequenceEqual(new[] { "abandon:skip", "send:copy", "complete:copy" })).IsTrue();
         var sent = client.Sender.Sent!;
-        await Assert.That(sent.Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 });
+        await Assert.That(sent.Body.ToArray()).IsEquivalentTo(new byte[] { 1, 2 }, CollectionOrdering.Matching);
         await Assert.That(sent.SessionId).IsEqualTo("session");
         await Assert.That(sent.CorrelationId).IsEqualTo("correlation");
         await Assert.That(sent.ApplicationProperties["traceparent"]).IsEqualTo("creation");
@@ -134,7 +135,7 @@ public sealed class ServiceBusDeadLetterTests
         client.Receiver.Messages = [Message("copy", 1)];
         client.Sender.Fail = true;
         await Assert.That(async () => await Manager(client).RedriveAsync("orders")).Throws<InvalidOperationException>();
-        await Assert.That(client.Events.ToArray()).IsEquivalentTo(new[] { "send:copy", "abandon:copy" });
+        await Assert.That(client.Events.ToArray()).IsEquivalentTo(new[] { "send:copy", "abandon:copy" }, CollectionOrdering.Matching);
         client.Events.Clear();
         await Assert.That(async () => await Manager(client).RedriveAsync("orders", _ => throw new InvalidOperationException())).Throws<InvalidOperationException>();
         await Assert.That(client.Events.ToArray()).IsEquivalentTo(new[] { "abandon:copy" });
@@ -156,6 +157,7 @@ public sealed class ServiceBusDeadLetterTests
         await Assert.That(async () => await Manager(client).RedriveAsync("orders"))
             .Throws<InvalidOperationException>().WithMessage("send");
         await Assert.That(client.Events).IsEquivalentTo(new[] { "send:copy", "abandon:copy", "abandon:remaining" });
+        await Assert.That(client.Events.IndexOf("send:copy")).IsLessThan(client.Events.IndexOf("abandon:copy"));
         await Assert.That(client.Sender.Disposals).IsEqualTo(1);
         await Assert.That(client.Receiver.Disposals).IsEqualTo(1);
     }
@@ -172,7 +174,7 @@ public sealed class ServiceBusDeadLetterTests
 
         await Assert.That(async () => await Manager(client).RedriveAsync("orders"))
             .Throws<InvalidOperationException>().WithMessage(error);
-        await Assert.That(client.Events).IsEquivalentTo(new[] { "send:copy", "complete:copy" });
+        await Assert.That(client.Events).IsEquivalentTo(new[] { "send:copy", "complete:copy" }, CollectionOrdering.Matching);
         await Assert.That(client.Sender.Disposals).IsEqualTo(1);
         await Assert.That(client.Receiver.Disposals).IsEqualTo(1);
     }

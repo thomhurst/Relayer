@@ -8,6 +8,7 @@ using Microsoft.Extensions.Hosting;
 using Relayer.AmazonSqs;
 using Relayer.HealthChecks;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -116,7 +117,7 @@ public sealed class SqsReceiveFlociTests
             await Assert.That(copy.Attributes["MessageGroupId"]).IsEqualTo("group");
             await Assert.That(copy.Body).IsEqualTo("{\"Value\":1}");
             await Assert.That(copy.MessageAttributes[names.Id].StringValue).IsEqualTo("event-1");
-            await Assert.That(copy.MessageAttributes["native-binary"].BinaryValue.ToArray()).IsEquivalentTo(new byte[] { 1, 2, 3 });
+            await Assert.That(copy.MessageAttributes["native-binary"].BinaryValue.ToArray()).IsEquivalentTo(new byte[] { 1, 2, 3 }, CollectionOrdering.Matching);
             await Assert.That(copy.MessageAttributes["native-number"].DataType).IsEqualTo("Number");
             await Assert.That(copy.MessageAttributes["native-number"].StringValue).IsEqualTo("42");
             await Assert.That(copy.MessageAttributes[FailureHeaders.History].StringValue).Contains("poison");

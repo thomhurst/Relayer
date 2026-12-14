@@ -3,6 +3,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.SqlServer.Tests;
 
@@ -74,7 +75,7 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
         await Assert.That(await Count(SqlServerOutboxSchema.DeadTable(data.Options))).IsEqualTo(0L);
         await Assert.That(transport.Sent).IsEqualTo(1);
         await Assert.That(transport.LastDeliverAt).IsNull();
-        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 0, 255, 1 });
+        await Assert.That(transport.LastBody).IsEquivalentTo(new byte[] { 0, 255, 1 }, CollectionOrdering.Matching);
     }
 
     [Test]
