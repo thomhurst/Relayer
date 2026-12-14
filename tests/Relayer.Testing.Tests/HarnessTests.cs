@@ -1420,25 +1420,29 @@ public class HarnessTests
         var services = new ServiceCollection().AddSingleton(new ProbeControl()).BuildServiceProvider();
         await using var provider = services;
         using var cancellation = new CancellationTokenSource();
-        var context = new TestMessageContext(new("harness.probe", 1), provider, headers, "fixed-id", 3, cancellation.Token);
+        var context = new TestMessageContext(new("harness.probe", 3), provider, headers, "fixed-id", 2, cancellation.Token);
         headers["tenant"] = "two";
         context.Features.Set(new Marker(42));
         var invoked = false;
+        MessageType receivedType = default;
         var handler = new ProbeHandler(new()
         {
             Handle = (_, seen) =>
         {
             invoked = ReferenceEquals(context, seen);
+            receivedType = seen.MessageType;
             return default;
         }
         });
         await handler.HandleAsync(new Probe(1), context, context.CancellationToken);
         await Assert.That(invoked).IsTrue();
+        await Assert.That(receivedType.Name).IsEqualTo("harness.probe");
+        await Assert.That(receivedType.Version).IsEqualTo(3);
         await Assert.That(context.Headers.TryGetValue("tenant", out var tenant)).IsTrue();
         await Assert.That(tenant.ToString()).IsEqualTo("one");
         await Assert.That(context.Features.GetRequired<Marker>().Value).IsEqualTo(42);
         await Assert.That(context.MessageId).IsEqualTo("fixed-id");
-        await Assert.That(context.Attempt).IsEqualTo(3);
+        await Assert.That(context.Attempt).IsEqualTo(2);
         await Assert.That(context.Services.GetRequiredService<ProbeControl>()).IsNotNull();
         cancellation.Cancel();
         await Assert.That(context.CancellationToken.IsCancellationRequested).IsTrue();
