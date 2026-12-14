@@ -7,15 +7,20 @@ if (-not $env:RELAYER_RABBITMQ_URI) {
 }
 
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
-$project = 'benchmarks/Relayer.Benchmarks'
+$project = 'benchmarks/ConfirmedSend'
 dotnet build -c Release $project
 if ($LASTEXITCODE) { throw 'Benchmark build failed.' }
 
-$rows = foreach ($sender in 'native', 'relayer', 'relayer', 'native', 'native', 'relayer') {
-    $sample = dotnet "$project/bin/Release/net10.0/Relayer.Benchmarks.dll" --confirmed-send $sender
+dotnet list $project package --include-transitive --no-restore > "$OutputDirectory/packages.txt"
+if ($LASTEXITCODE) { throw 'Could not record package versions.' }
+
+$rows = foreach ($sender in 'native', 'relayer', 'masstransit', 'rebus',
+        'rebus', 'masstransit', 'relayer', 'native',
+        'relayer', 'native', 'rebus', 'masstransit') {
+    $sample = dotnet "$project/bin/Release/net10.0/ConfirmedSend.dll" $sender
     if ($LASTEXITCODE) { throw "Failed $sender sample." }
     $row = $sample | ConvertFrom-Json
-    if ($row.sender -ne $sender -or $row.delivered -ne 1101 -or $row.duplicates -ne 0) {
+    if ($row.count -ne 1000 -or $row.warmup -ne 100 -or $row.sender -ne $sender -or $row.delivered -ne 1101 -or $row.duplicates -ne 0) {
         throw "Unexpected $sender sample."
     }
     $row
