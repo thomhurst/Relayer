@@ -7,4 +7,7 @@
     <PackageReference Include="TUnit" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/InMemoryFixture.cs" Link="Fixtures/InMemoryFixture.cs" />
+  </ItemGroup>
 </Project>

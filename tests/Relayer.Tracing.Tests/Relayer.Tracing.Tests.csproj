@@ -4,12 +4,15 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="TUnit" />
+    <PackageReference Include="Microsoft.Extensions.Logging" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <ProjectReference Include="../../src/Relayer/Relayer.csproj" />
+    <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj"
                       ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../Shared/SendTracingCompletionFixture.cs" Link="Fixtures/SendTracingCompletionFixture.cs" />
+    <Compile Include="../Shared/InMemoryFixture.cs" Link="Fixtures/InMemoryFixture.cs" />
   </ItemGroup>
 </Project>

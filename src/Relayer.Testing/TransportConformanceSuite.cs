@@ -50,7 +50,37 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
     /// is <see langword="null"/> for <see cref="TransportConformanceCase.SendDuringOutage"/>.
     /// </returns>
     /// <remarks>An out-of-range non-null outage timeout throws <see cref="InvalidOperationException"/>.</remarks>
-    public async Task<TransportConformanceResult> RunAsync(TransportConformanceCase scenario, CancellationToken cancellationToken = default)
+    public Task<TransportConformanceResult> RunAsync(TransportConformanceCase scenario, CancellationToken cancellationToken = default)
+    {
+        return RunCoreAsync(scenario, null, new(), cancellationToken);
+    }
+
+    /// <summary>Captures one fixture's Relayer spans and metrics for adapter-specific ownership assertions.</summary>
+    /// <remarks>Use null for no trace listener, None to drop samples or AllDataAndRecorded to record.
+    /// CreationContextCopies sends the three stored envelopes as one batch in this mode.</remarks>
+    public async Task<ConformanceTelemetryResult> RunTelemetryAsync(TransportConformanceCase scenario,
+        ActivitySamplingResult? sampling, bool metrics, CancellationToken cancellationToken = default)
+    {
+        if (scenario is not (TransportConformanceCase.TracePropagation or TransportConformanceCase.CreationContextCopies
+            or TransportConformanceCase.Retry or TransportConformanceCase.DeadLetter))
+        {
+            throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+
+        if (sampling is not (null or ActivitySamplingResult.None or ActivitySamplingResult.AllDataAndRecorded))
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampling));
+        }
+
+        using var telemetry = new ConformanceTelemetry(sampling);
+        telemetry.Start(metrics);
+        var spans = new ConcurrentQueue<Activity>();
+        var result = await RunCoreAsync(scenario, telemetry, spans, cancellationToken).ConfigureAwait(false);
+        return telemetry.Finish(result, spans);
+    }
+
+    private async Task<TransportConformanceResult> RunCoreAsync(TransportConformanceCase scenario,
+        ConformanceTelemetry? telemetry, ConcurrentQueue<Activity> spans, CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(scenario))
         {
@@ -60,15 +90,21 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_timeout);
         var token = deadline.Token;
-        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
-        var spans = new ConcurrentQueue<Activity>();
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), telemetry is null ? [] : [telemetry],
+            instrumentation: telemetry?.Instruments);
+        var sampling = telemetry is null ? ActivitySamplingResult.AllDataAndRecorded : telemetry.Sampling;
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
-            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => sampling.GetValueOrDefault(),
             ActivityStopped = spans.Enqueue,
         };
-        ActivitySource.AddActivityListener(listener);
+
+        if (sampling.HasValue)
+        {
+            ActivitySource.AddActivityListener(listener);
+        }
+
         Task<ITransportConformanceFixture<TIncoming>>? creation = null;
         ITransportConformanceFixture<TIncoming> fixture;
 
@@ -94,7 +130,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
 
         try
         {
-            return await RunFixtureAsync(scenario, fixture, tracing, spans, token).ConfigureAwait(false);
+            return await RunFixtureAsync(scenario, fixture, tracing, spans, telemetry, token).ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -160,7 +196,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
     }
 
     private static async Task<TransportConformanceResult> RunFixtureAsync(TransportConformanceCase scenario,
-        ITransportConformanceFixture<TIncoming> fixture, MessageTracing tracing, ConcurrentQueue<Activity> spans, CancellationToken token)
+        ITransportConformanceFixture<TIncoming> fixture, MessageTracing tracing, ConcurrentQueue<Activity> spans, ConformanceTelemetry? telemetry, CancellationToken token)
     {
         if (scenario == TransportConformanceCase.CleanShutdown && fixture is not ITransportShutdownConformanceFixture)
         {
@@ -182,7 +218,9 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
         }
 
         var capabilities = fixture.Transport.GetCapabilities(fixture.Destination);
-        var skip = SkipReason(scenario, capabilities);
+        var skip = scenario == TransportConformanceCase.CreationContextCopies && telemetry is not null && capabilities.MaxBatchSize < 3
+            ? "The stored batch requires MaxBatchSize of at least three."
+            : SkipReason(scenario, capabilities);
 
         if (skip is not null)
         {
@@ -200,7 +238,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
 
         });
         await using var provider = services.BuildServiceProvider();
-        var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+        var builder = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(),
             static (_, error, _) => ValueTask.FromException(error))
             .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<ConformanceMessage, ConformanceHandler>())
@@ -215,7 +253,18 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
                 await fixture.SettleAsync(native.Message, context.Features.GetRequired<ConformanceDecision>().Value,
                     context.CancellationToken).ConfigureAwait(false);
                 native.Disposition = Disposition.SettledByHandler;
-            }).Build(32);
+            });
+
+        if (tracing.Instrumentation is { } instruments)
+        {
+            builder.Telemetry(instruments.CreateEndpoint(new()
+            {
+                System = fixture.MessagingSystem,
+                Destination = fixture.ProcessDestinationName
+            }));
+        }
+
+        var pipeline = builder.Build(32);
         var receive = new ReceivePipeline<TIncoming, TBinding>(pipeline, fixture.HeaderNames, 32);
         var shutdown = new ShutdownProgress();
         fixture.RegisterConsumer(async (incoming, cancellation) =>
@@ -273,7 +322,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
         {
             await WaitForLifecycleAsync(fixture.Transport.StartAsync(token), token).ConfigureAwait(false);
             await RunScenarioAsync(scenario, fixture, received.Reader, spans, () => redeliverAt, orderRelease, progress, shutdown,
-                outageSendTimeout, token).ConfigureAwait(false);
+                outageSendTimeout, telemetry, token).ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -329,7 +378,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
     private static async Task RunScenarioAsync(TransportConformanceCase scenario, ITransportConformanceFixture<TIncoming> fixture,
         ChannelReader<Delivery> received, ConcurrentQueue<Activity> spans, Func<DateTimeOffset> redeliverAt,
         TaskCompletionSource orderRelease, ScenarioProgress progress, ShutdownProgress shutdown, TimeSpan outageSendTimeout,
-        CancellationToken token)
+        ConformanceTelemetry? telemetry, CancellationToken token)
     {
         WireString? defaultOrderingKey = fixture.DefaultOrderingKey;
 
@@ -514,12 +563,64 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
 
                 break;
             case TransportConformanceCase.TracePropagation:
-                await Send(1).ConfigureAwait(false);
-                var delivered = await Next().ConfigureAwait(false);
-                // Stop drains settlement and closes process spans before inspecting the source-local capture.
-                await Stop().ConfigureAwait(false);
-                progress.Phase = "trace validation";
-                CheckSpans(fixture, spans, delivered);
+                using (var ambient = telemetry is not null ? new Activity("conformance").SetIdFormat(ActivityIdFormat.W3C) : null)
+                {
+                    if (ambient is not null)
+                    {
+                        ambient.TraceStateString = TraceState;
+                        ambient.Start();
+                    }
+
+                    await Send(1).ConfigureAwait(false);
+                    var delivery = await Next().ConfigureAwait(false);
+                    await Stop().ConfigureAwait(false);
+                    progress.Phase = "trace validation";
+
+                    if (telemetry is null || telemetry.Recorded)
+                    {
+                        var send = CheckSpans(fixture, spans, delivery);
+
+                        if (ambient is not null)
+                        {
+                            Require(send.ParentSpanId == ambient.SpanId && send.TraceId == ambient.TraceId, "Send lost its ambient parent.");
+                        }
+                    }
+                    else
+                    {
+                        Require(delivery.TraceParent == ambient!.Id, $"Unrecorded send lost its ambient parent. Expected {ambient.Id}, got {delivery.TraceParent}.");
+                    }
+
+                    if (telemetry is not null)
+                    {
+                        Require(delivery.TraceState == TraceState, "Send lost the ambient tracestate.");
+                    }
+                }
+
+                break;
+            case TransportConformanceCase.CreationContextCopies when telemetry is not null:
+                var batch = new OutgoingMessage[3];
+                var parents = new Dictionary<string, int>();
+
+                for (var i = 0; i < batch.Length; i++)
+                {
+                    var traceParent = $"00-{ActivityTraceId.CreateRandom()}-{ActivitySpanId.CreateRandom()}-01";
+                    parents.Add(traceParent, i);
+                    batch[i] = new(fixture.Destination, Encoding.UTF8.GetBytes($"{{\"Value\":{i}}}"),
+                        Headers(fixture.HeaderNames, true, traceParent), defaultOrderingKey);
+                }
+
+                progress.Phase = "stored batch send";
+                var sending = fixture.Transport.SendBatchAsync(batch, token).AsTask();
+                await WaitForLifecycleAsync(sending, token).ConfigureAwait(false);
+
+                for (var i = 0; i < batch.Length; i++)
+                {
+                    var item = await Next().ConfigureAwait(false);
+                    Require(parents.Remove(item.TraceParent ?? "", out var value) && item.TraceState == TraceState,
+                        "Missing, duplicated or changed stored batch context.");
+                    CheckBody(item, value);
+                }
+
                 break;
             case TransportConformanceCase.CreationContextCopies:
                 // The same serialized envelope represents an outbox dispatch, scheduled re-send and DLQ copy.
@@ -700,7 +801,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
         }
     }
 
-    private static void CheckSpans(ITransportConformanceFixture<TIncoming> fixture, ConcurrentQueue<Activity> spans, Delivery delivery)
+    private static Activity CheckSpans(ITransportConformanceFixture<TIncoming> fixture, ConcurrentQueue<Activity> spans, Delivery delivery)
     {
         var all = spans.ToArray();
         Require(!all.Any(span => Equals(span.GetTagItem("messaging.operation.type"), "receive")), "Relayer must not emit internal receive spans.");
@@ -730,6 +831,8 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
             Require(Equals(span.GetTagItem("messaging.system"), fixture.MessagingSystem), "Unexpected messaging.system.");
         }
 
+        return send;
+
         Activity Single(string operation)
         {
             var matches = all.Where(span => Equals(span.GetTagItem("messaging.operation.type"), operation)).ToArray();
@@ -738,7 +841,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
         }
     }
 
-    private static KeyValuePair<string, WireString>[] Headers(HeaderNames names, bool creation)
+    private static KeyValuePair<string, WireString>[] Headers(HeaderNames names, bool creation, string traceParent = TraceParent)
     {
         List<KeyValuePair<string, WireString>> headers =
         [
@@ -751,7 +854,7 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
 
         if (creation)
         {
-            headers.Add(new(names.TraceParent, new WireString(TraceParent)));
+            headers.Add(new(names.TraceParent, new WireString(traceParent)));
             headers.Add(new(names.TraceState, new WireString(TraceState)));
         }
 
