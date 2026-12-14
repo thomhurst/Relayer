@@ -5,6 +5,7 @@ using Dekaf.Consumer;
 using Microsoft.Extensions.Options;
 using Relayer.Pipeline;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Kafka.Tests;
 
@@ -171,12 +172,15 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
                     {
                         await Assert.That(checkpoint).IsEqualTo((long)ProbeOffset);
                         await Assert.That(handled.ToArray()).IsEquivalentTo(new long[] { 0, 1, 2 });
+                        await Assert.That(handled.Where(offset => offset != DrainMarkerOffset).ToArray())
+                            .IsEquivalentTo(new long[] { 0, 1 }, CollectionOrdering.Matching);
                     }
                     else
                     {
                         // The unfinished or failed record is never committed.
                         await Assert.That(checkpoint).IsLessThanOrEqualTo(blocked);
-                        await Assert.That(handled.ToArray()).IsEquivalentTo(Enumerable.Range(0, blocked + 1).Select(i => (long)i).ToArray());
+                        var expectedPrefix = Enumerable.Range(0, blocked + 1).Select(i => (long)i).ToArray();
+                        await Assert.That(handled.ToArray()).IsEquivalentTo(expectedPrefix, CollectionOrdering.Matching);
                     }
 
                     first = checkpoint;
@@ -204,7 +208,8 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
                 }
             }
 
-            await Assert.That(replay.ToArray()).IsEquivalentTo(Enumerable.Range((int)first, recordCount - (int)first).Select(i => (long)i).ToArray());
+            var expectedReplay = Enumerable.Range((int)first, recordCount - (int)first).Select(i => (long)i).ToArray();
+            await Assert.That(replay.ToArray()).IsEquivalentTo(expectedReplay, CollectionOrdering.Matching);
 
             IKafkaConsumer<byte[], byte[]> CreateConsumer()
             {
