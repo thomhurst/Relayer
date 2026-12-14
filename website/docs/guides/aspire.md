@@ -183,6 +183,29 @@ examples still return 202 after a direct native send. Kafka uses `TopologyMode.N
 for local automatic topic creation. Provision production topics and keep
 `TopologyMode.Validate`. Aspire provisions both Service Bus queues.
 
+### Inspect declared routes
+
+In **Resources**, open **Declared routes** on **api** (or request
+`GET /routes` on the API). No test message is needed. Find
+`sample.billing-order;v=1` and follow the arrows from **api** through
+the **orders** outbox and **dispatcher** to **Service Bus (commands)**,
+`billing-orders` and **billing / BillingHandler**. The other two sends
+target different destinations named `orders`, one on Kafka and one on
+Service Bus. Neither has a receiver in this sample.
+
+The diagram combines each running role's registrations on demand. The sample
+identifies the outbox hop from its `SendViaOutboxAsync` call. Check ordering
+keys, session mode, concurrency, retry delays before jitter, redelivery,
+dead-letter handling and middleware below the route. Local pipeline callbacks
+are counted without running them again. **Incomplete coverage** means a role
+could not report its declarations. Restart it and refresh the view.
+Use **Traces** for observed traffic. A declared route does not prove delivery.
+
+Only local AppHost runs enable `ShowDeclaredRoutes` by default. The dispatcher
+and billing endpoints return selected route metadata to the API. The view
+omits connection details and message bodies, but reveals application structure.
+Keep these unauthenticated sample endpoints on a trusted development network.
+
 ### Follow one healthy order
 
 ```powershell
