@@ -308,6 +308,40 @@ public class RabbitMqStreamsConsumerTests
     }
 
     [Test]
+    public async Task Compressed_native_batches_are_delivered_once_in_order()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var stream = await TestStream.CreateAsync(partitions: 0, deadline.Token);
+        var received = Channel.CreateUnbounded<string>();
+        stream.Consume((delivery, _) =>
+        {
+            received.Writer.TryWrite(Text(delivery));
+            return new(Disposition.Complete);
+        });
+        await using var system = await StreamSystem.Create(stream.Broker.Configuration());
+        var producer = await Producer.Create(new(system, stream.Name));
+
+        for (var batch = 0; batch < 2; batch++)
+        {
+            await producer.Send(Enumerable.Range(batch * 10, 10).Select(i => new Message(System.Text.Encoding.UTF8.GetBytes(i.ToString()))).ToList(), CompressionType.Gzip);
+        }
+
+        await stream.Transport.StartAsync(deadline.Token);
+        var order = new List<string>();
+
+        while (order.Count < 20)
+        {
+            order.Add(await received.Reader.ReadAsync(deadline.Token));
+        }
+
+        await producer.Close();
+        await stream.Transport.StopConsumersAsync(deadline.Token);
+        await Assert.That(order).IsEquivalentTo(Enumerable.Range(0, 20).Select(i => i.ToString()).ToArray(), CollectionOrdering.Matching);
+        await Assert.That(received.Reader.Count).IsEqualTo(0);
+        await Assert.That(await stream.StoredOffsetAsync(Reference)).IsEqualTo(19UL);
+    }
+
+    [Test]
     public async Task Deleted_stream_stops_the_consumer_with_an_error()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));

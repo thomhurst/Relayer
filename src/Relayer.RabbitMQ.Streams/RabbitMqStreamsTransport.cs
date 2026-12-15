@@ -1,7 +1,6 @@
 using System.Collections.Frozen;
 using System.Net;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Stream.Client;
 using RabbitMQ.Stream.Client.Reliable;
@@ -510,7 +509,6 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
         // Closing a producer or consumer unregisters it through the system, so close the system last.
         var producers = await Task.WhenAll(_producers.Values.Select(producer => producer.CloseAsync(token)).ToArray()).ConfigureAwait(false);
         var pending = Task.WhenAll([.. producers, .. Consumers.Select(consumer => consumer.NativeClose)]);
-        Exception? failure = null;
 
         try
         {
@@ -521,22 +519,22 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
             // A close waits for a reconnection in progress, which can reopen the locator. Close it again afterward.
             _ = CloseAgainAsync(system, pending);
         }
-        catch (Exception error)
+
+        try
         {
-            failure = error;
+            await system.DisposeAsync().ConfigureAwait(false);
         }
-
-        await system.DisposeAsync().ConfigureAwait(false);
-
-        if (failure is not null)
+        catch (Exception)
         {
-            ExceptionDispatchInfo.Capture(failure).Throw();
+            // The client completes its socket reader from two threads, and the loser can throw before it closes
+            // the socket. A second close skips the completed reader and closes the socket.
+            await system.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     private static async Task CloseAgainAsync(StreamSystem system, Task pending)
     {
-        await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await pending.ConfigureAwait(false);
 
         try
         {

@@ -24,6 +24,8 @@ internal sealed class RabbitMqStreamMessage(Data data, RabbitMqStreamSendOperati
 // a confirmation timeout, so the body is an owned pooled copy and only a confirmed operation is reused.
 internal sealed class RabbitMqStreamSendOperation : IValueTaskSource
 {
+    // Idle operations keep small bodies only, so one burst of large messages does not pin their buffers.
+    private const int MaxRetainedBody = 4096;
     private readonly RabbitMqStreamProducer _producer;
     private readonly Action _sent;
     private readonly ApplicationProperties _applicationProperties = [];
@@ -221,6 +223,12 @@ internal sealed class RabbitMqStreamSendOperation : IValueTaskSource
         if (Interlocked.Decrement(ref _holders) != 0 || !_confirmed)
         {
             return;
+        }
+
+        if (_body.Length > MaxRetainedBody)
+        {
+            ArrayPool<byte>.Shared.Return(_body);
+            _body = [];
         }
 
         _applicationProperties.Clear();

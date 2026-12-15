@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Stream.Client;
@@ -132,6 +133,9 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
 
     internal Task Completion => _completion.Task;
 
+    // The client creates these codecs by reflection to read compressed batches, so trimming would remove their constructors.
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor, typeof(GzipCompressionCodec))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor, typeof(NoneCompressionCodec))]
     internal async Task StartAsync(RabbitMqStreamEndpoint source, CancellationToken token)
     {
         var partitions = new Dictionary<string, Partition>(StringComparer.Ordinal);
@@ -325,8 +329,24 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
     {
         lock (_closeLock)
         {
+            return _nativeClose ?? (_native is { } native ? _nativeClose = CloseNativeAsync(native) : Task.CompletedTask);
+        }
+    }
+
+    // Never faults: a connection that fails to close must not stop the drain or the final offset.
+    private async Task CloseNativeAsync(Consumer native)
+    {
+        try
+        {
             // A super-stream close blocks on each partition, and either close waits for a reconnection in progress.
-            return _nativeClose ?? (_native is { } native ? _nativeClose = Task.Run(native.Close, CancellationToken.None) : Task.CompletedTask);
+            await Task.Run(native.Close, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            if (_logger is not null)
+            {
+                CloseFailed(_logger, error, declaration.Source, _reference);
+            }
         }
     }
 
@@ -461,6 +481,9 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not store the offset of {Stream} for reference {Reference}. Completed messages can be delivered again.")]
     private static partial void StoreFailed(ILogger logger, Exception exception, string stream, string reference);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The RabbitMQ Streams consumer for {Source} with reference {Reference} did not close its connection cleanly.")]
+    private static partial void CloseFailed(ILogger logger, Exception exception, string source, string reference);
 
     private sealed class Partition(string name, bool isSuperStream, ulong? stored)
     {

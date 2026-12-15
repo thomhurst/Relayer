@@ -6,6 +6,9 @@
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <!-- RabbitMQ.Stream.Client creates compression codecs through Activator. Relayer.RabbitMQ.Streams preserves their
+         constructors and the smoke test exercises them, but the native warning itself cannot be fixed here. Keep it visible. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);IL2072</WarningsNotAsErrors>
     <!-- Background GC can charge retired allocation-context space to current-thread counters
          (dotnet/runtime#134724), including under Native AOT. Preserve exact smoke assertions. -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>

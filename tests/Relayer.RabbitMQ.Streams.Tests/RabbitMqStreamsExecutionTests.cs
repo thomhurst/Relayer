@@ -83,8 +83,9 @@ public class RabbitMqStreamsExecutionTests
         {
             await host.Value.StopAsync(token);
         }
-        catch (RabbitMqStreamsPublishException)
+        catch (Exception error) when (error is RabbitMqStreamsPublishException or AlreadyClosedException)
         {
+            // The native producer either times out or notices the deleted stream and closes.
             // From .NET 11, the host also rethrows the background failure from StopAsync.
         }
 

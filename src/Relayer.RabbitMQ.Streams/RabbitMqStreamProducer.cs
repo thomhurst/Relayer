@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
@@ -10,12 +11,14 @@ namespace Relayer.RabbitMQ.Streams;
 
 // One declared destination and its reliable native producer, which owns batching, in-flight limits,
 // confirmations, partition routing and reconnection.
-internal sealed class RabbitMqStreamProducer
+internal sealed partial class RabbitMqStreamProducer
 {
     internal const int PublishWindow = 100;
     internal const string HeaderPrefix = "cloudEvents:";
     private static readonly HeaderNames s_names = new(HeaderPrefix);
-    private readonly SlotPool<RabbitMqStreamSendOperation> _operations = new(capacity: 1024);
+    // Covers the native default of 1000 in-flight messages. A slot scan would slow down with that many in flight.
+    private const int MaxIdleOperations = 1024;
+    private readonly ConcurrentQueue<RabbitMqStreamSendOperation> _idle = new();
     private readonly Func<ProducerConfig, ProducerConfig>? _configure;
     private readonly ILogger<Producer>? _logger;
     private Producer? _native;
@@ -110,7 +113,7 @@ internal sealed class RabbitMqStreamProducer
         {
             var native = Volatile.Read(ref _native) ??
                 throw new InvalidOperationException($"Start the RabbitMQ Streams transport before sending to '{Destination}'.");
-            var operation = _operations.TryRent() ?? new(this);
+            var operation = _idle.TryDequeue(out var idle) ? idle : new(this);
             var prepared = operation.Prepare(message, s_names, _isSuperStream);
             Tracing.RecordNativeSend();
             return operation.Start(native, prepared, Tracing.StartNativeSend(), token);
@@ -190,7 +193,10 @@ internal sealed class RabbitMqStreamProducer
 
     internal void Return(RabbitMqStreamSendOperation operation)
     {
-        _operations.TryReturn(operation);
+        if (_idle.Count < MaxIdleOperations)
+        {
+            _idle.Enqueue(operation);
+        }
     }
 
     // Returns the native close, which can outlast the token while the client reconnects.
@@ -218,6 +224,25 @@ internal sealed class RabbitMqStreamProducer
             // Closing the native producer fails the remaining sends as unconfirmed.
         }
 
-        return _closing = Task.Run(native.Close, CancellationToken.None);
+        return _closing = CloseNativeAsync(native);
     }
+
+    // Never faults: every send has completed, so a connection that fails to close must not fail the shutdown.
+    private async Task CloseNativeAsync(Producer native)
+    {
+        try
+        {
+            await Task.Run(native.Close, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            if (_logger is not null)
+            {
+                CloseFailed(_logger, error, Destination);
+            }
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The RabbitMQ Streams producer for {Destination} did not close its connection cleanly.")]
+    private static partial void CloseFailed(ILogger logger, Exception exception, string destination);
 }
