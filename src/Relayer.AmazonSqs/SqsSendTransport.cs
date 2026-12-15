@@ -23,6 +23,11 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
 
     internal IAmazonSQS Client => _client;
 
+    internal AwsServerEndpoint Server
+    {
+        get;
+    }
+
     internal bool HasDeclaredQueues => _endpoints.Count > 0;
 
     internal List<SqsConsumer> Consumers
@@ -149,6 +154,12 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         _ownsClient = ownsClient;
         _time = time ?? TimeProvider.System;
         _logger = logging?.CreateLogger<SqsSendTransport>();
+
+        if (tracing is not null)
+        {
+            Server = AwsServerEndpoint.Resolve(client, client.DetermineServiceOperationEndpoint, new SendMessageRequest());
+        }
+
         var endpoints = new Dictionary<string, Endpoint>(StringComparer.Ordinal);
 
         foreach (var declaration in options.Queues)
@@ -160,7 +171,9 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
                 endpoint.Tracing = new(tracing, new()
                 {
                     System = "aws_sqs",
-                    Destination = declaration.QueueName
+                    Destination = declaration.QueueName,
+                    ServerAddress = Server.Address,
+                    ServerPort = Server.Port
                 },
                     SendCoreAsync, SendBatchCoreAsync, _logger);
             }

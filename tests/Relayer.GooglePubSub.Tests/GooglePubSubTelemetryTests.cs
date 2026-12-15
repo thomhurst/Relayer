@@ -184,6 +184,10 @@ public class GooglePubSubTelemetryTests
             await Assert.That(ack.Status).IsEqualTo(ActivityStatusCode.Unset);
         }
 
+        // The supplied API clients do not expose their channel, so Relayer must not guess an endpoint.
+        await Assert.That(spans.Any(span => span.GetTagItem("server.address") is not null || span.GetTagItem("server.port") is not null)).IsFalse();
+        await Assert.That(points.Any(point => point.Tags.ContainsKey("server.address") || point.Tags.ContainsKey("server.port"))).IsFalse();
+
         await Assert.That(copy.Attributes["traceparent"]).IsEqualTo(creation.Id);
         await Assert.That(copy.Attributes["tracestate"]).IsEqualTo(ambient.TraceStateString);
 

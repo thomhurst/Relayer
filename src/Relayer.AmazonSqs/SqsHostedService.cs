@@ -44,7 +44,13 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
             foreach (var declaration in definition.Consumers)
             {
                 var consumer = (ConsumerDefinition<AmazonSqsConsumerOptions>)declaration;
-                var endpoint = new MessagingEndpoint { System = "aws_sqs", Destination = consumer.Source };
+                var endpoint = new MessagingEndpoint
+                {
+                    System = "aws_sqs",
+                    Destination = consumer.Source,
+                    ServerAddress = _transport.Server.Address,
+                    ServerPort = _transport.Server.Port
+                };
                 var settlement = new SqsSettlement(tracing, endpoint);
                 var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source,
                     nativeRedeliveryOnly: false, consumer.Failure,
@@ -57,7 +63,9 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                 var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
                 {
                     System = "aws_sqs",
-                    Destination = consumer.Source
+                    Destination = consumer.Source,
+                    ServerAddress = endpoint.ServerAddress,
+                    ServerPort = endpoint.ServerPort
                 });
                 pipeline.Tracing(tracing, endpoint).Telemetry(telemetry).Settle(settlement.SettleAsync);
                 pipeline.ConfigureConsumer(provider, consumer);

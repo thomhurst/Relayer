@@ -25,7 +25,9 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
         {
             System = endpoint.System,
             Destination = endpoint.Destination,
-            OperationName = operation
+            OperationName = operation,
+            ServerAddress = endpoint.ServerAddress,
+            ServerPort = endpoint.ServerPort
         });
     }
 
