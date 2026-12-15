@@ -66,6 +66,11 @@ Native queue-attribute queries establish connectivity without probe messages. A 
 `Unhealthy`. Receiver-owned snapshots report idle state or the oldest active worker.
 See [SQS health](../transports/amazon-sqs.md#health).
 
+For NATS JetStream, reference `Relayer.Nats.HealthChecks` and call
+`services.AddRelayerNatsHealthProviders("orders-broker")` before host startup. It reads the native connection state
+without probe messages and reports idle consumers or the oldest active message.
+See [NATS health](../transports/nats.md#health).
+
 Without adapters, configured transports, consumers and stores report unhealthy.
 Applications can also supply their own providers, including an outbox store:
 

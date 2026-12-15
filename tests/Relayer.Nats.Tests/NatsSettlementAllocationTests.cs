@@ -79,7 +79,7 @@ public class NatsSettlementAllocationTests
         }
     }
 
-    private sealed class NativeCompletion : INatsJSMsg<ReadOnlyMemory<byte>>, IValueTaskSource
+    internal sealed class NativeCompletion : INatsJSMsg<ReadOnlyMemory<byte>>, IValueTaskSource
     {
         private ManualResetValueTaskSourceCore<bool> _source;
         internal bool Stopping;

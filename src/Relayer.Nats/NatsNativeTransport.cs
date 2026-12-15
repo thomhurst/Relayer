@@ -36,6 +36,12 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     internal NatsConnection? Connection => _connection;
 
+    // Set by the optional health package before the host registers its consumers.
+    internal bool HealthTracking
+    {
+        get; set;
+    }
+
     // The configured connection name. The server's numeric client ID changes on every reconnect.
     internal string? ClientId => _options.Name;
 

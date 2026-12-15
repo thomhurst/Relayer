@@ -51,7 +51,7 @@ internal sealed partial class NatsConsumerWorker
         Interlocked.Exchange(ref _circuitChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
     }
 
-    private async Task RunCircuitAsync(INatsJSConsumer consumer, CancellationToken pull, CancellationToken processing)
+    private async Task RunCircuitAsync(INatsJSConsumer consumer, int loop, CancellationToken pull, CancellationToken processing)
     {
         // A probe pulls one message, so a failed probe returns only that message.
         var probeSettings = settings with
@@ -89,7 +89,7 @@ internal sealed partial class NatsConsumerWorker
 
             try
             {
-                await ReceiveAsync(consumer, probe ? probeSettings : settings, probe, receive, processing).ConfigureAwait(false);
+                await ReceiveAsync(consumer, probe ? probeSettings : settings, loop, probe, receive, processing).ConfigureAwait(false);
 
                 if (!probe && !receive.IsCancellationRequested)
                 {

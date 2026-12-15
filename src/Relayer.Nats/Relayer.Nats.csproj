@@ -8,6 +8,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Nats.Tests" />
+    <InternalsVisibleTo Include="Relayer.Nats.HealthChecks" />
     <InternalsVisibleTo Include="Relayer.Benchmarks" />
   </ItemGroup>
 </Project>
