@@ -2338,3 +2338,21 @@ Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayer
 Scheduled sends fail at enqueue, as they do in the SQL Server ADO.NET outbox. D46's trimming and Native AOT restriction applies.
 
 **Consequences.** PostgreSQL call sites do not change. Saga persistence and the EF Core consumer inbox remain PostgreSQL-only. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
+
+## D102. The SQS circuit stops polling and returns messages at once
+
+Applies [D10](#d10-relayer-owns-the-failure-pipeline) to SQS queues (#2204).
+
+**Context.** SQS has no command that pauses a consumer, and AWSSDK.SQS has no failure-rate policy. A consumer pauses when it stops calling `ReceiveMessage`. Every receive counts toward the queue's `maxReceiveCount`, so a message that returns to the queue while another worker still waits in a long poll is received again and loses an attempt for nothing.
+
+**Decision.** Reuse the core `ConsumerCircuit` as a gate in front of each worker's native `ReceiveMessage` call.
+
+- Opening the circuit cancels pending long polls before the failed message returns. One shared token covers every poll until the circuit opens, so a poll allocates nothing.
+- Failed and rejected messages return with a visibility timeout of zero, so healthy consumers of the same queue can take them.
+- After the break, one worker polls with `MaxNumberOfMessages` set to one. A failed probe then uses one receive of one message.
+- The circuit records an outcome before settlement. SQS deletes a received batch together after its last handler, so the successes of a batch would otherwise count after all of its failures.
+- Only retryable failures count, as on Kafka. A redrive policy is optional, so a permanent failure at the head of a queue could fail every probe.
+
+**Consequences.** A failed delete does not count as a circuit failure and does not reopen the circuit after a successful probe. SQS can hand a message to a poll that is being cancelled; the message reappears after its visibility timeout. Consumers without a circuit breaker make the same native calls as before.
+
+**Alternative rejected.** Hiding returned messages until the break ends would avoid cancelling polls, but it also hides them from healthy consumers of the queue.

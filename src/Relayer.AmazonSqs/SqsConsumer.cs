@@ -52,6 +52,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(consumer.Failure);
         ArgumentNullException.ThrowIfNull(consumer.Options.HeaderNames);
+        consumer.Options.CircuitBreaker?.Validate();
 
         if (!transport.Queues.Any(queue => queue.QueueName == consumer.Source))
         {
@@ -108,7 +109,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 previous.Release();
             }
 
-            run = new();
+            run = new(_circuit is not null);
             Volatile.Write(ref _run, run);
         }
 
@@ -134,7 +135,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             {
                 token.ThrowIfCancellationRequested();
                 poll.ThrowIfCancellationRequested();
-                workers[launched] = RunAsync(launched, requests[launched], poll, abort);
+                workers[launched] = RunAsync(run, launched, requests[launched], poll, abort);
             }
 
             token.ThrowIfCancellationRequested();
@@ -179,26 +180,50 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         return request;
     }
 
-    private async Task RunAsync(int slot, ReceiveMessageRequest request, CancellationToken poll, CancellationToken abort)
+    private async Task RunAsync(WorkerRun run, int slot, ReceiveMessageRequest request, CancellationToken poll, CancellationToken abort)
     {
         // The activity that started the worker is unrelated to the messages it will receive.
         Activity.Current = null;
         using var delivery = new SqsDelivery(_client, _url, _time);
-        using var batch = request.MaxNumberOfMessages > 1 ? new SqsReceiveBatch(this, request.MaxNumberOfMessages.Value) : null;
+        var size = request.MaxNumberOfMessages!.Value;
+        using var batch = size > 1 ? new SqsReceiveBatch(this, size) : null;
         var retrySeconds = 1;
 
         while (!poll.IsCancellationRequested)
         {
-            ReceiveMessageResponse response;
+            ReceiveMessageResponse? response = null;
+            var receive = poll;
+            var probe = false;
+
+            if (_circuit is not null)
+            {
+                try
+                {
+                    (receive, probe) = await WaitForCircuitAsync(run, poll).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (poll.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                // A probe takes one message, so a failed probe returns only that message.
+                request.MaxNumberOfMessages = probe ? 1 : size;
+            }
+
             var receivedAt = _time.GetTimestamp();
 
             try
             {
-                response = await _client.ReceiveMessageAsync(request, poll).ConfigureAwait(false);
+                response = await _client.ReceiveMessageAsync(request, receive).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (poll.IsCancellationRequested)
             {
                 break;
+            }
+            catch (OperationCanceledException) when (receive.IsCancellationRequested)
+            {
+                // The circuit opened.
+                continue;
             }
             catch (Exception error)
             {
@@ -219,6 +244,15 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 retrySeconds = Math.Min(retrySeconds * 2, 30);
                 continue;
             }
+            finally
+            {
+                // Keep the reservation until a received message reaches the circuit. Otherwise another worker could poll
+                // for a second message, which the circuit rejects after it has used one of its receives.
+                if (probe && response?.Messages is not { Count: > 0 })
+                {
+                    Volatile.Write(ref _probePolling, 0);
+                }
+            }
 
             retrySeconds = 1;
 
@@ -227,7 +261,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 continue;
             }
             // A poll that won the stop race still drains every returned message before clients close.
-            if (batch is not null)
+            if (batch is not null && !probe)
             {
                 if (TrackHealth)
                 {
@@ -280,6 +314,11 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 }
 
                 delivery.Clear();
+
+                if (probe)
+                {
+                    Volatile.Write(ref _probePolling, 0);
+                }
             }
         }
     }
@@ -568,6 +607,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
         if (run is null)
         {
+            _circuit?.Dispose();
             return;
         }
 
@@ -579,6 +619,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         }
         finally
         {
+            _circuit?.Dispose();
             run.Release();
         }
     }
@@ -594,6 +635,20 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         internal Task Drain = Task.CompletedTask;
         internal Task[]? Workers;
         internal bool Stopped;
+        // Only with a circuit breaker.
+        private CircuitPolls? _circuitPolls;
+
+        internal WorkerRun(bool circuit)
+        {
+            _circuitPolls = circuit ? new(Poll.Token) : null;
+        }
+
+        internal CancellationToken CircuitToken => Volatile.Read(ref _circuitPolls)!.Token;
+
+        internal void CancelCircuitPolls()
+        {
+            Interlocked.Exchange(ref _circuitPolls, new(Poll.Token))!.Cancel();
+        }
 
         internal void Retain()
         {
@@ -604,9 +659,34 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         {
             if (Interlocked.Decrement(ref _references) == 0)
             {
+                _circuitPolls?.Cancel();
                 Poll.Dispose();
                 Abort.Dispose();
             }
+        }
+    }
+
+    // Every poll that starts while the circuit stays closed shares one source, so a poll allocates nothing.
+    private sealed class CircuitPolls
+    {
+        private readonly CancellationTokenSource _source;
+
+        internal CircuitPolls(CancellationToken poll)
+        {
+            _source = CancellationTokenSource.CreateLinkedTokenSource(poll);
+            // Read once: a worker can use this token after the source is disposed.
+            Token = _source.Token;
+        }
+
+        internal CancellationToken Token
+        {
+            get;
+        }
+
+        internal void Cancel()
+        {
+            _source.Cancel();
+            _source.Dispose();
         }
     }
 }

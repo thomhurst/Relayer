@@ -519,6 +519,7 @@ public sealed class SqsReceiveTests
         internal int Sends;
         internal Exception? PollFailure;
         internal int Polls;
+        internal readonly ConcurrentQueue<int> PollSizes = new();
         internal int AttributeReads;
         internal Exception? ConnectivityFailure;
         internal string? Redrive;
@@ -533,6 +534,8 @@ public sealed class SqsReceiveTests
 
         public override async Task<ReceiveMessageResponse> ReceiveMessageAsync(ReceiveMessageRequest request, CancellationToken cancellationToken = default)
         {
+            PollSizes.Enqueue(request.MaxNumberOfMessages!.Value);
+
             if (Interlocked.Increment(ref Polls) == 2)
             {
                 NextPoll.TrySetResult();
@@ -545,10 +548,26 @@ public sealed class SqsReceiveTests
                 throw failure;
             }
 
+            List<Message> messages = [await Deliveries.Reader.ReadAsync(cancellationToken)];
+
+            while (messages.Count < request.MaxNumberOfMessages && Deliveries.Reader.TryRead(out var next))
+            {
+                messages.Add(next);
+            }
+
             return new()
             {
-                Messages = [await Deliveries.Reader.ReadAsync(cancellationToken)]
+                Messages = messages
             };
+        }
+
+        public override Task<DeleteMessageBatchResponse> DeleteMessageBatchAsync(DeleteMessageBatchRequest request, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Add(ref Deletes, request.Entries.Count);
+            return Task.FromResult(new DeleteMessageBatchResponse
+            {
+                Successful = request.Entries.Select(static entry => new DeleteMessageBatchResultEntry { Id = entry.Id }).ToList()
+            });
         }
 
         public override Task<DeleteMessageResponse> DeleteMessageAsync(DeleteMessageRequest request, CancellationToken cancellationToken = default)

@@ -14,7 +14,7 @@ Relayer is in early development. The [proposed 1.0 compatibility checklist](cont
 
 - [Aspire integration](guides/aspire.md): explicit Kafka and Service Bus connection wiring, existing health probes and OpenTelemetry dashboard export, with a runnable AppHost sample. Outbox resources use the existing store adapters.
 
-- [Kafka and Service Bus consumer failure circuits](guides/failure-handling.md#consumer-circuit-breaking): Kafka held records with native backpressure and Service Bus processor stop/drain/restart, retained failures, one half-open probe and endpoint state metrics. SQS and RabbitMQ integrations remain planned.
+- [Kafka, Service Bus and Amazon SQS consumer failure circuits](guides/failure-handling.md#consumer-circuit-breaking): Kafka held records with native backpressure, Service Bus processor stop/drain/restart and paused SQS polling, retained failures, one half-open probe and endpoint state metrics. The RabbitMQ integration remains [planned](https://github.com/thomhurst/Relayer/issues/2194).
 
 - [PostgreSQL CDC dispatch](reference/postgres-cdc.md): native logical replication wakes unordered recovery; persistent slots and startup catch-up retain at-least-once delivery. Maintenance handles retries and schedules. SQL Server CDC remains planned.
 

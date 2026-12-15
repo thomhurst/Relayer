@@ -79,13 +79,21 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                 }
                 // Standard workers may retain up to ten durable deliveries awaiting native batch deletion.
                 var capacity = checked(consumer.Concurrency * (consumer.Source.EndsWith(".fifo", StringComparison.Ordinal) ? 1 : 10));
-                var receive = new ReceivePipeline<SqsDelivery, SqsMessageBinding>(pipeline.Build(capacity), consumer.Options.HeaderNames, capacity);
-                receivers.Add(new(consumer, _transport.Client, _transport.GetUrl(consumer.Source), receive.ProcessSettledAsync,
+                var composed = pipeline.Build(capacity);
+                var receive = new ReceivePipeline<SqsDelivery, SqsMessageBinding>(composed, consumer.Options.HeaderNames, capacity);
+                var receiver = new SqsConsumer(consumer, _transport.Client, _transport.GetUrl(consumer.Source), receive.ProcessSettledAsync,
                     provider.GetService<TimeProvider>(), provider.GetService<ILoggerFactory>()?.CreateLogger<SqsConsumer>())
                 {
                     BatchDeleteMetrics = settlement.DeleteMetrics,
                     TrackHealth = _transport.HealthTracking
-                });
+                };
+
+                if (consumer.Options.CircuitBreaker is { } circuit)
+                {
+                    receiver.ConfigureCircuit(circuit, composed, telemetry);
+                }
+
+                receivers.Add(receiver);
             }
 
             _transport.Consumers.AddRange(receivers);

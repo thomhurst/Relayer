@@ -109,6 +109,13 @@ public sealed partial class ConsumePipeline
         get; set;
     }
 
+    // Record the outcome before settlement, and settle deliveries that the circuit rejects. SQS deletes a received
+    // batch together, so its successes would otherwise count only after every failure in that batch.
+    internal bool CircuitDecidesBeforeSettlement
+    {
+        get; set;
+    }
+
     // Set once before receives start. Buffered handler sends and failure copies for Source go to Target instead,
     // such as a transport's native transactional producer that commits them with the consumed offsets.
     internal (ITransport Source, ITransport Target)? SendRedirect

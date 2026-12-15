@@ -80,6 +80,14 @@ public sealed class AmazonSqsConsumerOptions
     {
         get; set;
     }
+
+    /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
+    /// <remarks>While the circuit is open, the consumer stops calling ReceiveMessage, so the queue keeps its messages. After the break,
+    /// one message tests recovery. Only failures classified as retryable count.</remarks>
+    public ConsumerCircuitOptions? CircuitBreaker
+    {
+        get; set;
+    }
 }
 
 // SNS uses the same simple send-only lifecycle.
