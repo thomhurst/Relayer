@@ -2316,7 +2316,7 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 
 **Decision.** Use the reliable native consumer and producer for delivery, flow control, partition routing, batching, confirmation and reconnection. Add only what is missing, as D42 allows:
 
-- Hold one gate for each partition while its callback runs. Taking every gate after the native close is the drain. The gate also orders a callback from a dropped connection before the recovered one. Use a native drain instead when the client adds one.
+- Hold one gate for each partition while its callback runs. Taking every gate after the native close is the drain. The gate also orders a callback from a dropped connection before the recovered one. A handler can ignore cancellation and outlast the stop deadline, so the next start in the same process waits for the previous run's gates. Use a native drain instead when the client adds one.
 - Keep the next offset for each partition in memory and supply it through the native `SubscriptionListener`. Read the stored offset before the consumer is created, because the client falls back to its default offset if the listener throws.
 - Store the offset of the last completed message through `StreamSystem.StoreOffset`, periodically and after the drain. The protocol does not acknowledge the request, so read the final offset back.
 - Stop the consumer and fail the host when a message cannot be settled, as Kafka does. A later offset would otherwise cover the failed message.

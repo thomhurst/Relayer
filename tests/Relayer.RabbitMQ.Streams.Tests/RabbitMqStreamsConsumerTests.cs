@@ -151,6 +151,53 @@ public class RabbitMqStreamsConsumerTests
     }
 
     [Test]
+    public async Task Restart_waits_for_a_handler_that_outlasts_an_expired_stop()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var stream = await TestStream.CreateAsync(partitions: 0, deadline.Token);
+        var received = Channel.CreateUnbounded<string>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stream.Consume(async (delivery, _) =>
+        {
+            received.Writer.TryWrite(Text(delivery));
+            // Ignores cancellation, as a handler can.
+            await release.Task;
+            return Disposition.Complete;
+        });
+
+        try
+        {
+            await stream.Transport.StartAsync(deadline.Token);
+            await stream.SendAsync("0", deadline.Token);
+            await stream.SendAsync("1", deadline.Token);
+            await Assert.That(await received.Reader.ReadAsync(deadline.Token)).IsEqualTo("0");
+            using var expired = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            await Assert.That(async () => await stream.Transport.StopConsumersAsync(expired.Token)).Throws<OperationCanceledException>();
+
+            using var impatient = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            await Assert.That(async () => await stream.Transport.StartConsumersAsync(impatient.Token)).Throws<OperationCanceledException>();
+            await Assert.That(stream.Transport.Consumers[0].IsRunning).IsFalse();
+
+            // A cancelled start must not forget the handler.
+            var restarting = stream.Transport.StartConsumersAsync(deadline.Token);
+            await Assert.That(restarting.IsCompleted).IsFalse();
+            await Assert.That(received.Reader.Count).IsEqualTo(0);
+            release.TrySetResult();
+            await restarting;
+            await Assert.That(await received.Reader.ReadAsync(deadline.Token)).IsEqualTo("0");
+            await Assert.That(await received.Reader.ReadAsync(deadline.Token)).IsEqualTo("1");
+            await stream.Transport.StopConsumersAsync(deadline.Token);
+            await Assert.That(received.Reader.Count).IsEqualTo(0);
+            await Assert.That(await stream.StoredOffsetAsync(Reference)).IsEqualTo(1UL);
+        }
+        finally
+        {
+            // Disposal waits for the handler, so a failed assertion must not leave it blocked.
+            release.TrySetResult();
+        }
+    }
+
+    [Test]
     public async Task Completed_offsets_are_stored_while_the_consumer_runs()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));

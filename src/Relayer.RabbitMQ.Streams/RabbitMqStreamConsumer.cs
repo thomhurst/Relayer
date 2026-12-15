@@ -17,6 +17,8 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
 {
     private readonly MessageOperationTracing _store = new(tracing, endpoint, MessagingOperation.Settle, "store_offset");
     private RabbitMqStreamConsumerRun? _run;
+    // Completes when the previous run's work ends. A handler can ignore cancellation and outlast its stop deadline.
+    private Task _drained = Task.CompletedTask;
 
     internal string Source => declaration.Source;
 
@@ -76,6 +78,8 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
             throw new InvalidOperationException($"RabbitMQ Streams consumer '{Source}': the native client runs one callback per partition and cannot limit them. Set Concurrency({source.Partitions.Length}) or higher for the {source.Partitions.Length} partitions.");
         }
 
+        // A new run has its own gates, so starting it earlier would overlap that work and break the partition order.
+        await _drained.WaitAsync(token).ConfigureAwait(false);
         var run = new RabbitMqStreamConsumerRun(declaration, receive, _store, system, clock ?? TimeProvider.System, logging);
 
         try
@@ -85,6 +89,7 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
         catch
         {
             run.Abandon();
+            _drained = run.DrainAsync();
             throw;
         }
 
@@ -105,6 +110,7 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
         finally
         {
             NativeClose = run.CloseNative();
+            _drained = run.DrainAsync();
             _run = null;
         }
     }
@@ -404,30 +410,41 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
     {
         _refusing = true;
         _stopCheckpoints.Cancel();
-        using var registration = token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _abort);
 
         try
         {
             await CloseNative().WaitAsync(token).ConfigureAwait(false);
-
-            // The native close does not wait for running callbacks. Each one holds its partition's gate.
-            foreach (var partition in _partitions.Values)
-            {
-                await partition.Gate.WaitAsync(token).ConfigureAwait(false);
-                partition.Gate.Release();
-            }
-
-            await _checkpoints.WaitAsync(token).ConfigureAwait(false);
+            await DrainAsync().WaitAsync(token).ConfigureAwait(false);
 
             foreach (var partition in _partitions.Values)
             {
                 await StoreFinalOffsetAsync(partition, token).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Not a registration on the token: a cancelled wait above can end this method and dispose it before it runs.
+            // CancelAsync keeps handler code off this thread, so it cannot hold the stop past its deadline.
+            _ = _abort.CancelAsync();
+            throw;
+        }
         finally
         {
             _completion.TrySetResult();
         }
+    }
+
+    // Call after refusing new messages. The native close does not wait for running callbacks, and each one holds its
+    // partition's gate. A checkpoint in progress could store its offset over a later run's.
+    internal async Task DrainAsync()
+    {
+        foreach (var partition in _partitions.Values)
+        {
+            await partition.Gate.WaitAsync().ConfigureAwait(false);
+            partition.Gate.Release();
+        }
+
+        await _checkpoints.ConfigureAwait(false);
     }
 
     // The stream protocol does not acknowledge a stored offset, so read it back.

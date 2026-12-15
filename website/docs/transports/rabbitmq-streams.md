@@ -147,6 +147,8 @@ If the copy is not confirmed, the consumer stops and the host reports the failur
 
 On a graceful stop, Relayer refuses new messages, closes the native consumers, waits for running handlers on every partition and stores their offsets. Producers and the connection close last, so other hosted services can still send while they stop. If the host's shutdown timeout expires first, Relayer cancels the handlers and does not store the final offset. Those messages are delivered again.
 
+A handler that ignores cancellation can still be running after its stop deadline. If you then start the consumers again through `IConsumerControl`, the start waits for that handler, so messages never overlap or run out of order. Cancel the start's token to stop waiting.
+
 Set `options.AutoStartConsumers = false` and use the keyed `IConsumerControl` to start consumers yourself.
 
 ## Connection
