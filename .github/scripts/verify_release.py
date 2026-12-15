@@ -28,15 +28,19 @@ def require_ci(pages, commit):
     raise ValueError("Release commit requires a successful CI Passed check from GitHub Actions.")
 
 
+def check_run_pages(commit):
+    """The commit's check runs, latest attempt only, from `gh api --paginate --slurp`."""
+    return json.loads(subprocess.check_output([
+        "gh", "api", "--paginate", "--slurp",
+        f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{commit}/check-runs?per_page=100&filter=latest",
+    ], text=True))
+
+
 def main():
     version = release_version(os.environ["RELEASE_TAG"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     subprocess.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"], check=True)
-    pages = json.loads(subprocess.check_output([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{commit}/check-runs?per_page=100&filter=latest",
-    ], text=True))
-    require_ci(pages, commit)
+    require_ci(check_run_pages(commit), commit)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"version={version}\ncommit={commit}\n")
 
