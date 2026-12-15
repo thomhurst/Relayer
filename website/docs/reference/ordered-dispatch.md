@@ -3,7 +3,7 @@ title: Ordered PostgreSQL dispatch
 description: "Dispatch ordered outbox rows with lane leases, heartbeats and fair instance membership."
 ---
 
-SQL Server users: see [SQL Server ordered dispatch](sqlserver-store.md#ordered-dispatch) for registration, upgrades and its current management limits.
+SQL Server users: see [SQL Server ordered dispatch](sqlserver-store.md#ordered-dispatch) for registration, upgrades and [dead-row management](sqlserver-store.md#inspect-redrive-and-purge-dead-rows).
 
 `Relayer.Outbox.PostgreSql` supplies a hosted dispatcher for ordered rows written by
 [EF Core outbox enlistment](ef-core-outbox.md) or [ADO.NET/Dapper transactions](postgres-outbox.md).

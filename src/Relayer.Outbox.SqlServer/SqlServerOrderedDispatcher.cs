@@ -282,7 +282,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
         return (transport, new OutgoingMessage(message.Destination, message.Body, message.Headers, message.OrderingKey).ForOutboxDispatch());
     }
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; native send failures retain durable backoff; exhausted preparation failures require application-owned parked-row management.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; native send failures retain durable backoff; a row that exhausts its attempts parks its key until you redrive or purge it through IDeadLetterManager.")]
     private static partial void DispatchFailed(ILogger logger, Exception error);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not release ordered outbox leases; they expire automatically.")]

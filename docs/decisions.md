@@ -1800,9 +1800,9 @@ Never restart it during ordinary operation; gaps and unordered concurrent writer
 **Consequences.** Connected owners cannot knowingly overlap a lane, even if its lease expires during a
 still-locked send transaction. Broken connections and uncertain native sends can still duplicate delivery;
 no broker ordering or settlement is emulated. Exhausted ordered rows park in place with their original
-sequence/error and a key-scoped barrier. SQL Server dead-letter management remains separate work;
-unordered recovery and retention follow D62. Ordered membership uses a separate `ordered_leases` table
-so existing maintenance `leases` rows keep their native uniqueidentifier ownership schema. D46's SqlClient AOT/trimming
+sequence/error and a key-scoped barrier. The parking transaction also writes the dead copy, as in D34, so
+`IDeadLetterManager` lists ordered rows. Redrive and purge follow D34 and D50; unordered recovery and
+retention follow D62. Ordered membership uses a separate `ordered_leases` table so existing maintenance `leases` rows keep their native uniqueidentifier ownership schema. D46's SqlClient AOT/trimming
 boundary remains explicit. Ordered flushes add one native range RPC per transaction; lane reads/claims
 and header preparation have dedicated managed and real-database benchmark coverage.
 

@@ -313,7 +313,7 @@ const status = [
   ['Durable outbox contracts and keyed health adapter', 'Implemented core seam', true],
   ['PostgreSQL schema scripts, CLI and EF migration path', 'Implemented schema tooling', true],
   ['PostgreSQL durable reads and fenced claims', 'Implemented store operations', true],
-  ['SQL Server outbox transactions and durable stores', 'ADO.NET/Dapper enlistment, atomic consumer inbox, fenced claims and unordered commit dispatch implemented; leased recovery, poison isolation and retention implemented; ordered lane workers implemented; EF Core planned', true],
+  ['SQL Server outbox transactions and durable stores', 'ADO.NET/Dapper enlistment, atomic consumer inbox, fenced claims and unordered commit dispatch implemented; leased recovery, poison isolation, retention and dead-row redrive implemented; ordered lane workers implemented; EF Core planned', true],
   ['MySQL store, transactions and recovery', 'Implemented ADO.NET/Dapper, atomic inbox, unordered/ordered sends, poison handling and retention', true],
 
   ['EF Core transaction enlistment for PostgreSQL', 'Implemented enqueue path', true],

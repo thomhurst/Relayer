@@ -440,14 +440,14 @@ classified broker outages never park its key. Exhausting `MaxDispatchAttempts` o
 unclassified send failures parks the
 original row, preserving its sequence and error. Later rows with exactly the same key remain behind that barrier, while other keys
 in the lane can proceed. After committing a park, the worker scans again immediately for other ready keys.
-SQL Server dead-letter inspection/redrive/purge APIs remain planned; operate on
-parked rows only with application-owned tooling that preserves the row and sequence. The worker increments
-`relayer.outbox.dead_lettered` only after the transaction that parks the row commits.
+The same transaction copies the row to `outbox_dead`, where you can
+[inspect, redrive or purge it](#inspect-redrive-and-purge-dead-rows). The worker increments
+`relayer.outbox.dead_lettered` only after that transaction commits.
 Ordered dispatch does not add an unordered recovery or retention worker.
 
-If your tooling makes a parked row pending again, it can retain any existing `outbox_dead` snapshot.
-When `SqlServerOutboxStore.RecordFailureAsync` parks that row again at the attempt limit, it updates
-the snapshot for the same message ID with the latest failed row, error, attempt count and failure time.
+Use the manager instead of your own SQL to make a parked row pending again. If your tooling does it and leaves the
+`outbox_dead` copy, redrive fails for that row while it is pending. If the row parks again, its copy is updated
+with the latest error, attempt count and failure time.
 
 A native sequence range is reserved immediately before each ordered bulk flush and assigned in send
 position order. Sequential transactions therefore dispatch in commit order even when their UUIDv7 values
@@ -475,6 +475,79 @@ await using var upgrade = new SqlCommand(
     SqlServerOutboxSchema.UpgradeOrderedDispatchScript(options), connection, transaction);
 await upgrade.ExecuteNonQueryAsync();
 await transaction.CommitAsync();
+```
+
+## Inspect, redrive and purge dead rows
+
+A row that exhausts `MaxDispatchAttempts` is copied to `outbox_dead` with its error, attempt count and
+failure time. An unordered row leaves the outbox. An ordered row stays there as `parked`, at its original
+sequence, and later rows with the same key wait behind it. The copy and the change to the outbox row commit together.
+
+Register a manager for the store, with the same connection string, schema and prefix as the workers:
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+using Relayer.Outbox.SqlServer;
+
+services.AddRelayerSqlServerDeadLetters("orders", connectionString, options);
+
+var manager = serviceProvider.GetRequiredKeyedService<IDeadLetterManager>("orders");
+var page = await manager.PeekAsync("orders", maxMessages: 20);
+
+foreach (var message in page.Messages)
+{
+    var details = message.Features.GetRequired<SqlServerDeadLetterDetails>();
+    Console.WriteLine($"{message.MessageId} failed at {details.FailedAt:O}: {details.Record.LastError}");
+}
+```
+
+Redrive one message by its `MessageId`, or omit the filter to redrive every row in the batch:
+
+```csharp
+await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000);
+```
+
+- `PeekAsync` changes nothing. Pass `NextCursor` to read the next page. `SqlServerDeadLetterDetails` holds the
+  original `OutboxRecord` and the `FailedAt` time.
+- `RedriveAsync` makes rows pending again with zero attempts and no error. It never sends; your existing workers do.
+  An ordered row keeps its original sequence, so it is sent before later rows with its key.
+- `PurgeAsync` permanently deletes dead rows and their parked rows, which releases later rows with the same key.
+
+Each call reads 1–1000 rows (default 20). Redrive and purge always start at the lowest ID, and the bound counts
+the rows read, not the matches. A filtered redrive cannot reach a row beyond the first 1000: redrive or purge the
+earlier rows first. A purge has no filter, so inspect that prefix before you call it.
+
+Redrive and purge run in one transaction. A filter exception or database error rolls back the whole batch.
+All three calls skip rows that another transaction has locked, so concurrent calls never process a row twice
+and do not wait for a recovery pass. To see rows that a page skipped, peek again without a cursor.
+Calls inside an ambient `TransactionScope` are rejected.
+
+An ordered dead row needs its original parked row. If that row is missing or no longer parked, redrive fails with
+the row ID and rolls back the batch. Restore the row at its original sequence, or purge the dead row to discard it.
+
+When the stored headers or destination are malformed, `Record.Message` is empty. The message ID, `Body` and
+`LastError` remain available. Redriving such a row only makes it fail again; repair it first or purge it.
+
+The manager's database principal must be able to read and change both the outbox and dead tables.
+
+### Rows parked by earlier versions
+
+Earlier versions of the ordered worker parked rows without copying them to `outbox_dead`. Before you
+upgrade, make sure that table exists ([rerun the schema script](#recovery-poison-rows-and-retention)) and grant
+the ordered worker's principal `SELECT`, `INSERT` and `UPDATE` permissions on it. Without them, the worker cannot
+park a failed row, and its lane makes no progress.
+
+After every worker runs the new version, run this once so the manager can find rows that were already parked.
+Replace the table names if you changed the schema or prefix:
+
+```sql
+INSERT INTO [dbo].[relayer_outbox_dead] (id, lane, ordering_key, transport, destination, message_type, headers, body,
+    created_at, deliver_at, attempts, last_error, tenant_id, failed_at)
+SELECT id, lane, ordering_key, transport, destination, message_type, headers, body,
+    created_at, deliver_at, attempts, last_error, tenant_id, SYSUTCDATETIME()
+FROM [dbo].[relayer_outbox] AS parked
+WHERE status = 'parked' AND NOT EXISTS (SELECT 1 FROM [dbo].[relayer_outbox_dead] AS dead WHERE dead.id = parked.id);
 ```
 
 ## Reads and fenced outcomes
