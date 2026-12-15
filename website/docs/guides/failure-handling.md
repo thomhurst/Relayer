@@ -130,7 +130,7 @@ For fallback dead-letter and scheduled redelivery copies, Relayer rounds `CopyTi
 whole millisecond when programming the system timer. For example, 1.9 ms programs a 2 ms timeout.
 Actual timing depends on system timer resolution. Cancellation of the receive still cancels the copy.
 
-PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus, Amazon SQS, RabbitMQ queues and Google Pub/Sub, where pause/resume executors are implemented.
+PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus, Amazon SQS, RabbitMQ queues, Google Pub/Sub and NATS JetStream, where pause/resume executors are implemented.
 
 Each delay entry permits one more attempt. Explicitly empty retry and redelivery lists mean immediate dead-lettering. Jitter shortens each delay by up to 20%, which keeps configured delays within capability limits.
 
@@ -181,7 +181,7 @@ When composing the lower-level `ConsumePipelineBuilder` with an explicit `Consum
 
 ## Consumer circuit breaking
 
-For Kafka, Service Bus, Amazon SQS, RabbitMQ and Google Pub/Sub, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
+For Kafka, Service Bus, Amazon SQS, RabbitMQ, Google Pub/Sub and NATS JetStream, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
 
 Kafka consumers can opt into failure-rate protection with `consumer.Options.CircuitBreaker`. It is disabled by default. The policy counts one logical delivery after its in-process retries, using fixed sampling windows. Only exceptions classified as `FailureAction.Retry` count as circuit failures. Permanent (`DeadLetter`) and intentional (`Discard`) outcomes follow the classifier immediately and count as successful circuit outcomes, so a permanent poison record cannot trap recovery in a loop. Once the minimum throughput and failure ratio are reached, the circuit opens. The threshold-crossing failed delivery is held in its key lane without a dead-letter copy and is never marked processed, so no offset commit passes it. Deliveries while open do not enter handlers and are held the same way. Their partitions fill and Dekaf's native backpressure pauses them.
 
@@ -339,6 +339,41 @@ Check these settings before you enable the circuit:
 - **`MaxDeliveryAttempts` in a native `DeadLetterPolicy`.** Each returned message uses one attempt. Opening the circuit returns at most as many messages as the consumer's concurrency, and each failed probe returns one. Pub/Sub can still forward a message to the native dead-letter topic during a long outage, without Relayer's error history. The default limit is 5 attempts, and consecutive probes can receive the same message, always so when the subscription has a single ordering key. Set the limit and `BreakDuration` for the longest outage you expect. Without a native dead-letter policy there is no limit.
 - **`UseLegacyFlowControl`.** With this native setting the client can hold more messages than the consumer's concurrency, and opening the circuit returns all of them. The subscriber that tests recovery always uses the service's flow control.
 - **Acknowledgement deadline.** Pub/Sub can send a message just as the subscriber stops. That message is delivered again after the deadline, and later messages with the same ordering key wait for it.
+
+### NATS JetStream
+
+NATS JetStream consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+
+```csharp
+nats.Consume("orders-worker", consumer =>
+{
+    consumer.Options.Stream = "orders";
+    consumer.Options.CircuitBreaker = new ConsumerCircuitOptions
+    {
+        FailureRatio = 0.5,
+        MinimumThroughput = 10,
+        SamplingDuration = TimeSpan.FromSeconds(30),
+        BreakDuration = TimeSpan.FromSeconds(5),
+    };
+    consumer.Handler<OrderHandler>();
+    consumer.Failures(new FailureOptions
+    {
+        RedeliveryDelays = [],
+        DeadLetterEndpoint = "orders.dead",
+    });
+});
+```
+
+As on Kafka, the circuit counts one delivery after its in-process retries, and only exceptions classified as `FailureAction.Retry` count as failures. Permanent failures still go to the dead-letter subject.
+
+While the circuit is open, the consumer pulls no messages. Running handlers finish, and messages that they complete are acknowledged as usual. The message that opened the circuit, other retryable failures and buffered messages that had not started return to the stream with a native negative acknowledgement, without a dead-letter copy. Other instances that share the durable consumer can receive them, and those instances are not paused.
+
+After `BreakDuration`, one worker pulls one message to test recovery. Success resumes every worker with the configured `Settings`. Failure opens the circuit for another `BreakDuration`. The circuit stays half-open while there are no messages to pull.
+
+- **Delivery count.** Returned messages raise the native delivery count. Relayer requires unlimited `MaxDeliver`, so a long outage does not use up a delivery limit. Returned messages can also arrive in a different order.
+- **Stop and restart.** The host stops without waiting for the break to end.
+- **Connection loss.** A paused consumer stays paused while the native client reconnects. If the break ends during an outage, the consumer resumes once the connection recovers.
+- **Server restart.** The server does not store negative acknowledgements. If it restarts, or the connection drops before it confirms one, the message is delivered again after the consumer's `AckWait`.
 
 ## Error history
 

@@ -80,6 +80,10 @@ This check requires permission to request `$JS.API.STREAM.NAMES` when a dead-let
 
 JetStream NAK cannot persist changed failure headers. Portable `RedeliveryDelays` and portable manual retry therefore fail explicitly; use in-process retries and durable dead-letter copies. Native NAK remains accessible through `context.Nats().Message`. Relayer does not advertise native dead-lettering with error metadata, portable keyed ordering, native transactions, scheduled sends or tombstones. Use the durable outbox for scheduling. Subject/stream order remains native, without a portable per-key guarantee.
 
+### Consumer failure circuit
+
+Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The consumer stops pulling, so messages stay in the stream instead of going to the dead-letter subject, and one message tests recovery after the break. Relayer returns unfinished messages with a confirmed native NAK. See [consumer circuit breaking](../guides/failure-handling.md#nats-jetstream) for configuration and recovery.
+
 ## Native access and tracing
 
 ```csharp
