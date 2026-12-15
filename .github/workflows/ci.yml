@@ -111,6 +111,10 @@ jobs:
       - name: Restore
         run: dotnet restore
 
+      # The sample AppHost build downloads this bundle once, with no retry, when it is missing (#2202).
+      - name: Prepare the Aspire CLI bundle
+        run: bash scripts/Prepare-AspireCli.sh
+
       - name: Build
         run: dotnet build --no-restore -c Release
 
