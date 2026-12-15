@@ -86,6 +86,7 @@ def write_plan(selected, output, target=FILTER):
         "postgres": needs("Relayer.Outbox.PostgreSql.Tests"),
         "mssql": needs("Relayer.Outbox.SqlServer.Tests", "Relayer.Tests"),
         "mysql": needs("Relayer.Outbox.MySql.Tests"),
+        "rabbitmq": needs("Relayer.RabbitMQ.Streams.Tests", "Relayer.Tests"),
         "emulator": needs("Relayer.GooglePubSub.Tests", "Relayer.GooglePubSub.AotSmoke"),
         "proxy": needs("Relayer.GooglePubSub.Tests", "Relayer.Tests"),
     }
