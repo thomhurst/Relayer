@@ -72,6 +72,30 @@ public class InMemoryBatchTests
     }
 
     [Test]
+    public async Task Partial_batch_waits_reuse_one_timer_and_an_early_timer_does_not_end_the_batch()
+    {
+        var clock = new InMemoryTestClock();
+        await using var app = App.Create(consumer => consumer.Batch(3, TimeSpan.FromSeconds(5)), clock: clock);
+        await app.Start();
+
+        for (var round = 0; round < 3; round++)
+        {
+            await app.Send(1);
+            await clock.NextTimer();
+            clock.FireTimersEarly();
+            await clock.NextTimer();
+            await app.Send(2);
+            await clock.NextTimer();
+            await app.Send(3);
+            await app.Idle();
+        }
+
+        await Assert.That(app.Batches).IsEquivalentTo(["1,2,3", "1,2,3", "1,2,3"], CollectionOrdering.Matching);
+        // The endpoint's scheduler owns the other timer.
+        await Assert.That(clock.TimersCreated).IsLessThanOrEqualTo(2);
+    }
+
+    [Test]
     public async Task Stopping_keeps_a_partial_batch_for_the_next_start()
     {
         var clock = new InMemoryTestClock();
@@ -131,7 +155,8 @@ public class InMemoryBatchTests
         await using var app = App.Create(consumer =>
         {
             consumer.Options.Group = log ? "one" : null;
-            consumer.Batch(3, TimeSpan.Zero).Failures(new FailureOptions { RetryDelays = [TimeSpan.Zero] });
+            // A log copies messages to its groups while the receiver runs, so fill the batch by count.
+            consumer.Batch(3, TimeSpan.FromMinutes(1)).Failures(new FailureOptions { RetryDelays = [TimeSpan.Zero] });
         }, log, handle: static (batch, _) => FailWhere(batch, static item => item.Message.Id == 2));
         // Resolve first: the listener callback also runs while other tests build their providers.
         var meter = app.Meter;
@@ -171,12 +196,16 @@ public class InMemoryBatchTests
         await using var app = App.Create(consumer =>
         {
             consumer.Options.Group = "one";
-            consumer.Batch(3, TimeSpan.Zero).Failures(new FailureOptions { RetryDelays = [], RedeliveryDelays = [TimeSpan.FromSeconds(30)], Jitter = 0 });
-        }, log: true, clock: clock, handle: static (batch, _) => FailWhere(batch, static item => item.Message.Id == 2 && item.Context.Attempt == 1));
+            consumer.Batch(3, TimeSpan.FromSeconds(5)).Failures(new FailureOptions { RetryDelays = [], RedeliveryDelays = [TimeSpan.FromSeconds(30)], Jitter = 0 });
+        }, log: true, clock: clock, handle: (batch, _) =>
+        {
+            clock.ForgetTimers();
+            return FailWhere(batch, static item => item.Message.Id == 2 && item.Context.Attempt == 1);
+        });
         await app.Send(1, 2, 3);
         await app.Start();
         await app.Harness.WaitForConsumedAsync<BatchOrder>(order => order.Id == 3).WaitAsync(s_limit);
-        await app.Send(4);
+        await app.Send(4, 5);
         await clock.NextTimer();
         // Message 3 completed, but message 2 is outstanding.
         await Assert.That(app.Transport.GetCommittedPosition("orders", "one", 0)).IsEqualTo(0);
@@ -184,21 +213,29 @@ public class InMemoryBatchTests
 
         clock.Advance(TimeSpan.FromSeconds(30));
         await app.Idle();
-        await Assert.That(app.Batches).IsEquivalentTo(["1,2,3", "2,4"], CollectionOrdering.Matching);
-        await Assert.That(app.Transport.GetCommittedPosition("orders", "one", 0)).IsEqualTo(3);
+        await Assert.That(app.Batches).IsEquivalentTo(["1,2,3", "2,4,5"], CollectionOrdering.Matching);
+        await Assert.That(app.Transport.GetCommittedPosition("orders", "one", 0)).IsEqualTo(4);
         await Assert.That(app.Harness.DeadLettered).IsEmpty();
     }
 
     [Test]
     public async Task Redelivered_last_message_does_not_move_the_committed_position_back()
     {
+        var clock = new InMemoryTestClock();
         await using var app = App.Create(consumer =>
         {
             consumer.Options.Group = "one";
-            consumer.Batch(3, TimeSpan.Zero).Failures(new FailureOptions { RetryDelays = [], RedeliveryDelays = [TimeSpan.Zero], Jitter = 0 });
-        }, log: true, handle: static (batch, _) => FailWhere(batch, static item => item.Message.Id == 1 && item.Context.Attempt == 1));
+            consumer.Batch(3, TimeSpan.FromSeconds(5)).Failures(new FailureOptions { RetryDelays = [], RedeliveryDelays = [TimeSpan.Zero], Jitter = 0 });
+        }, log: true, clock: clock, handle: (batch, _) =>
+        {
+            clock.ForgetTimers();
+            return FailWhere(batch, static item => item.Message.Id == 1 && item.Context.Attempt == 1);
+        });
         await app.Send(1, 2, 3);
         await app.Start();
+        await app.Harness.WaitForConsumedAsync<BatchOrder>(order => order.Id == 3).WaitAsync(s_limit);
+        await clock.NextTimer();
+        clock.Advance(TimeSpan.FromSeconds(5));
         await app.Idle();
 
         await Assert.That(app.Batches).IsEquivalentTo(["1,2,3", "1"], CollectionOrdering.Matching);

@@ -33,6 +33,14 @@ internal sealed class InMemoryTestClock : TimeProvider
         await _registered.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
     }
 
+    // Discards the timers armed so far. Call it from a handler, while its receive loop cannot arm another.
+    internal void ForgetTimers()
+    {
+        while (_registered.Reader.TryRead(out _))
+        {
+        }
+    }
+
     internal int TimersCreated => Volatile.Read(ref _created);
 
     internal void BeforeNextUtcRead(Action action)

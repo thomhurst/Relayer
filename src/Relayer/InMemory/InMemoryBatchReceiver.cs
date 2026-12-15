@@ -21,9 +21,7 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
     private readonly InMemoryDeliverySlot[] _slots;
     private readonly InMemoryDelivery[] _deliveries;
     private readonly Disposition[] _dispositions;
-
-    // A channel wait that outlived its batch deadline. The next wait reuses it, so none is abandoned.
-    private Task<bool>? _ready;
+    private readonly InMemoryBatchWait _wait;
 
     // The first _held slots own messages in delivery order. The executor has received the first _offered of them.
     private int _held;
@@ -37,6 +35,7 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
         _endpoint = endpoint;
         _reader = reader;
         _receive = receive;
+        _wait = new(reader, endpoint.Clock);
         _executor = createExecutor(ReceiveAsync);
         _slots = new InMemoryDeliverySlot[_executor.MaximumSize];
         _deliveries = new InMemoryDelivery[_slots.Length];
@@ -85,63 +84,34 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
         // Nothing has started the batch deadline yet, so an empty batch waits for its first message without polling.
         if (_offered == 0)
         {
-            return WaitForFirstAsync(destination, stop);
+            maximumWait = Timeout.InfiniteTimeSpan;
         }
 
-        return maximumWait == TimeSpan.Zero ? new(0) : WaitForNextAsync(destination, maximumWait, stop);
+        return maximumWait == TimeSpan.Zero ? new(0) : WaitAsync(destination, maximumWait, stop);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> WaitForFirstAsync(Memory<InMemoryDelivery> destination, CancellationToken stop)
-    {
-        do
-        {
-            if (_ready is { } ready)
-            {
-                await ready.ConfigureAwait(false);
-                _ready = null;
-            }
-            else
-            {
-                await _reader.WaitToReadAsync().ConfigureAwait(false);
-            }
-
-            stop.ThrowIfCancellationRequested();
-        }
-        while (!TryTake(stop));
-
-        return Offer(destination);
-    }
-
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> WaitForNextAsync(Memory<InMemoryDelivery> destination, TimeSpan maximumWait, CancellationToken stop)
+    private async ValueTask<int> WaitAsync(Memory<InMemoryDelivery> destination, TimeSpan maximumWait, CancellationToken stop)
     {
         var clock = _endpoint.Clock;
         var started = clock.GetTimestamp();
+        var remaining = maximumWait;
 
         do
         {
-            var remaining = maximumWait - clock.GetElapsedTime(started);
-
-            if (remaining <= TimeSpan.Zero)
+            if (maximumWait != Timeout.InfiniteTimeSpan)
             {
-                return 0;
+                remaining = maximumWait - clock.GetElapsedTime(started);
+
+                if (remaining <= TimeSpan.Zero)
+                {
+                    return 0;
+                }
             }
 
-            var ready = _ready ??= _reader.WaitToReadAsync().AsTask();
-
-            if (!ready.IsCompleted)
-            {
-                await InMemoryTimer.WaitAsync(clock, InMemoryTimer.Limit(clock, remaining), ready).ConfigureAwait(false);
-            }
-
-            if (ready.IsCompleted)
-            {
-                _ready = null;
-            }
-
+            // The stop wake-up also ends this wait.
+            await _wait.WaitAsync(remaining).ConfigureAwait(false);
             stop.ThrowIfCancellationRequested();
         }
         while (!TryTake(stop));
@@ -264,6 +234,8 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
 
     internal override void Dispose()
     {
+        _wait.Dispose();
+
         foreach (var slot in _slots)
         {
             slot.Dispose();

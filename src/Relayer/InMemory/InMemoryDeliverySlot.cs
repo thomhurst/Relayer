@@ -241,26 +241,18 @@ internal static class InMemoryTimer
     internal static async Task WaitAsync(TimeProvider clock, TimeSpan delay, CancellationToken stop)
     {
         stop.ThrowIfCancellationRequested();
-        using var timer = Start(clock, delay, out var elapsed);
-        await elapsed.WaitAsync(stop).ConfigureAwait(false);
-    }
-
-    // Returns when the delay has passed or the signal completes. The caller checks which one it was.
-    internal static async Task WaitAsync(TimeProvider clock, TimeSpan delay, Task signal)
-    {
-        using var timer = Start(clock, delay, out var elapsed);
-        await Task.WhenAny(elapsed, signal).ConfigureAwait(false);
-    }
-
-    private static ITimer Start(TimeProvider clock, TimeSpan delay, out Task elapsed)
-    {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        elapsed = completion.Task;
+        var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ITimer timer;
 
         using (ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow())
         {
-            return clock.CreateTimer(static state => ((TaskCompletionSource)state!).TrySetResult(),
-                completion, delay, Timeout.InfiniteTimeSpan);
+            timer = clock.CreateTimer(static state => ((TaskCompletionSource)state!).TrySetResult(),
+                elapsed, delay, Timeout.InfiniteTimeSpan);
+        }
+
+        using (timer)
+        {
+            await elapsed.Task.WaitAsync(stop).ConfigureAwait(false);
         }
     }
 }
