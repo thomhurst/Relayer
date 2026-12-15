@@ -52,6 +52,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
 
         _pull = new();
         _processing = new();
+        _circuitPull = _circuit is null ? null : new();
         var tasks = new Task[concurrency];
 
         if (ExecutionContext.IsFlowSuppressed())
@@ -170,37 +171,61 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     {
         try
         {
-            await foreach (var message in consumer.ConsumeAsync(NatsRawSerializer<ReadOnlyMemory<byte>>.Default, settings, pull).ConfigureAwait(false))
-            {
-                message.EnsureSuccess();
-                var delivery = new NatsDelivery(message, consumer);
-
-                try
-                {
-                    var disposition = await Receive(delivery, processing).ConfigureAwait(false);
-
-                    if (disposition.Kind != DispositionKind.SettledByHandler)
-                    {
-                        await SettleAsync(delivery, disposition, processing).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception error) when (!processing.IsCancellationRequested)
-                {
-                    // Durable failure handling did not complete. Leave this delivery unacked;
-                    // native AckWait owns redelivery while healthy workers keep consuming.
-                    if (logger is not null)
-                    {
-                        ProcessingFailed(logger, error, stream, name);
-                    }
-                }
-            }
+            await (_circuit is null
+                ? ReceiveAsync(consumer, settings, probe: false, pull, processing)
+                : RunCircuitAsync(consumer, pull, processing)).ConfigureAwait(false);
         }
         catch
         {
             // A failed native enumerator must stop its siblings so the hosted completion can fail.
             await _processing!.CancelAsync().ConfigureAwait(false);
-            await _pull!.CancelAsync().ConfigureAwait(false);
+            await CancelPullAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private async Task ReceiveAsync(INatsJSConsumer consumer, NatsJSConsumeOpts options, bool probe, CancellationToken pull,
+        CancellationToken processing)
+    {
+        await foreach (var message in consumer.ConsumeAsync(NatsRawSerializer<ReadOnlyMemory<byte>>.Default, options, pull).ConfigureAwait(false))
+        {
+            message.EnsureSuccess();
+            var delivery = new NatsDelivery(message, consumer);
+
+            try
+            {
+                var disposition = await Receive(delivery, processing).ConfigureAwait(false);
+
+                if (disposition.Kind != DispositionKind.SettledByHandler)
+                {
+                    await SettleAsync(delivery, disposition, processing).ConfigureAwait(false);
+                }
+            }
+            catch (Exception error) when (!processing.IsCancellationRequested)
+            {
+                // Durable failure handling did not complete. Leave this delivery unacked;
+                // native AckWait owns redelivery while healthy workers keep consuming.
+                if (logger is not null)
+                {
+                    ProcessingFailed(logger, error, stream, name);
+                }
+            }
+
+            if (probe)
+            {
+                // The native consumer requests another message only when the enumeration continues.
+                return;
+            }
+        }
+    }
+
+    private async Task CancelPullAsync()
+    {
+        await _pull!.CancelAsync().ConfigureAwait(false);
+
+        if (Volatile.Read(ref _circuitPull) is { } circuitPull)
+        {
+            await circuitPull.CancelAsync().ConfigureAwait(false);
         }
     }
 
@@ -220,30 +245,41 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             return;
         }
 
-        if (disposition.Kind != DispositionKind.Complete)
+        // Only an open circuit selects Redeliver. Relayer rejects every other redelivery before settlement.
+        var redeliver = disposition.Kind == DispositionKind.Redeliver && _circuit is not null;
+
+        if (disposition.Kind != DispositionKind.Complete && !redeliver)
         {
             throw new NotSupportedException("NATS settlement uses confirmed ACK after durable work. NAK cannot update failure headers; use in-process retries and a DeadLetterEndpoint, or native message APIs explicitly.");
         }
 
-        using var activity = _ack.Start();
+        using var activity = (redeliver ? _nak! : _ack).Start();
+        var confirmed = new AckOpts
+        {
+            DoubleAck = true
+        };
 
         try
         {
-            await delivery.Message.AckAsync(new()
-            {
-                DoubleAck = true
-            }, token).ConfigureAwait(false);
+            await (redeliver ? delivery.Message.NakAsync(confirmed, token) : delivery.Message.AckAsync(confirmed, token)).ConfigureAwait(false);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
-            // Work is durable. An uncertain ACK must not stop healthy sibling consumers or
+            // Work is durable or returns to the stream. An uncertain settlement must not stop healthy sibling consumers or
             // be retried by a parallel recovery loop: native AckWait owns redelivery.
             MessageOperationTracing.Fail(activity, "_OTHER");
             (context as DefaultMessageContext)?.CoreProcessing.RecordSettlementFailure(error);
 
             if (logger is not null)
             {
-                AckFailed(logger, error, stream, name);
+                if (redeliver)
+                {
+                    NakFailed(logger, error, stream, name);
+                }
+                else
+                {
+                    AckFailed(logger, error, stream, name);
+                }
             }
         }
 
@@ -256,6 +292,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     [LoggerMessage(Level = LogLevel.Error, Message = "NATS confirmed ACK failed for {Stream}/{Consumer}; native AckWait controls redelivery.")]
     private static partial void AckFailed(ILogger logger, Exception exception, string stream, string consumer);
 
+    [LoggerMessage(Level = LogLevel.Error, Message = "NATS confirmed NAK failed for {Stream}/{Consumer}; native AckWait controls redelivery.")]
+    private static partial void NakFailed(ILogger logger, Exception exception, string stream, string consumer);
+
     [LoggerMessage(Level = LogLevel.Error, Message = "NATS processing or settlement failed for {Stream}/{Consumer}; delivery remains unacknowledged and native AckWait controls redelivery.")]
     private static partial void ProcessingFailed(ILogger logger, Exception exception, string stream, string consumer);
 
@@ -267,7 +306,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
 
         using var abort = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), _processing);
-        await _pull.CancelAsync().ConfigureAwait(false);
+        await CancelPullAsync().ConfigureAwait(false);
         // Native DrainOnCancel stops pulls, fences buffered deliveries and leaves the connection open for ACKs.
         try
         {
@@ -287,6 +326,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
                 _processing!.Dispose();
                 _pull = null;
                 _processing = null;
+                _circuitPull = null;
             }
         }
     }

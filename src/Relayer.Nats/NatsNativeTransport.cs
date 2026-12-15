@@ -73,6 +73,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             }
 
             ArgumentNullException.ThrowIfNull(consumer.Options.Settings);
+            consumer.Options.CircuitBreaker?.Validate();
 
             if (!consumer.Options.Settings.DrainOnCancel || consumer.BatchSize != 1)
             {
@@ -295,6 +296,11 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             }
             finally
             {
+                foreach (var consumer in Consumers)
+                {
+                    consumer.DisposeCircuit();
+                }
+
                 await CloseAsync().ConfigureAwait(false);
             }
         }

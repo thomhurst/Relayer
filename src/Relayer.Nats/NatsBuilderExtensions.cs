@@ -54,6 +54,14 @@ public sealed class NatsConsumerOptions
         MaxMsgs = 1,
         DrainOnCancel = true
     };
+
+    /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
+    /// <remarks>While the circuit is open, the consumer pulls no messages, so the stream keeps them. After the break,
+    /// one message tests recovery. Only failures classified as retryable count.</remarks>
+    public ConsumerCircuitOptions? CircuitBreaker
+    {
+        get; set;
+    }
 }
 
 internal sealed class NatsHostedService(IServiceProvider provider, string name) : BackgroundService, IHostedLifecycleService
@@ -101,18 +109,19 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 ServerAddress = transport.Server.Address,
                 ServerPort = transport.Server.Port
             };
+            var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = "nats",
+                Destination = consumer.Options.Stream,
+                Subscription = consumer.Source,
+                ServerAddress = endpoint.ServerAddress,
+                ServerPort = endpoint.ServerPort
+            });
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
                 .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint)
-                .Telemetry(provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
-                {
-                    System = "nats",
-                    Destination = consumer.Options.Stream,
-                    Subscription = consumer.Source,
-                    ServerAddress = endpoint.ServerAddress,
-                    ServerPort = endpoint.ServerPort
-                }));
+                .Telemetry(telemetry);
             var worker = transport.CreateConsumer(consumer.Options.Stream, consumer.Source, consumer.Options.Settings,
                 consumer.Concurrency, consumer.Failure.DeadLetterEndpoint);
             pipeline.Settle(worker.SettleContextAsync);
@@ -126,8 +135,15 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 }
             }
 
-            var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(pipeline.Build(consumer.Concurrency), new("ce-"), consumer.Concurrency);
+            var composed = pipeline.Build(consumer.Concurrency);
+            var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(composed, new("ce-"), consumer.Concurrency);
             worker.Receive = receive.ProcessAsync;
+
+            if (consumer.Options.CircuitBreaker is { } circuit)
+            {
+                worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
+            }
+
             workers.Add(worker);
         }
 

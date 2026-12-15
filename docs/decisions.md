@@ -114,6 +114,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once) | The SQS circuit stops polling and returns messages at once | Accepted |
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) | Saga persistence has one package per EF Core provider | Accepted |
+| [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-with-a-pull-of-one) | The NATS circuit drains the pull enumeration and probes with a pull of one | Accepted |
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 
 ---
@@ -2425,6 +2426,24 @@ Extends [D43](#d43-saga-transitions-share-the-consumer-transaction-and-retain-co
 **Alternatives rejected.** Making `Relayer.Sagas.EntityFrameworkCore` provider-neutral, as D76 did for the outbox, needs one fewer package but removes the PostgreSQL registration from a published package. One package for both providers makes every SQL Server application install Npgsql. A `ulong` version with a value converter avoids one small array per loaded state but hides the native type.
 
 **Consequences.** D43's transaction, retry and retention rules apply unchanged. Startup checks the EF Core model, not the deployed table. Timeouts use the scheduled sends that D100 describes.
+
+## D105. The NATS circuit drains the pull enumeration and probes with a pull of one
+
+Applies [D10](#d10-relayer-owns-the-failure-pipeline) to NATS JetStream consumers (#2229).
+
+**Context.** NATS.Net 3.4.1 has no failure-rate policy. Each worker runs one native `ConsumeAsync` enumeration. With `DrainOnCancel`, which Relayer requires, cancelling its token stops pulling, hands over the messages that the server already sent and then ends the enumeration. The durable consumer and the connection stay usable for another `ConsumeAsync` call. Relayer requires unlimited `MaxDeliver`, so returning a message does not use up a delivery limit.
+
+**Decision.** Reuse the core `ConsumerCircuit` and the native `ConsumeAsync` and `NakAsync` calls.
+
+- Opening the circuit cancels the current enumerations before the failed message returns. Closing it starts new ones.
+- The failed message, and messages that the circuit rejects, return with a confirmed NAK without a delay, so healthy consumers of the same durable consumer can take them. The NAK carries no failure headers, because the circuit does not change the failure history.
+- After the break, one worker enumerates with `MaxMsgs` set to one and stops after one message. A failed probe then returns one message.
+- Only retryable failures count, as on Kafka. Without a delivery limit, a permanent failure at the head of the stream would fail every probe.
+- A `ConsumeAsync` call that is cancelled or times out while the connection drops is made again. It waits for the native reconnect. Permanent native failures still fault the hosted consumer.
+
+**Consequences.** Consumers without a circuit breaker make the same native calls as before. An idle worker can receive a returned message before the server processes its unsubscribe; it returns that message again without running the handler, which raises the native delivery count. A worker whose handler is still running drains after that handler ends. The server keeps returned messages in memory only, so after a server restart `AckWait` controls their redelivery.
+
+**Alternatives rejected.** The native `PauseConsumerAsync` pauses the durable consumer for every application instance, including healthy ones, and needs server 2.11 and API permissions. A NAK with the break duration as its delay also hides the message from healthy consumers.
 
 ## D107. The Pub/Sub circuit stops the subscriber and probes with a new one
 
