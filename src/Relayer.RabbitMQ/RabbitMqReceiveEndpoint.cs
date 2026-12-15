@@ -1,3 +1,4 @@
+using RabbitMQ.Client;
 using Relayer.Transports;
 
 namespace Relayer.RabbitMQ;
@@ -15,14 +16,16 @@ internal sealed class RabbitMqReceiveEndpoint
         get;
     }
 
-    internal RabbitMqReceiveEndpoint(MessageTracing tracing, string queue, string? serverAddress = null, int? serverPort = null)
+    internal RabbitMqReceiveEndpoint(MessageTracing tracing, string queue, ConnectionFactory? factory = null)
     {
         var endpoint = new MessagingEndpoint
         {
             System = "rabbitmq",
             Destination = queue,
-            ServerAddress = serverAddress,
-            ServerPort = serverPort,
+            ClientId = factory?.ClientProvidedName,
+            ServerAddress = factory?.HostName,
+            // The native endpoint resolves an unset port to the AMQP or AMQPS default.
+            ServerPort = factory?.Endpoint.Port,
         };
         Process = new(tracing, endpoint, MessagingOperation.Process);
         Settlement = new(tracing, endpoint);

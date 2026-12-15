@@ -145,7 +145,7 @@ The plugin stores delayed messages using its own native durability and routing g
 
 ## Send telemetry
 
-Enable source `Relayer` and meter `Relayer`. Send destinations use `{exchange}:{routing key}`, including `:orders` for a default-exchange queue. Routing key, system, destination and configured server address/port are available to samplers when spans start. Single sends preserve message creation links and use the common CloudEvents attributes. Sends record attempt counts and client operation duration, including native confirmation time; failures carry the bounded `_OTHER` error type.
+Enable source `Relayer` and meter `Relayer`. Send destinations use `{exchange}:{routing key}`, including `:orders` for a default-exchange queue. Routing key, system, destination and configured server address/port are available to samplers when spans start. Set `ConnectionFactory.ClientProvidedName` to add [`messaging.client.id`](../guides/telemetry.md#client-id) to send, process and settle spans. Single sends preserve message creation links and use the common CloudEvents attributes. Sends record attempt counts and client operation duration, including native confirmation time; failures carry the bounded `_OTHER` error type.
 
 RabbitMQ.Client owns transport-level publisher instrumentation. Enable `RabbitMQ.Client.Publisher` for those additional child spans; Relayer neither replaces it nor changes `RabbitMQActivitySource`'s process-wide configuration. `RabbitMQ.Client.Subscriber` supplies native delivery spans. Relayer adds durable process and actual ack/nack operations through the shared `Relayer` source without changing native tracing configuration.
 

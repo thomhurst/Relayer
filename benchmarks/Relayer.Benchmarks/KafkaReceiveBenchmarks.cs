@@ -91,14 +91,16 @@ public class KafkaReceiveBenchmarks
         });
         _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var tracing = _provider.GetRequiredService<MessageTracing>();
-        var endpoint = new MessagingEndpoint { System = "kafka", Destination = _topic, ConsumerGroup = _topic + "relayer" };
+        var health = HealthEnabled ? new KafkaWorkerHealth(TimeProvider.System) : null;
+        _adapter = new(() => _native, tracing, _topic, _topic + "relayer", KafkaProcessing.Defaults(1), 1, health) { Receive = ReceiveAsync };
+        var endpoint = _adapter.Endpoint;
         var telemetry = _provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
         {
             System = endpoint.System,
             Destination = endpoint.Destination,
             ConsumerGroup = endpoint.ConsumerGroup,
         });
-        var failures = new FailurePipeline(_provider, "benchmark", _topic, endpoint.ConsumerGroup,
+        var failures = new FailurePipeline(_provider, "benchmark", _topic, endpoint.ConsumerGroup!,
             new()
             {
                 DeadLetterEndpoint = _topic + ".dead-letter"
@@ -109,8 +111,6 @@ public class KafkaReceiveBenchmarks
             .Tracing(tracing, endpoint).Telemetry(telemetry)
             .Handler(_provider.GetRequiredService<HandlerRegistry>().GetHandler<KafkaBenchmarkPayload, KafkaBenchmarkHandler>()).Build(1);
         _receive = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(pipeline, new(), 1);
-        var health = HealthEnabled ? new KafkaWorkerHealth(TimeProvider.System) : null;
-        _adapter = new(() => _native, ReceiveAsync, tracing, endpoint, KafkaProcessing.Defaults(1), 1, health);
         // The raw run uses the same native ordering, limits and commit policy without Relayer's observer.
         _rawOptions = new()
         {

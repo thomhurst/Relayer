@@ -168,6 +168,8 @@ public sealed class ServiceBusReceiveEmulatorTests
             settlements.Any(settlement => settlement.SpanId == span.ParentSpanId && settlement.TraceId == span.TraceId))).IsTrue();
         await Assert.That(captured.Any(span => ReferenceEquals(span.Source, tracing.Source) &&
             Equals(span.GetTagItem("messaging.destination.subscription.name"), "audit"))).IsTrue();
+        await Assert.That(captured.Where(span => ReferenceEquals(span.Source, tracing.Source))
+            .All(span => Equals(span.GetTagItem("messaging.client.id"), client.Identifier))).IsTrue();
     }
 
     [Test]

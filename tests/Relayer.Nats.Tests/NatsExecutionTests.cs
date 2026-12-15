@@ -565,7 +565,10 @@ public class NatsExecutionTests
                 transport.TopologyMode = TopologyMode.Provision;
                 transport.Options.Configure(options =>
                 {
-                    options.ConnectionOptions = broker.Options();
+                    options.ConnectionOptions = broker.Options() with
+                    {
+                        Name = "billing-api"
+                    };
                     options.Streams.Add(new(events)
                     {
                         Configuration = new(events, [orders, deadSubject])

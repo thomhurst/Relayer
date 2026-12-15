@@ -85,7 +85,9 @@ public class RabbitMqReceiveTests
         var token = timeout.Token;
         await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
         var control = new RabbitMqReceiveControl();
-        using var host = Host(broker.Factory(), control);
+        var factory = broker.Factory();
+        factory.ClientProvidedName = "billing-api";
+        using var host = Host(factory, control);
         var source = host.Services.GetRequiredService<MessageTracing>().Source;
         var spans = new System.Collections.Concurrent.ConcurrentQueue<Activity>();
         using var listener = new ActivityListener
@@ -114,6 +116,9 @@ public class RabbitMqReceiveTests
         var acks = spans.Where(span => span.OperationName == "ack orders").ToArray();
         await Assert.That(acks.Length).IsEqualTo(2);
         await Assert.That(acks.Count(span => span.ParentSpanId == failed.SpanId)).IsEqualTo(1);
+        // Two sends, two deliveries, the dead-letter copy and two acknowledgements.
+        await Assert.That(spans.Count).IsEqualTo(7);
+        await Assert.That(spans.All(span => Equals(span.GetTagItem("messaging.client.id"), "billing-api"))).IsTrue();
         await using var native = await broker.Factory().CreateConnectionAsync(token);
         await using var channel = await native.CreateChannelAsync(cancellationToken: token);
         var poison = (await channel.BasicGetAsync("orders.dead-letter", true, token))!;
@@ -546,6 +551,7 @@ public class RabbitMqReceiveTests
         {
             await Assert.That(span.GetTagItem("messaging.destination.name")).IsEqualTo("orders");
             await Assert.That(span.GetTagItem("messaging.rabbitmq.message.delivery_tag")).IsNotNull();
+            await Assert.That(span.GetTagItem("messaging.client.id")).IsNull();
             var keys = span.OperationName == "process orders" ? processKeys : ackKeys;
             await Assert.That(span.GetTagItem("messaging.operation.type")).IsEqualTo(span.OperationName == "process orders" ? "process" : "settle");
             keys.Add((string)span.GetTagItem("messaging.rabbitmq.destination.routing_key")!);

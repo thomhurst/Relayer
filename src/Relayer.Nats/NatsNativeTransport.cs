@@ -36,6 +36,9 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     internal NatsConnection? Connection => _connection;
 
+    // The configured connection name. The server's numeric client ID changes on every reconnect.
+    internal string? ClientId => _options.Name;
+
     internal NatsNativeTransport(string name, NatsTransportOptions options, TransportDefinition definition, MessageTracing tracing, ILoggerFactory? logging = null)
     {
         Name = name;
@@ -86,7 +89,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         }
 
         _endpoints = destinations.ToFrozenDictionary(destination => destination,
-            destination => new Endpoint(new(tracing, new() { System = "nats", Destination = destination }, SendCoreAsync, SendBatchCoreAsync, headerNames: new("ce-")), _options.CaseSensitiveHeaders), StringComparer.Ordinal);
+            destination => new Endpoint(new(tracing, new() { System = "nats", Destination = destination, ClientId = ClientId }, SendCoreAsync, SendBatchCoreAsync, headerNames: new("ce-")), _options.CaseSensitiveHeaders), StringComparer.Ordinal);
 
         foreach (var destination in destinations)
         {
@@ -357,7 +360,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             throw new InvalidOperationException($"Undeclared NATS consumer '{stream}/{name}'.");
         }
 
-        return new(stream, name, settings, concurrency, _tracing, _consumerLogger, deadLetterSubject);
+        return new(stream, name, settings, concurrency, _tracing, _consumerLogger, deadLetterSubject, ClientId);
     }
 
     public SendTracing? GetSendTracing(string destination)

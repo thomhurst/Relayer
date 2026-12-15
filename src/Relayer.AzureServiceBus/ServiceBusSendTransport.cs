@@ -154,6 +154,7 @@ internal sealed partial class ServiceBusSendTransport : ITransport, ITransportSe
                 {
                     System = "servicebus",
                     Destination = destination,
+                    ClientId = client.Identifier,
                     ServerAddress = client.FullyQualifiedNamespace
                 },
                     (message, token) => SendCoreAsync(endpoint, message, token),

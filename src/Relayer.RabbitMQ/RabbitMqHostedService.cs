@@ -189,8 +189,9 @@ internal sealed class RabbitMqReceiveComposer
         {
             System = "rabbitmq",
             Destination = "::" + _consumer.Source,
+            ClientId = _options.ConnectionFactory.ClientProvidedName,
             ServerAddress = _options.ConnectionFactory.HostName,
-            ServerPort = _options.ConnectionFactory.Port,
+            ServerPort = _options.ConnectionFactory.Endpoint.Port,
         };
         var policy = _consumer.Failure;
         var failures = new FailurePipeline(_provider, _name, _consumer.Source, _consumer.Source, new()

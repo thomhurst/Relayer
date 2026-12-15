@@ -187,6 +187,22 @@ Call `MessageOperationTracing.Fail(activity, errorType)` on failure. Pass a nati
 
 `TracingBenchmarks` measures these primitives with no listener, dropped spans and recorded spans; `CreationContextBenchmarks` measures header decoding separately. These do not measure native broker overhead or establish the throughput budget against a real broker. `SendTracingBenchmarks` and `ConsumeTracingBenchmarks` cover pipeline integration. Tracing tests run in a dedicated executable because TUnit's HTML reporter attaches a listener to every activity source, which would change sampling and invalidate no-listener measurements.
 
+### Client ID
+
+Relayer spans carry `messaging.client.id` when the native client exposes an ID, so you can tell
+which connection or client instance performed an operation. Set the ID through the native client:
+
+| Transport | Source of `messaging.client.id` |
+|---|---|
+| RabbitMQ | `ConnectionFactory.ClientProvidedName`. Omitted when unset. |
+| Azure Service Bus | `ServiceBusClient.Identifier`. Set `ServiceBusClientOptions.Identifier` to choose it; the SDK generates a unique value otherwise. |
+| NATS JetStream | `NatsOpts.Name`, the connection name. The client defaults to `NATS .NET Client`. |
+| Kafka | Process and commit spans carry the consumer's `WithClientId` value, or Dekaf's default `dekaf-consumer`. Create and send spans omit it, because Dekaf 1.35.0 [does not expose a producer's ID](https://github.com/thomhurst/Dekaf/issues/5161). |
+| Amazon SQS and SNS, Google Pub/Sub | Omitted. These clients expose no ID. |
+| In-memory, PostgreSQL local work | Omitted. No external messaging client. |
+
+Relayer reads the ID once at startup. It is not a metric dimension.
+
 ## Delivery and settlement tracing
 
 The [provider-owned tracing source](#tracing-registration-and-primitives) supplies delivery and settlement spans; setting `CreationContextAsParent = false` disables creation-context parenting, and `IncludeBodySize = true` records serialized body sizes.
@@ -251,7 +267,7 @@ See [Health checks](health-checks.md#explicit-adapters) for readiness integratio
 
 ## Outbox tracing and metrics
 
-With `AddRelayer`, sends through the PostgreSQL EF Core or ADO.NET outbox create a
+With `AddRelayer`, sends through the PostgreSQL, MySQL or SQL Server outbox create a
 `create {destination}` producer span inside the caller's trace, before serialization and
 enlistment. The span's W3C creation context is stored with the row's headers. Enqueue
 failures mark this span with status `Error` and `error.type = "_OTHER"`.
@@ -306,7 +322,8 @@ The logical batch span can cover several native calls, so its duration can diffe
 
 Durations carry `messaging.system`, `messaging.operation.name = "send"` and
 `messaging.destination.name`. Service Bus also supplies `server.address` from the native
-client's fully qualified namespace. Kafka does not claim a broker address or port before
+client's fully qualified namespace. RabbitMQ supplies `server.address` and `server.port`
+from the `ConnectionFactory`. No other transport supplies either. Kafka does not claim a broker address or port before
 native routing identifies it. Failed calls, including cancellation returned by the native
 client, add `error.type = "_OTHER"`; successful calls omit it. Empty batches, validation
 or preparation failures before a native call, and outbox enqueue emit no send duration.
@@ -319,14 +336,15 @@ uses precomputed endpoint tags and reads the clock only when the duration instru
 a listener. `IsEnabled` lets concurrent adapters avoid a completion wrapper when no
 measurement is needed. The timer does not create another meter or span.
 
-The PostgreSQL transaction integrations and dispatch workers also record:
+The PostgreSQL, MySQL and SQL Server transaction integrations and dispatch workers also record:
 
 - `relayer.outbox.pending`: an up-down counter of durable row-count changes observed by
   this instance. A successful commit adds its rows; a successful fenced dispatch deletion
   subtracts its rows, and so does an unordered poison transition that moves a row to dead
   storage. Rollback, retried sends, competing claims and failed completion do not subtract
   rows. A row parked on an ordered lane stays in the table and is not subtracted. Ordered
-  deletions and PostgreSQL recovery deletions count only after their transaction commits.
+  deletions, and PostgreSQL and SQL Server recovery deletions, count only after their
+  transaction commits. MySQL recovery counts each row as its fenced deletion completes.
   A PostgreSQL dead-letter redrive adds back the unordered rows it restores, and a purge
   subtracts the parked ordered rows it deletes.
 - `relayer.outbox.dispatch_lag`: seconds from the row's enqueue timestamp to the start

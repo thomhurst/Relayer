@@ -158,7 +158,24 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
         {
             var consumer = (ConsumerDefinition<KafkaConsumerOptions>)declaration;
             var exactlyOnce = KafkaProcessing.IsExactlyOnce(consumer.Options);
-            var endpoint = new MessagingEndpoint { System = "kafka", Destination = consumer.Source, ConsumerGroup = consumer.Options.Group };
+            var native = new Dekaf.ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(options.BootstrapServers.ToArray())
+                .WithLoggerFactory(loggerFactory);
+            // Exactly-once input skips aborted upstream transactions unless the application configures otherwise.
+            if (exactlyOnce)
+            {
+                native.WithIsolationLevel(IsolationLevel.ReadCommitted);
+            }
+
+            options.ConfigureConsumer?.Invoke(native);
+            // Dekaf's partitioned runtime commits completed offsets itself; the consumer must not
+            // commit or store consumed positions on its own (D22).
+            native.WithGroupId(consumer.Options.Group!)
+                .WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false);
+            var receiver = new KafkaConsumer(CreateConsumer, tracing, consumer.Source, consumer.Options.Group,
+                consumer.Options.Processing ?? KafkaProcessing.Defaults(consumer.Concurrency), consumer.Concurrency,
+                health?.CreateWorker());
+            receivers.Add(receiver);
+            var endpoint = receiver.Endpoint;
             var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
             {
                 System = endpoint.System,
@@ -203,23 +220,7 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
 
             var composed = pipeline.Build(consumer.Concurrency);
             var receive = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(composed, new(), consumer.Concurrency);
-            var native = new Dekaf.ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(options.BootstrapServers.ToArray())
-                .WithLoggerFactory(loggerFactory);
-            // Exactly-once input skips aborted upstream transactions unless the application configures otherwise.
-            if (exactlyOnce)
-            {
-                native.WithIsolationLevel(IsolationLevel.ReadCommitted);
-            }
-
-            options.ConfigureConsumer?.Invoke(native);
-            // Dekaf's partitioned runtime commits completed offsets itself; the consumer must not
-            // commit or store consumed positions on its own (D22).
-            native.WithGroupId(consumer.Options.Group!)
-                .WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false);
-            var receiver = new KafkaConsumer(CreateConsumer, receive.ProcessAsync, tracing, endpoint,
-                consumer.Options.Processing ?? KafkaProcessing.Defaults(consumer.Concurrency), consumer.Concurrency,
-                health?.CreateWorker());
-            receivers.Add(receiver);
+            receiver.Receive = receive.ProcessAsync;
 
             if (sends is not null)
             {

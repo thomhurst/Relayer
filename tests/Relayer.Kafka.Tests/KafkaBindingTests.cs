@@ -87,15 +87,14 @@ public class KafkaBindingTests
         string? observed = null;
         await using var consumer = new KafkaConsumer(
             () => new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers("localhost:9092").WithGroupId("unused").Build(),
-            (delivery, _) =>
+            tracing, "orders", null, KafkaProcessing.Defaults(1), 1)
+        {
+            Receive = (delivery, _) =>
             {
                 observed = delivery.PartitionId;
                 return result;
-            }, tracing, new()
-            {
-                System = "kafka",
-                Destination = "orders"
-            }, KafkaProcessing.Defaults(1), 1);
+            }
+        };
         var record = Record(false, false, partition).Result;
         var completed = consumer.Processor(null!, record, default);
         bool synchronous = completed.IsCompletedSuccessfully;

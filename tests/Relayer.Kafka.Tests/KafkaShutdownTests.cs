@@ -80,13 +80,7 @@ public class KafkaShutdownTests(KafkaHeaderSnapshotBroker broker)
             };
             long first;
 
-            await using (var adapter = new KafkaConsumer(CreateConsumer, Receive, tracing,
-                new()
-                {
-                    System = "kafka",
-                    Destination = topic,
-                    ConsumerGroup = topic
-                }, options, concurrency))
+            await using (var adapter = new KafkaConsumer(CreateConsumer, tracing, topic, topic, options, concurrency) { Receive = Receive })
             {
                 try
                 {
