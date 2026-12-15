@@ -12,7 +12,7 @@ A transport is an adapter over one native client. Each transport package depends
 | `Relayer.Kafka` | [Apache Kafka](kafka.md) | [Dekaf](https://dekaf.tomlonghurst.dev/), a pure C# Kafka client | Producers and key-ordered parallel consumers implemented |
 | `Relayer.AzureServiceBus` | Azure Service Bus | `Azure.Messaging.ServiceBus` | [Native sending, topology and receivers](service-bus.md), native settlement and optional health implemented |
 | `Relayer.AmazonSqs` | Amazon SQS and SNS | `AWSSDK.SQS` and `AWSSDK.SimpleNotificationService` | [SQS receiving, native sending and topology](amazon-sqs.md), SNS publishing and optional SQS health implemented |
-| `Relayer.RabbitMQ` | RabbitMQ | `RabbitMQ.Client` | [Native topology, confirmed sends, receivers and optional health](rabbitmq.md) implemented; optional native delays supported |
+| `Relayer.RabbitMQ` | RabbitMQ | `RabbitMQ.Client` | [Native topology, confirmed sends, receivers, dead-letter management and optional health](rabbitmq.md) implemented; optional native delays supported |
 | `Relayer.RabbitMQ.Streams` | RabbitMQ Streams | `RabbitMQ.Stream.Client` | [Native connection and stream topology](rabbitmq-streams.md) implemented; [message execution is planned](https://github.com/thomhurst/Relayer/issues/316) and awaits native graceful shutdown |
 | `Relayer.Nats` | NATS JetStream | `NATS.Client.JetStream` | [Native JetStream execution, connection, topology and optional health](nats.md) implemented; hosted performance comparison accepted in #468 |
 | `Relayer.Pulsar` (planned) | Apache Pulsar | Client assessment: DotPulsar 5.3.4 | [Implementation awaits a verified Native AOT byte-message path](pulsar.md); no adapter implemented |

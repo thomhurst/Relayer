@@ -48,6 +48,7 @@
     "PooledBuilderCompletionTests",
     "RabbitMqCircuitTests",
     "RabbitMqConformanceTests",
+    "RabbitMqDeadLetterTests",
     "GooglePubSubTelemetryTests",
     "RabbitMqTelemetryTests",
     "RabbitMqReceiveTests",

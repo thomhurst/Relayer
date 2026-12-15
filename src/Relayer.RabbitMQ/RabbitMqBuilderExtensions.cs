@@ -48,7 +48,12 @@ public static class RabbitMqBuilderExtensions
             return new RabbitMqNativeTransport(name,
                 options,
                 definition.Routes.Select(route => route.Destination).Concat(definition.Consumers.SelectMany(declaration =>
-                    new[] { declaration.Source, declaration.Failure.DeadLetterEndpoint ?? ":" + declaration.Source + ".dead-letter" })), provider.GetRequiredService<MessageTracing>(), provider.GetRequiredService<RelayerInstrumentation>());
+                    new[] { declaration.Source, declaration.Failure.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(declaration.Source) })), provider.GetRequiredService<MessageTracing>(), provider.GetRequiredService<RelayerInstrumentation>());
+        });
+        builder.Services.AddKeyedSingleton<IDeadLetterManager>(name, (provider, _) =>
+        {
+            var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
+            return new RabbitMqDeadLetterManager(RabbitMqNativeTransport.Resolve(provider, name), definition.Consumers);
         });
         builder.Services.AddKeyedSingleton<RabbitMqConsumerControl>(name, (provider, _) => new RabbitMqConsumerControl(provider, name));
         builder.Services.AddKeyedSingleton<IConsumerControl>(name, (provider, key) => provider.GetRequiredKeyedService<RabbitMqConsumerControl>(key));

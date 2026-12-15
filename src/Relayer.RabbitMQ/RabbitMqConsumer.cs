@@ -64,6 +64,11 @@ internal sealed partial class RabbitMqConsumer
         _active = new long[declaration.Concurrency];
     }
 
+    internal static string DefaultDeadLetterEndpoint(string source)
+    {
+        return ":" + source + ".dead-letter";
+    }
+
     internal static void Validate(ConsumerDefinition<RabbitMqConsumerOptions> consumer, IEnumerable<RabbitMqQueue>? queues = null)
     {
         ArgumentNullException.ThrowIfNull(consumer.Options.ChannelOptions);

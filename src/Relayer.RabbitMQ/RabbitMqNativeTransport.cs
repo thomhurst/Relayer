@@ -32,6 +32,9 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
 
     internal bool IsConnected => _connection?.IsOpen == true;
 
+    // Dead-letter management opens its own channels on this connection and never closes it.
+    internal IConnection Connection => _connection ?? throw new InvalidOperationException($"RabbitMQ transport '{Name}' is not connected. Start the application host before managing dead letters.");
+
     public string Name
     {
         get;
