@@ -1532,7 +1532,10 @@ reconnect and idle checkpoint intervals up to whole milliseconds before scheduli
 recovery pipeline. A crash after broker acceptance can duplicate delivery.
 The application provisions and monitors WAL retention and must use the writer's database for both
 connections. Native transient failures reconnect; other runtime failures fault the worker and stop the
-host under its default BackgroundService exception policy. Dispatch runs inline, so broker stalls delay
+host under its default BackgroundService exception policy. Npgsql can report a connection that broke during
+dispatch as a `NullReferenceException` or a disposed-object failure from the next stream read
+([npgsql/npgsql#6700](https://github.com/npgsql/npgsql/issues/6700)). Treat only those stream read failures as
+transient; the same exceptions from dispatch still fault the worker. Dispatch runs inline, so broker stalls delay
 later capture and can grow retained WAL. Operations must monitor retention and repair permanent failures.
 SQL Server CDC remains planned. Debezium can use explicit column mappings and connector-specific binary
 header/payload handling, with a separate slot and one delivery owner; it does not inherit Relayer's lane,
