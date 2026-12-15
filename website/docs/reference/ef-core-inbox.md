@@ -142,8 +142,7 @@ pass `inbox: true`. The handler, redelivery, failure and retry rules on this pag
 - With `EnableRetryOnFailure`, Relayer verifies an unknown commit by the timestamp of this attempt's inbox row. For
   these consumers, `processed_at` can be up to 1.7 seconds later than the server time, which keeps the value distinct
   for each attempt.
-- The inbox insert locks a range of keys until the transaction ends. Deliveries of different messages can wait for
-  each other, mostly while the inbox table is small ([#2224](https://github.com/thomhurst/Relayer/issues/2224)).
+- The inbox insert locks only the row of its own message, so handlers for different messages can run at the same time.
 - [SQL Server maintenance](sqlserver-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
 - [Sagas](../guides/sagas.md) require PostgreSQL. The [trimming and Native AOT restriction](sqlserver-store.md) of the
   SQL Server packages applies.
@@ -151,8 +150,8 @@ pass `inbox: true`. The handler, redelivery, failure and retry rules on this pag
 ## Redelivery and failure
 
 The original message ID must be a non-empty UUIDv7. Invalid identities enter normal consume failure
-handling before invoking the handler or writing to the database. The database (a unique constraint on
-PostgreSQL, key-range locks on SQL Server) coordinates concurrent instances: a second insert waits for the first transaction. If the first
+handling before invoking the handler or writing to the database. The database's unique key on
+consumer and message ID coordinates concurrent instances: a second insert waits for the first transaction. If the first
 commits, the duplicate skips the handler and completes normally. If it rolls back, the waiting
 delivery inserts its own inbox row and runs the handler.
 

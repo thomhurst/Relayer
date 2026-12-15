@@ -159,8 +159,8 @@ replicas and restarts, at most 256 UTF-16 code units with no trailing space. Nam
 Deduplication requires the original nonempty UUIDv7 message ID and keys it by consumer. The inbox uses
 `uniqueidentifier` for equality only; the outbox's RFC byte ordering remains unchanged.
 
-The boundary opens one native read-committed transaction. SQL Server's `UPDLOCK, HOLDLOCK` key-range
-locks and primary-key uniqueness serialize competing deliveries of the same identity. A committed key
+The boundary opens one native read-committed transaction. The inbox table's primary key serializes
+competing deliveries of the same identity. A committed key
 skips handling and increments `relayer.inbox.duplicates`; rollback permits redelivery to run the handler.
 Duplicate detection uses an explicit SQL result and works when connections inherit `SET NOCOUNT ON`.
 Business writes through `CurrentTransaction.Connection`, inbox identity and outgoing rows commit
@@ -171,8 +171,13 @@ handling and settlement. Cancellation during an inbox lock wait can surface SqlC
 before the failure leaves the boundary. Completion is requested before commit when none is pending; scope disposal
 cannot change an already durable outcome.
 
-The key-range lock also covers absent keys up to the next existing key. Deliveries of different messages can therefore
-wait for each other, mostly while the inbox table is small ([#2224](https://github.com/thomhurst/Relayer/issues/2224)).
+Each delivery locks only its own inbox row until the transaction ends. A concurrent delivery of the same message waits
+for that row. Deliveries of different messages do not wait for each other in the inbox. They can still wait for each
+other on the business rows that their handlers change.
+
+When two deliveries of one message start at the same moment, SQL Server can raise a duplicate key error (2627) inside
+the inbox statement. The statement handles it, so it does not reach the failure policy. It can still appear in SQL Server
+Extended Events.
 
 Do not commit, roll back, dispose or replace the consumer transaction inside the handler. Commit and
 rollback calls are rejected, while premature disposal rolls back and causes handling to fail. Business
@@ -585,7 +590,7 @@ dotnet run -c Release --project benchmarks/Relayer.Benchmarks -- --filter '*SqlS
 ```
 
 `SqlServerConsumerBenchmarks` compares native inbox transactions with the consume pipeline, including
-scoped enlistment, UUID parsing, native key-range locking and commit. It covers fresh and duplicate identities
+scoped enlistment, UUID parsing, the native inbox insert and commit. It covers fresh and duplicate identities
 with `[MemoryDiagnoser]`; select it with the same connection variable and `--filter`.
 
 `SqlServerOutboxBufferBenchmarks` attributes reusable copy/header/lane work at 256 and 4096 bytes without database I/O.

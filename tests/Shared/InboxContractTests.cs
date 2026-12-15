@@ -181,6 +181,11 @@ public abstract class InboxContractTests
     {
         await using var fixture = await CreateFixtureAsync();
         await using var consumer = fixture.Consumer();
+        await AssertDifferentMessagesRunTogetherAsync(fixture, consumer);
+    }
+
+    protected static async Task AssertDifferentMessagesRunTogetherAsync(InboxFixture fixture, InboxConsumer consumer)
+    {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var bothRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var running = 0;
