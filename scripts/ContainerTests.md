@@ -74,7 +74,11 @@ also have a 60-second deadline that includes any missing-image acquisition.
 Preparing both images removes acquisition from these budgets; it does not
 guarantee container startup completes within them. Image preparation fails the
 job if either pull fails; it does not retry. Keep these image tags aligned with
-their fixtures. Tests retain their deadlines, parallel execution, both restart
-cycles, and native protocol assertions. Ordinary local runs still let
+their fixtures. CI also pulls the Aspire sample's images, listed in
+[sample-images.txt](../tests/Relayer.Aspire.Tests/sample-images.txt), before the order
+recovery test, whose four-minute deadline otherwise includes the downloads
+([#2216](https://github.com/thomhurst/Relayer/issues/2216)). A test fails when that list
+differs from the images the sample starts. Tests retain their deadlines, parallel
+execution, both restart cycles, and native protocol assertions. Ordinary local runs still let
 Testcontainers and the Docker CLI pull missing images; use the commands above
 when validating lifecycle timing.

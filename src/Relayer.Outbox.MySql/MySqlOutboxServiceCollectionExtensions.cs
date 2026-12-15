@@ -30,4 +30,22 @@ public static partial class MySqlOutboxServiceCollectionExtensions
         services.AddKeyedScoped<IOutboxStore>(name, (_, _) => new MySqlOutboxStore(dataSource, snapshot));
         return services;
     }
+
+    /// <summary>Registers a keyed manager for inspecting, redriving and purging one durable outbox store.</summary>
+    /// <remarks>
+    /// Redrive restores pending rows for existing dispatchers. Purge discards dead rows and releases their key barriers.
+    /// The data source remains application-owned.
+    /// </remarks>
+    public static IServiceCollection AddRelayerMySqlDeadLetters(this IServiceCollection services,
+        string storeName, MySqlDataSource dataSource, MySqlOutboxOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentException.ThrowIfNullOrWhiteSpace(storeName);
+        ArgumentNullException.ThrowIfNull(dataSource);
+        options ??= new();
+        MySqlOutbox.ValidateOptions(options);
+        services.AddKeyedSingleton<IDeadLetterManager>(storeName, (provider, _) => new MySqlDeadLetterManager(storeName,
+            dataSource, options, provider.GetService<RelayerInstrumentation>()));
+        return services;
+    }
 }

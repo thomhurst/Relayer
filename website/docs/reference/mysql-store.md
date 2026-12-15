@@ -323,11 +323,12 @@ unsupported ordering and malformed rows retain the poison budget. At `MaxDispatc
 the worker parks the original row and preserves its sequence. The parked row blocks later rows
 for that exact key. After committing a park, the worker scans again immediately for other ready keys.
 Malformed headers and empty required routing fields also consume attempts and park the original raw row.
-Inspect and repair parked rows through application-owned SQL. Resume by updating the original row to
-`status = 'pending', attempts = 0`; deleting and reinserting it would change its order.
-If the repaired row exhausts again through the outbox store, its dead copy is atomically
-replaced with the latest raw contents, attempts, error and failure time while the original
-row parks again. You do not need to delete the previous dead copy before resuming it.
+The same transaction copies the row to the `dead` table, where you can
+[inspect, redrive or purge it](#inspect-redrive-and-purge-dead-rows).
+
+Use the manager instead of your own SQL to make a parked row pending again. If your tooling does it and leaves the
+dead copy, redrive fails for that row while it is pending. If the row parks again, its copy is replaced
+with the latest contents, error, attempt count and failure time.
 
 Completion requires the same token and an unexpired claim. Cancellation, connection loss or
 uncertain completion rolls back the batch; broker sends can be duplicated. Delivery remains
@@ -438,8 +439,8 @@ Confirmed native successes (including SQS/SNS response entries) complete without
 failed single sends receive durable backoff; healthy neighbours complete independently. There are at
 most `BatchSize` single sends per failed batch. Cancellation stops isolation and no new send starts
 after known claim expiry. Uncertain acceptance can duplicate delivery, consistent with at-least-once semantics.
-Inspect persistent errors and repair routing, payloads or broker configuration through application-owned
-SQL. `MaxDispatchAttempts` governs explicit `RecordFailureAsync` calls and preparation failures,
+Pending rows with persistent errors are not dead rows: fix the broker configuration, or repair their routing or payload
+with your own SQL. `MaxDispatchAttempts` governs explicit `RecordFailureAsync` calls and preparation failures,
 including prior diagnostic send attempts: a preparation error after a long outage may exhaust that
 budget immediately. Reset `attempts` when repairing such a row. Clearing `deliver_at` makes a repaired
 row eligible immediately; otherwise its persisted deadline survives process restarts and worker changes.
@@ -468,9 +469,83 @@ with finer timer precision receives the exact remaining wait.
 MySQL Event Scheduler executes scheduled SQL but cannot call application transports. It is
 neither enabled nor required; recovery uses bounded application passes.
 
+## Inspect, redrive and purge dead rows
+
+A row that exhausts `MaxDispatchAttempts` is copied to the `dead` table with its error, attempt count and
+failure time. An unordered row leaves the outbox. An ordered row stays there as `parked`, at its original
+sequence, and later rows with the same key wait behind it. The copy and the change to the outbox row commit together.
+
+Register a manager for the store, with the same data source and prefix as the workers:
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+using Relayer.Outbox.MySql;
+
+services.AddRelayerMySqlDeadLetters("orders", dataSource, options);
+
+var manager = serviceProvider.GetRequiredKeyedService<IDeadLetterManager>("orders");
+var page = await manager.PeekAsync("orders", maxMessages: 20);
+
+foreach (var message in page.Messages)
+{
+    var details = message.Features.GetRequired<MySqlDeadLetterDetails>();
+    Console.WriteLine($"{message.MessageId} failed at {details.FailedAt:O}: {details.Record.LastError}");
+}
+```
+
+Redrive one message by its `MessageId`, or omit the filter to redrive every row in the batch:
+
+```csharp
+await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000);
+```
+
+- `PeekAsync` changes nothing. Pass `NextCursor` to read the next page. `MySqlDeadLetterDetails` holds the
+  original `OutboxRecord` and the `FailedAt` time.
+- `RedriveAsync` makes rows pending again with zero attempts and no error. It never sends. The ordered worker sends
+  ordered rows, and [maintenance](#recovery-poison-rows-and-retention) sends unordered rows. An ordered row keeps its
+  original sequence, so it is sent before later rows with its key.
+- `PurgeAsync` permanently deletes dead rows and their parked rows, which releases later rows with the same key.
+
+Each call reads 1–1000 rows (default 20). Redrive and purge always start at the lowest ID, and the bound counts
+the rows read, not the matches. A filtered redrive cannot reach a row beyond the first 1000: redrive or purge the
+earlier rows first. A purge has no filter, so inspect that prefix before you call it.
+
+Redrive and purge run in one transaction. A filter exception or database error rolls back the whole batch.
+They skip rows that another transaction has locked, so concurrent calls never process a row twice. Peek reads
+the last committed rows and does not wait for locks. Calls inside an ambient `TransactionScope` are rejected.
+
+An ordered dead row needs its original parked row. If that row is missing or no longer parked, redrive fails with
+the row ID and rolls back the batch. Restore the row at its original sequence, or purge the dead row to discard it.
+
+When the stored headers or destination are malformed, `Record.Message` is empty. The message ID, `Body` and
+`LastError` remain available. Redriving such a row only makes it fail again; repair it first or purge it.
+
+The manager's database user needs `SELECT` and `DELETE` on the `dead` table, and `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` on the `outbox` table.
+
+### Rows parked by earlier versions
+
+Earlier versions of the ordered worker parked rows without copying them to the `dead` table. Before you
+upgrade, make sure that table exists ([rerun the schema script](#recovery-poison-rows-and-retention)) and grant
+the ordered worker's user `SELECT`, `INSERT` and `DELETE` on it. Without them, the worker cannot
+park a failed row, and its lane makes no progress.
+
+After every worker runs the new version, run this once so the manager can find rows that were already parked.
+Replace the table names if you changed the prefix:
+
+```sql
+INSERT INTO relayer_dead (id, lane, ordering_key, transport, destination, message_type, headers, body,
+    created_at, deliver_at, attempts, last_error, tenant_id, failed_at)
+SELECT id, lane, ordering_key, transport, destination, message_type, headers, body,
+    created_at, deliver_at, attempts, last_error, tenant_id, UTC_TIMESTAMP(6)
+FROM relayer_outbox AS parked
+WHERE status = 'parked' AND NOT EXISTS (SELECT 1 FROM relayer_dead AS dead WHERE dead.id = parked.id);
+```
+
 ## Remaining integration
 
-Atomic inbox, ordered dispatch, leased unordered recovery, poison handling and bounded retention
-are implemented. Parked-row repair remains application-owned SQL. The schema helper is not exposed
+Atomic inbox, ordered dispatch, leased unordered recovery, poison handling, dead-row management and bounded retention
+are implemented. The schema helper is not exposed
 through `dotnet relayer db` yet. Full parity is tracked by
 [#41](https://github.com/thomhurst/Relayer/issues/41).

@@ -108,7 +108,9 @@ internal sealed class SqlServerDeadLetterManager : OutboxDeadLetterManager
         {
             var body = reader.GetFieldValue<byte[]>(4);
             var row = new OutboxRecord(new Guid(reader.GetFieldValue<byte[]>(0), bigEndian: true), reader.GetString(1), reader.GetString(2),
-                ReadMessage(reader, body), reader.GetDateTimeOffset(8), reader.IsDBNull(9) ? null : reader.GetInt32(9), reader.GetInt32(10),
+                ReadMessage(reader.GetString(3), body, reader.GetFieldValue<byte[]>(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetDateTimeOffset(7)),
+                reader.GetDateTimeOffset(8), reader.IsDBNull(9) ? null : reader.GetInt32(9), reader.GetInt32(10),
                 reader.IsDBNull(11) ? null : reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetString(12));
             var snapshot = new DeadLetterMessage { MessageId = row.Id.ToString("D"), Body = body };
             snapshot.Features.Set(new SqlServerDeadLetterDetails(row, reader.GetDateTimeOffset(13)));
@@ -116,28 +118,5 @@ internal sealed class SqlServerDeadLetterManager : OutboxDeadLetterManager
         }
 
         return rows;
-    }
-
-    // Dispatch moves malformed rows to dead storage, so one must not prevent inspection or removal of the others.
-    private static OutgoingMessage ReadMessage(SqlDataReader reader, byte[] body)
-    {
-        var destination = reader.GetString(3);
-
-        if (string.IsNullOrWhiteSpace(destination))
-        {
-            return default;
-        }
-
-        try
-        {
-            KeyValuePair<string, WireString>[] entries = [];
-            var headers = DurableOutboxHeaderCodec.Read(reader.GetFieldValue<byte[]>(5), ref entries);
-            return new(destination, body, headers, reader.IsDBNull(6) ? null : new WireString(reader.GetString(6)),
-                reader.IsDBNull(7) ? null : reader.GetDateTimeOffset(7));
-        }
-        catch (InvalidDataException)
-        {
-            return default;
-        }
     }
 }

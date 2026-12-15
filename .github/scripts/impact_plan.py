@@ -88,6 +88,7 @@ def write_plan(selected, output, target=FILTER):
         "mysql": needs("Relayer.Outbox.MySql.Tests"),
         "emulator": needs("Relayer.GooglePubSub.Tests", "Relayer.GooglePubSub.AotSmoke"),
         "proxy": needs("Relayer.GooglePubSub.Tests", "Relayer.Tests"),
+        "aspire": needs("Relayer.Aspire.Tests"),
     }
     print(f"solution={SOLUTION if full else target}", file=output)
     for key, enabled in flags.items():

@@ -41,7 +41,11 @@ internal sealed class MySqlOrderedLane : IDisposable
         _claim.Command.Parameters.AddWithValue("duration", (long)Math.Ceiling(duration.TotalMicroseconds));
         _complete = new($"DELETE FROM {table} WHERE {Fenced}");
         _retry = new(MySqlRetrySql.Update(table, Fenced, "UTC_TIMESTAMP(6)"));
-        _fail = new($"UPDATE {table} SET status = IF(attempts + 1 >= @maximum, 'parked', 'pending'), attempts = attempts + 1, last_error = @error, claim_token = NULL, claim_expires_at = NULL WHERE {Fenced}");
+        _fail = new($"""
+            UPDATE {table} SET status = IF(attempts + 1 >= @maximum, 'parked', 'pending'), attempts = attempts + 1, last_error = @error, claim_token = NULL, claim_expires_at = NULL WHERE {Fenced};
+            SELECT ROW_COUNT();
+            {MySqlDeadSql.Copy(table, MySqlOutboxSchema.DeadTable(options), "status='parked'")};
+            """);
         _fail.Command.Parameters.AddWithValue("maximum", maxAttempts);
     }
 
@@ -112,7 +116,7 @@ internal sealed class MySqlOrderedLane : IDisposable
     internal ValueTask<bool> FailAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
         string error, CancellationToken cancellationToken)
     {
-        return MutateAsync(connection, transaction, _fail, claim, error, cancellationToken);
+        return MutateAsync(connection, transaction, _fail, claim, error, cancellationToken, returnsCount: true);
     }
 
     internal ValueTask<bool> RetryAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
@@ -124,7 +128,8 @@ internal sealed class MySqlOrderedLane : IDisposable
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> MutateAsync(MySqlConnection connection, MySqlTransaction transaction,
-        MySqlStoreParameters operation, OutboxClaim claim, string? error, CancellationToken cancellationToken)
+        MySqlStoreParameters operation, OutboxClaim claim, string? error, CancellationToken cancellationToken,
+        bool returnsCount = false)
     {
         var command = operation.Command;
         operation.Claim(claim);
@@ -134,7 +139,10 @@ internal sealed class MySqlOrderedLane : IDisposable
 
         try
         {
-            return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
+            // The dead copy adds to the native total, so a failure returns the count of its fenced update.
+            return returnsCount
+                ? (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1
+                : await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
         }
         finally
         {

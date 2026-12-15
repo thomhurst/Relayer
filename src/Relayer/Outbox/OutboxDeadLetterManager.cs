@@ -116,6 +116,27 @@ internal abstract class OutboxDeadLetterManager(string name, string database, Re
         return changed;
     }
 
+    // Dispatch moves malformed rows to dead storage, so one must not prevent inspection or removal of the others.
+    protected static OutgoingMessage ReadMessage(string destination, byte[] body, byte[] headers, string? orderingKey,
+        DateTimeOffset? deliverAt)
+    {
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            return default;
+        }
+
+        try
+        {
+            KeyValuePair<string, WireString>[] entries = [];
+            return new(destination, body, DurableOutboxHeaderCodec.Read(headers, ref entries),
+                orderingKey is null ? null : new WireString(orderingKey), deliverAt);
+        }
+        catch (InvalidDataException)
+        {
+            return default;
+        }
+    }
+
     private void Validate(string source, int limit)
     {
         if (!StringComparer.Ordinal.Equals(source, name))
