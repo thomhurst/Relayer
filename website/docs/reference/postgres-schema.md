@@ -35,9 +35,12 @@ Replace `VERSION_FROM_PACK` with the exact version in the `Relayer.Cli.<version>
 
 Run `.artifacts/tools/dotnet-relayer db script --provider postgres` to print SQL. The installed tool on `PATH`
 also supports `dotnet relayer db script --provider postgres`. SQL goes to stdout. Each option requires a
-value, and another script option flag cannot serve as that value. Invalid options and unsupported providers
+value, and another script option flag cannot serve as that value. Invalid options and unknown providers
 produce stderr and a nonzero exit code without emitting SQL. Apply the output with your normal
 PostgreSQL deployment tooling. Use a transaction if the deployment must be atomic.
+
+The same command prints the [SQL Server script](sqlserver-store.md#deployment-and-registration) with
+`--provider sqlserver` and the [MySQL script](mysql-store.md#deployment-and-registration) with `--provider mysql`.
 
 For code that manages database deployment directly:
 

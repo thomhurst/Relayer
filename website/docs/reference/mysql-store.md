@@ -33,6 +33,16 @@ await using (var command = dataSource.CreateCommand(MySqlOutboxSchema.CreateScri
 services.AddRelayerMySqlOutboxStore("orders", dataSource, options);
 ```
 
+To review the SQL or run it in your own deployment, print the same script with the
+[`dotnet relayer` tool](postgres-schema.md#print-sql):
+
+```shell
+dotnet relayer db script --provider mysql --prefix orders_
+```
+
+The default prefix is `relayer_`. The command rejects `--schema`: the script creates the tables in the database
+that your connection selects.
+
 Resolve `IOutboxStore` with `GetRequiredKeyedService<IOutboxStore>("orders")` inside a DI scope.
 Each scope owns and disposes its store's cached commands. Your application owns the data source;
 dispose it after all scopes finish. Registration rejects duplicate names and invalid identifiers.
@@ -567,10 +577,3 @@ SELECT id, lane, ordering_key, transport, destination, message_type, headers, bo
 FROM relayer_outbox AS parked
 WHERE status = 'parked' AND NOT EXISTS (SELECT 1 FROM relayer_dead AS dead WHERE dead.id = parked.id);
 ```
-
-## Remaining integration
-
-Atomic inbox, ordered dispatch, leased unordered recovery, poison handling, dead-row management and bounded retention
-are implemented. The schema helper is not exposed
-through `dotnet relayer db` yet. Full parity is tracked by
-[#41](https://github.com/thomhurst/Relayer/issues/41).

@@ -312,7 +312,7 @@ const status = [
   ['Aspire resource connections, health and telemetry', 'Implemented for Kafka and Service Bus', true],
   ['Scoped tenant header propagation', 'Implemented with durable binding and preview PostgreSQL catalog dispatch', true],
   ['Durable outbox contracts and keyed health adapter', 'Implemented core seam', true],
-  ['PostgreSQL schema scripts, CLI and EF migration path', 'Implemented schema tooling', true],
+  ['Schema scripts and CLI for PostgreSQL, SQL Server and MySQL; PostgreSQL EF migration path', 'Implemented schema tooling', true],
   ['PostgreSQL durable reads and fenced claims', 'Implemented store operations', true],
   ['SQL Server outbox transactions and durable stores', 'ADO.NET/Dapper enlistment, atomic consumer inbox, fenced claims and unordered commit dispatch implemented; leased recovery, poison isolation, retention and dead-row redrive implemented; ordered lane workers implemented; EF Core outbox and inbox implemented', true],
   ['MySQL store, transactions and recovery', 'Implemented ADO.NET/Dapper, atomic inbox, unordered/ordered sends, poison handling, retention and dead-row redrive', true],

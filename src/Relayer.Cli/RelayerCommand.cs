@@ -1,11 +1,15 @@
 using System.Globalization;
 using Npgsql;
+using Relayer.Outbox.MySql;
 using Relayer.Outbox.PostgreSql;
+using Relayer.Outbox.SqlServer;
 
 namespace Relayer.Tool;
 
 internal static class RelayerCommand
 {
+    private const string SupportedProviders = "Supported --provider values: postgres, sqlserver, mysql.";
+
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error)
     {
         if (args.Length >= 2 && args[0] == "topology" && args[1] == "export")
@@ -150,6 +154,8 @@ internal static class RelayerCommand
             output.WriteLine(TopologyExportCommand.Usage);
             output.WriteLine("dotnet relayer message locate --id <UUID> [--schema public] [--prefix relayer_] [--sent-history] (uses RELAYER_POSTGRES_CONNECTION_STRING)");
             output.WriteLine("dotnet relayer db script --provider postgres [--schema public] [--prefix relayer_]");
+            output.WriteLine("dotnet relayer db script --provider sqlserver [--schema dbo] [--prefix relayer_]");
+            output.WriteLine("dotnet relayer db script --provider mysql [--prefix relayer_]");
             return 0;
         }
 
@@ -186,14 +192,32 @@ internal static class RelayerCommand
             }
         }
 
-        if (provider != "postgres")
+        if (provider is null)
         {
-            return Fail(error, "Only --provider postgres is supported. SQL Server and MySQL providers are planned.");
+            return Fail(error, $"Missing --provider. {SupportedProviders}");
+        }
+
+        if (provider == "mysql" && schema is not null)
+        {
+            return Fail(error, "--schema is not supported with --provider mysql. Apply the script to the database that holds the tables.");
         }
 
         try
         {
-            output.Write(PostgreSqlOutboxSchema.CreateScript(new PostgreSqlOutboxOptions { Schema = schema, TablePrefix = prefix }));
+            var script = provider switch
+            {
+                "postgres" => PostgreSqlOutboxSchema.CreateScript(new() { Schema = schema, TablePrefix = prefix }),
+                "sqlserver" => SqlServerOutboxSchema.CreateScript(new() { Schema = schema, TablePrefix = prefix }),
+                "mysql" => MySqlOutboxSchema.CreateScript(new() { TablePrefix = prefix }),
+                _ => null
+            };
+
+            if (script is null)
+            {
+                return Fail(error, $"Unknown provider: {provider}. {SupportedProviders}");
+            }
+
+            output.Write(script);
             return 0;
         }
         catch (ArgumentException exception)
