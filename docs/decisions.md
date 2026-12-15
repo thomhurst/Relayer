@@ -114,6 +114,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once) | The SQS circuit stops polling and returns messages at once | Accepted |
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) | Saga persistence has one package per EF Core provider | Accepted |
+| [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 
 ---
 
@@ -2424,3 +2425,22 @@ Extends [D43](#d43-saga-transitions-share-the-consumer-transaction-and-retain-co
 **Alternatives rejected.** Making `Relayer.Sagas.EntityFrameworkCore` provider-neutral, as D76 did for the outbox, needs one fewer package but removes the PostgreSQL registration from a published package. One package for both providers makes every SQL Server application install Npgsql. A `ulong` version with a value converter avoids one small array per loaded state but hides the native type.
 
 **Consequences.** D43's transaction, retry and retention rules apply unchanged. Startup checks the EF Core model, not the deployed table. Timeouts use the scheduled sends that D100 describes.
+
+## D107. The Pub/Sub circuit stops the subscriber and probes with a new one
+
+Applies [D10](#d10-relayer-owns-the-failure-pipeline) to Google Pub/Sub subscriptions (#2233).
+
+**Context.** `SubscriberClient` in Google.Cloud.PubSub.V1 3.40.0 has no pause, no failure-rate policy and no way to change its flow control while it runs. `StopAsync` is final: a stopped client cannot start again, and only the first call is observed. With `NackImmediately` it cancels running handlers and returns their messages. With `WaitForProcessing` it stops pulling, lets running handlers finish and still calls the handler for messages that the client already holds. A subscription with a native dead-letter policy counts each returned message as a delivery attempt.
+
+**Decision.** Reuse the core `ConsumerCircuit`. Stop the native subscriber with `WaitForProcessing` and start a new one after the break, over the same API client.
+
+- The stop begins before the failed message returns. A subscriber that still pulls could receive it again at once and use another attempt.
+- After the circuit opens, messages that the stopping subscriber holds return without running a handler, even when the break has already ended. Otherwise one could test recovery ahead of a returned message with the same ordering key.
+- A new subscriber starts only after the old one has finished its handlers and sent its replies, so one key never has messages in two subscribers of the same consumer.
+- The probe subscriber sets `MaxOutstandingElementCount` to one and turns off `UseLegacyFlowControl`, so the service sends it one message. Success replaces it with a subscriber that has the configured settings. A consumer that already takes one message at a time keeps the probe's subscriber.
+- The pause passes its own stop timeout. The client's default is `MaxTotalAckExtension`, and a value of 30 seconds or less cancels running handlers at once. A host stop during the pause still applies its own deadline.
+- Only retryable failures count, as on Kafka. A subscription has no delivery limit by default, so a permanent failure could fail every probe.
+
+**Consequences.** Opening the circuit returns at most the messages that the client holds, which the service limits to the consumer's concurrency. Each failed probe returns one. A handler that outlasts the break delays recovery. Pub/Sub can send a message just as the stream closes; it is delivered again after the acknowledgement deadline. A subscriber that fails permanently after the break faults the consumer, as at any other time. Consumers without a circuit breaker make the same native calls as before.
+
+**Alternative rejected.** Holding callbacks during the break would keep the native subscriber and return nothing. The client would extend those leases until `MaxTotalAckExtension`, which hides the messages from healthy consumers, and a message held for a key would have to wait for an earlier one that was already returned.

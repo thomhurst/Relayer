@@ -130,7 +130,7 @@ For fallback dead-letter and scheduled redelivery copies, Relayer rounds `CopyTi
 whole millisecond when programming the system timer. For example, 1.9 ms programs a 2 ms timeout.
 Actual timing depends on system timer resolution. Cancellation of the receive still cancels the copy.
 
-PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus, Amazon SQS and RabbitMQ queues, where pause/resume executors are implemented.
+PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus, Amazon SQS, RabbitMQ queues and Google Pub/Sub, where pause/resume executors are implemented.
 
 Each delay entry permits one more attempt. Explicitly empty retry and redelivery lists mean immediate dead-lettering. Jitter shortens each delay by up to 20%, which keeps configured delays within capability limits.
 
@@ -181,7 +181,7 @@ When composing the lower-level `ConsumePipelineBuilder` with an explicit `Consum
 
 ## Consumer circuit breaking
 
-For Kafka, Service Bus, Amazon SQS and RabbitMQ, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
+For Kafka, Service Bus, Amazon SQS, RabbitMQ and Google Pub/Sub, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
 
 Kafka consumers can opt into failure-rate protection with `consumer.Options.CircuitBreaker`. It is disabled by default. The policy counts one logical delivery after its in-process retries, using fixed sampling windows. Only exceptions classified as `FailureAction.Retry` count as circuit failures. Permanent (`DeadLetter`) and intentional (`Discard`) outcomes follow the classifier immediately and count as successful circuit outcomes, so a permanent poison record cannot trap recovery in a loop. Once the minimum throughput and failure ratio are reached, the circuit opens. The threshold-crossing failed delivery is held in its key lane without a dead-letter copy and is never marked processed, so no offset commit passes it. Deliveries while open do not enter handlers and are held the same way. Their partitions fill and Dekaf's native backpressure pauses them.
 
@@ -302,6 +302,43 @@ Check these broker settings before you enable the circuit:
 - **Quorum queues count returned messages.** Opening the circuit returns each prefetched message once, and each failed probe returns one message. Recovery can return one more message, when the broker assigns it to the probe subscription just before that subscription is replaced. RabbitMQ 4 drops or dead-letters a message that exceeds the queue's `x-delivery-limit`, which is 20 by default. Set the limit and `BreakDuration` for the longest outage you expect. A quorum queue can also deliver returned messages in a different order.
 - **Queues that depend on a consumer.** The broker deletes an auto-delete queue when its last consumer is cancelled, so startup rejects a circuit breaker on a queue that the transport declares with `AutoDelete = true`. Relayer cannot check a queue that it does not declare. Set `x-expires`, if you use it, to longer than `BreakDuration`.
 - **`Exclusive` consumers.** Another application can take the queue during the pause. The consumer then cannot resume, and the host stops.
+
+### Google Pub/Sub
+
+Pub/Sub consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+
+```csharp
+pubsub.Consume(subscription.ToString(), consumer =>
+{
+    consumer.Options.CircuitBreaker = new ConsumerCircuitOptions
+    {
+        FailureRatio = 0.5,
+        MinimumThroughput = 10,
+        SamplingDuration = TimeSpan.FromSeconds(30),
+        BreakDuration = TimeSpan.FromSeconds(5),
+    };
+    consumer.Handler<OrderHandler>();
+    consumer.Failures(new FailureOptions { DeadLetterEndpoint = deadLetter.ToString() });
+});
+```
+
+As on Kafka, the circuit counts one delivery after its in-process retries, and only exceptions classified as `FailureAction.Retry` count as failures. Permanent failures still go to the dead-letter topic.
+
+Opening the circuit stops the native subscriber, so the subscription keeps its messages. Running handlers finish, and messages that they complete are acknowledged as usual. The message that opened the circuit, other retryable failures and received messages that had not started return to the subscription at once, without a dead-letter copy. Other consumers of the subscription can receive them.
+
+After `BreakDuration`, Relayer starts a new subscriber that takes one message to test recovery. Success resumes the consumer with its configured flow control. Failure opens the circuit for another `BreakDuration`, and so does a handler that requests `ISettlementFeature.Retry(TimeSpan.Zero)`. The circuit stays half-open while the subscription is empty.
+
+- **Ordering keys.** Returned messages cannot overtake each other inside the consumer. Pub/Sub then delivers the messages of a key again in order.
+- **Long handlers.** Recovery starts only after every running handler finishes, so a handler that takes longer than `BreakDuration` delays it.
+- **Stop.** The host stops without waiting for the break to end. Running handlers drain within the host's shutdown timeout.
+- **Permanent subscriber failures.** If the new subscriber cannot pull, for example because the subscription was deleted, the host stops as it does for any other fatal subscriber failure.
+- **Metrics.** `relayer.circuit.state` records each change.
+
+Check these settings before you enable the circuit:
+
+- **`MaxDeliveryAttempts` in a native `DeadLetterPolicy`.** Each returned message uses one attempt. Opening the circuit returns at most as many messages as the consumer's concurrency, and each failed probe returns one. Pub/Sub can still forward a message to the native dead-letter topic during a long outage, without Relayer's error history. The default limit is 5 attempts, and consecutive probes can receive the same message, always so when the subscription has a single ordering key. Set the limit and `BreakDuration` for the longest outage you expect. Without a native dead-letter policy there is no limit.
+- **`UseLegacyFlowControl`.** With this native setting the client can hold more messages than the consumer's concurrency, and opening the circuit returns all of them. The subscriber that tests recovery always uses the service's flow control.
+- **Acknowledgement deadline.** Pub/Sub can send a message just as the subscriber stops. That message is delivered again after the deadline, and later messages with the same ordering key wait for it.
 
 ## Error history
 
