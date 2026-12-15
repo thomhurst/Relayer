@@ -192,11 +192,10 @@ public class KafkaBatchReceiveBenchmarks
         Completed(records.Count);
     }
 
-    private async ValueTask ReceiveAsync(ReadOnlyMemory<KafkaDelivery> deliveries, Memory<Disposition> dispositions,
-        CancellationToken cancellationToken)
+    private async ValueTask ReceiveAsync(KafkaBatch batch, CancellationToken cancellationToken)
     {
-        await _receive.ProcessBatchAsync(deliveries, dispositions, cancellationToken);
-        Completed(deliveries.Length);
+        await _receive.ProcessHandlerBatchAsync(batch, cancellationToken);
+        Completed(batch.Count);
     }
 
     [GlobalCleanup]

@@ -43,6 +43,26 @@ public interface IMessageBinding<TIncoming> : IMessageHeaderReader<TIncoming>
     {
     }
 
+    // The pipeline reads through these by-reference forms, because copying a large struct delivery for every read is
+    // measurable per message. The caller passes its own binding so that the defaults can reach the members above.
+    internal static virtual bool TryGetHeader<TBinding>(in TIncoming message, string name, out WireString value)
+        where TBinding : IMessageBinding<TIncoming>
+    {
+        return TBinding.TryGetHeader(message, name, out value);
+    }
+
+    internal static virtual ReadOnlySequence<byte> GetBody<TBinding>(in TIncoming message)
+        where TBinding : IMessageBinding<TIncoming>
+    {
+        return TBinding.GetBody(message);
+    }
+
+    internal static virtual bool IsTombstone<TBinding>(in TIncoming message)
+        where TBinding : IMessageBinding<TIncoming>
+    {
+        return TBinding.IsTombstone(message);
+    }
+
     // Some native deliveries already track manual settlement without the feature's disposition marker.
     internal static virtual bool HasSettledNatively(TIncoming message)
     {

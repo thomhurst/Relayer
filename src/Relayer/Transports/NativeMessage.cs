@@ -4,6 +4,8 @@ namespace Relayer.Transports;
 /// <remarks>Do not retain this feature or its message beyond processing. Native access does not copy or box the message.</remarks>
 public sealed class NativeMessage<TIncoming>
 {
+    private TIncoming _message = default!;
+
     internal NativeMessage()
     {
     }
@@ -12,14 +14,24 @@ public sealed class NativeMessage<TIncoming>
     /// <remarks>Transports reuse pooled instances; this constructor is for tests and custom transports.</remarks>
     public NativeMessage(TIncoming message)
     {
-        Message = message;
+        _message = message;
     }
 
     /// <summary>The untouched object or value supplied by the native receive callback.</summary>
     public TIncoming Message
     {
-        get; internal set;
-    } = default!;
+        get
+        {
+            return _message;
+        }
+        internal set
+        {
+            _message = value;
+        }
+    }
+
+    // The pipeline reads and writes large struct deliveries in place instead of copying them through the property.
+    internal ref TIncoming Borrowed => ref _message;
 
     /// <summary>The resolved native settlement. Set only after durable failure handling or successful manual settlement.</summary>
     /// <remarks>Defaults to Complete. A native transport extension sets SettledByHandler after manual settlement succeeds.</remarks>
@@ -30,7 +42,12 @@ public sealed class NativeMessage<TIncoming>
 
     internal void Clear()
     {
-        Message = default!;
-        Disposition = Disposition.Complete;
+        _message = default!;
+
+        // Most deliveries keep the default, and checking is cheaper than storing the large struct.
+        if (Disposition.Kind != DispositionKind.Complete)
+        {
+            Disposition = Disposition.Complete;
+        }
     }
 }

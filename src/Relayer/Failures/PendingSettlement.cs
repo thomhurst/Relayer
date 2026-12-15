@@ -50,6 +50,10 @@ internal sealed class PendingSettlement(DefaultMessageContext context, ConsumePi
 
     internal void Clear()
     {
-        Request = null;
+        // Runs for every delivery, and most request nothing. Checking is cheaper than clearing the large struct.
+        if (Request.HasValue)
+        {
+            Request = null;
+        }
     }
 }

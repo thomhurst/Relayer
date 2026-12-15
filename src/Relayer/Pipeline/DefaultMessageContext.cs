@@ -33,6 +33,14 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
         CoreProcessing = new(owner, this);
     }
 
+    // Only for a context that stays paired with one native feature, where nothing else populates features before processing.
+    internal void PinFeatures<TIncoming>(NativeMessage<TIncoming> native)
+    {
+        Features.Set(native);
+        Features.Set<ISettlementFeature>(Settlement);
+        Features.Pin();
+    }
+
     internal ConsumePipeline.CoreOperation CoreProcessing
     {
         get;
@@ -211,7 +219,10 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
             throw new InvalidOperationException("The context must be rented from this pipeline and cannot be processed concurrently or after disposal.");
         }
 
-        Features.Set<ISettlementFeature>(Settlement);
+        if (!Features.IsPinned)
+        {
+            Features.Set<ISettlementFeature>(Settlement);
+        }
     }
 
     internal void SetServices(IServiceProvider services)
@@ -336,11 +347,21 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
     /// <summary>Clears message references and native features, then returns this context to its consumer.</summary>
     public void Dispose()
     {
+        if (Reset())
+        {
+            _owner.Return(this);
+        }
+    }
+
+    /// <summary>Clears this context for its next delivery without returning it to the consumer's pool.</summary>
+    /// <returns>False when the context was not in use.</returns>
+    internal bool Reset()
+    {
         var previous = Volatile.Read(ref _state);
 
         if (previous == 0)
         {
-            return;
+            return false;
         }
 
         if (previous == 2 || Interlocked.CompareExchange(ref _state, 0, previous) != previous)
@@ -349,11 +370,21 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
         }
 
         Settlement.Clear();
-        _message = default;
+
+        // These structs are large and usually unset, so checks are cheaper than clearing them for every delivery.
+        if (_receive is null)
+        {
+            _message = default;
+        }
+
+        if (FailureDisposition.HasValue)
+        {
+            FailureDisposition = null;
+        }
+
         _attempt = 0;
         Redeliveries = 0;
         FailureHistory = null;
-        FailureDisposition = null;
         SendBuffer.Clear();
         _receive = null;
         _cancellation = default;
@@ -364,8 +395,8 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
         Dispatch = null!;
         LoggedSettlementError = null;
         ScopeCleanupError = null;
-        Features.Clear();
-        _owner.Return(this);
+        Features.Reset();
+        return true;
     }
 
     private enum ScopeDemand : byte

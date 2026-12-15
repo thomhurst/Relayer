@@ -119,6 +119,46 @@ public class MessageFeaturesTests
         await Assert.That(features.Get<FeatureA>()).IsNull();
     }
 
+    [Test]
+    public async Task Reset_restores_pinned_features_and_removes_the_rest()
+    {
+        var features = new MessageFeatures();
+        var first = new FeatureA();
+        var second = new FeatureB();
+        features.Set(first);
+        features.Set(second);
+        features.Pin();
+
+        features.Set(new FeatureB());
+        features.Set(new FeatureC());
+        features.Reset();
+
+        await Assert.That(features.Get<FeatureA>()).IsSameReferenceAs(first);
+        await Assert.That(features.Get<FeatureB>()).IsSameReferenceAs(second);
+        await Assert.That(features.Get<FeatureC>()).IsNull();
+    }
+
+    [Test]
+    public async Task Clear_removes_pinned_features_until_Reset()
+    {
+        var features = new MessageFeatures();
+        var pinned = new FeatureA();
+        features.Set(pinned);
+        features.Set(new FeatureB());
+        features.Pin();
+
+        features.Clear();
+        // The same instance under another type must not pass for the pinned registration.
+        features.Set<IFeature>(pinned);
+        var duringHandler = features.Get<FeatureA>();
+        features.Reset();
+
+        await Assert.That(duringHandler).IsNull();
+        await Assert.That(features.Get<FeatureA>()).IsSameReferenceAs(pinned);
+        await Assert.That(features.Get<FeatureB>()).IsNotNull();
+        await Assert.That(features.Get<IFeature>()).IsNull();
+    }
+
     private interface IFeature
     {
     }
