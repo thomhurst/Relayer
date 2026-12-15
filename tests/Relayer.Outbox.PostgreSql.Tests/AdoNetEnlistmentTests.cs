@@ -90,6 +90,81 @@ public class AdoNetEnlistmentTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Scopes_share_one_insert_command_without_mixing_their_rows(bool synchronous)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services();
+        var pool = provider.GetRequiredService<PostgreSqlOutboxBatchPool>();
+        var shared = pool.Rent();
+        pool.Return(shared);
+        var expected = new List<Guid>();
+
+        for (var count = 3; count > 0; count--)
+        {
+            await using var scope = provider.CreateAsyncScope();
+            var outbox = scope.ServiceProvider.GetRequiredService<PostgreSqlOutbox>();
+            await using var transaction = await outbox.BeginTransactionAsync(database.Source);
+
+            for (var i = 0; i < count; i++)
+            {
+                var record = Record();
+                expected.Add(record.Id);
+                await outbox.EnlistAsync(record, default);
+            }
+
+            if (synchronous)
+            {
+                transaction.Commit();
+            }
+            else
+            {
+                await transaction.CommitAsync();
+            }
+        }
+
+        await using var connection = await database.Source.OpenConnectionAsync();
+        var ids = await connection.QueryAsync<Guid>($"SELECT id FROM {Database.Table} ORDER BY seq");
+        await Assert.That(ids.SequenceEqual(expected)).IsTrue();
+        await Assert.That(pool.Rent()).IsSameReferenceAs(shared);
+    }
+
+    [Test]
+    public async Task Failed_insert_command_is_not_shared_with_the_next_scope()
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services();
+        var pool = provider.GetRequiredService<PostgreSqlOutboxBatchPool>();
+        var failed = pool.Rent();
+        pool.Return(failed);
+        var record = Record();
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var outbox = scope.ServiceProvider.GetRequiredService<PostgreSqlOutbox>();
+            await using var transaction = await outbox.BeginTransactionAsync(database.Source);
+            // The second row breaks the primary key.
+            await outbox.EnlistAsync(record, default);
+            await outbox.EnlistAsync(record, default);
+            await Assert.That(async () => await transaction.CommitAsync()).Throws<PostgresException>();
+        }
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var outbox = scope.ServiceProvider.GetRequiredService<PostgreSqlOutbox>();
+            await using var transaction = await outbox.BeginTransactionAsync(database.Source);
+            await outbox.EnlistAsync(record, default);
+            await transaction.CommitAsync();
+        }
+
+        await Assert.That(await database.Count()).IsEqualTo(1L);
+        await Assert.That(pool.Rent()).IsNotSameReferenceAs(failed);
+    }
+
+    [Test]
     public async Task Batch_persists_scheduled_delivery_at_the_first_microsecond_on_or_after_the_requested_time()
     {
         await using var database = new Database();

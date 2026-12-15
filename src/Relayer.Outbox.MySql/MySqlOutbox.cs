@@ -14,7 +14,7 @@ namespace Relayer.Outbox.MySql;
 public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable, IAsyncDisposable
 {
     private readonly List<BufferedOutboxMessage> _rows = [];
-    private readonly MySqlOutboxBatch _batch;
+    private MySqlOutboxBatch? _batch;
     private readonly int _lanes;
     private readonly MySqlOutboxOptions _options;
     private readonly RelayerInstrumentation? _instrumentation;
@@ -51,7 +51,6 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
         _options = value;
         _lanes = value.Lanes;
         _instrumentation = instrumentation;
-        _batch = new(MySqlOutboxBatch.CreateInsertSql(MySqlOutboxSchema.Table(value)));
         _scheduling = scheduling;
         // Startup can check the worker topology. The application chooses the database when it begins a transaction.
         _configuredScheduling = scheduling?.GetCapabilities("", value.TablePrefix, _lanes) ?? default;
@@ -202,6 +201,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
             return null;
         }
 
+        _batch ??= new(MySqlOutboxBatch.CreateInsertSql(MySqlOutboxSchema.Table(_options)));
         _batch.Prepare(transaction);
         _batch.AddRange(CollectionsMarshal.AsSpan(_rows)[.._count]);
         return _batch;
@@ -281,7 +281,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
         finally
         {
             _disposed = true;
-            _batch.Dispose();
+            _batch?.Dispose();
 
             if (_inboxPools is null)
             {
@@ -308,7 +308,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
         finally
         {
             _disposed = true;
-            _batch.Dispose();
+            _batch?.Dispose();
 
             if (_inboxPools is null)
             {

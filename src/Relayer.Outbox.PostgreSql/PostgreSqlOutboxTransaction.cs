@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 using Npgsql;
 
 namespace Relayer.Outbox.PostgreSql;
@@ -85,7 +86,12 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
 
         try
         {
-            _owner.Prepare(_native)?.Execute();
+            if (_owner.Prepare(_native) is { } batch)
+            {
+                batch.Execute();
+                _owner.Release(batch);
+            }
+
             using var observation = _owner.ObserveCommit();
             _native.Commit();
             observation?.Commit();
@@ -100,15 +106,17 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
     public override Task CommitAsync(CancellationToken cancellationToken = default)
     {
         EnsureCallerOwnership();
-        return CommitCoreAsync(rejectAborted: false, cancellationToken);
+        return CommitCoreAsync(rejectAborted: false, cancellationToken).AsTask();
     }
 
-    internal Task CommitConsumerAsync(CancellationToken cancellationToken)
+    internal ValueTask CommitConsumerAsync(CancellationToken cancellationToken)
     {
         return CommitCoreAsync(rejectAborted: true, cancellationToken);
     }
 
-    private async Task CommitCoreAsync(bool rejectAborted, CancellationToken cancellationToken)
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask CommitCoreAsync(bool rejectAborted, CancellationToken cancellationToken)
     {
         EnsureActive();
         _lifecycle.BeginCompletion();
@@ -120,6 +128,7 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
             if (_owner.Prepare(_native) is { } batch)
             {
                 await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
+                _owner.Release(batch);
             }
             else if (rejectAborted)
             {
