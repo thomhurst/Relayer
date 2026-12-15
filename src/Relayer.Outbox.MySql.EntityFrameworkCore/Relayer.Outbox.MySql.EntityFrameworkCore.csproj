@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>MySQL provider for Relayer's EF Core outbox, for EF Core providers that use MySqlConnector.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Relayer.Outbox.MySql.Tests" />
+    <ProjectReference Include="../Relayer.Outbox.EntityFrameworkCore/Relayer.Outbox.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
+  </ItemGroup>
+</Project>

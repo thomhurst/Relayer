@@ -25,6 +25,21 @@ internal sealed class MySqlDatabaseTarget(MySqlConnectionStringBuilder settings)
 {
     private string? _matchedConnectionString;
 
+    public override string ToString()
+    {
+        return Describe(settings, settings.Database);
+    }
+
+    internal static string Describe(MySqlConnection connection)
+    {
+        return Describe(new MySqlConnectionStringBuilder(connection.ConnectionString), connection.Database);
+    }
+
+    private static string Describe(MySqlConnectionStringBuilder target, string database)
+    {
+        return $"database '{database}' on '{target.Server}:{target.Port}'";
+    }
+
     internal bool Matches(MySqlConnection writer)
     {
         // ChangeDatabase can change the active database without changing the connection string.

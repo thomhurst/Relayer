@@ -1,11 +1,11 @@
 ---
 title: EF Core transaction enlistment
-description: "Persist outgoing messages atomically with PostgreSQL or SQL Server business changes using EF Core interceptors."
+description: "Persist outgoing messages atomically with PostgreSQL, SQL Server or MySQL business changes using EF Core interceptors."
 ---
 
-Relayer supports PostgreSQL and SQL Server. This page describes PostgreSQL first. Transactions, retries
-and several contexts work the same way on SQL Server; see [SQL Server](#sql-server) for its package,
-registration and differences.
+Relayer supports PostgreSQL, SQL Server and MySQL. This page describes PostgreSQL first. Transactions, retries
+and several contexts work the same way on the other databases; see [SQL Server](#sql-server) and
+[MySQL](#mysql) for their packages, registration and differences.
 
 Reference `Relayer.Outbox.PostgreSql.EntityFrameworkCore` for the Npgsql EF Core integration.
 It depends on `Relayer.Outbox.EntityFrameworkCore` for provider-neutral transaction coordination and on
@@ -107,8 +107,7 @@ Named options and scoped snapshots each get their own instance, so configuring a
 preserves the default settings.
 
 Context pooling, concurrent use of one service scope and ambient
-`TransactionScope` enlistment are not supported. EF Core integration for MySQL remains planned; until then, use
-[MySQL transactional enqueue with ADO.NET or Dapper](mysql-store.md#transactional-enqueue-with-adonet-or-dapper).
+`TransactionScope` enlistment are not supported.
 
 `AddDbContextPool` and `AddPooledDbContextFactory` reuse options and interceptors across application
 scopes. Relayer's interceptors must share the current `ISender` scope's outbox coordinator so sends,
@@ -392,6 +391,109 @@ public partial class AddRelayerOutbox : Migration
 
 Use the schema and table prefix from your `EntityFrameworkCoreOutboxOptions`. The tables stay outside the EF model, so
 EF Core does not generate changes for them. There is no automatic `Down` operation, because it would delete undelivered messages.
+
+## MySQL
+
+Reference `Relayer.Outbox.MySql.EntityFrameworkCore`. It depends on `Relayer.Outbox.EntityFrameworkCore` for
+transaction coordination and on [`Relayer.Outbox.MySql`](mysql-store.md) for storage and dispatch. It requires MySQL 8.4 or later.
+
+You choose the EF Core provider. It must use the MySqlConnector driver:
+
+| Provider package | EF Core versions | Driver | Support |
+| --- | --- | --- | --- |
+| `Microting.EntityFrameworkCore.MySql`, a fork of Pomelo | 10 and 11 | MySqlConnector | Tested. Use version 10 on .NET 10 or version 11 on .NET 11 |
+| `Pomelo.EntityFrameworkCore.MySql` | 9 | MySqlConnector | Not supported, because Relayer requires EF Core 10 or later |
+| `MySql.EntityFrameworkCore` | 10 | MySql.Data | Not supported, because of the driver |
+
+Deploy the schema with a [migration](#mysql-migration) or your own tooling. Then register the context and the store with
+the same data source:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using MySqlConnector;
+using Relayer;
+using Relayer.Outbox.EntityFrameworkCore;
+
+// The EF Core provider requires Allow User Variables on a data source.
+await using var dataSource = new MySqlDataSource(
+    "Server=localhost;Database=orders;User ID=app;Password=...;Allow User Variables=true");
+var serverVersion = new MySqlServerVersion(new Version(8, 4, 0));
+
+services.AddDbContext<OrdersDbContext>(options => options.UseMySql(dataSource, serverVersion));
+services.AddRelayer(relayer =>
+{
+    relayer.UseMySqlOutbox<OrdersDbContext>(dataSource);
+    // Register message types, transports, routes and consumers here.
+});
+```
+
+Your application owns the data source. Stop the host before you dispose it.
+
+`UseMySqlOutbox<TContext>` registers enlistment,
+[unordered direct dispatch](mysql-store.md#commit-triggered-unordered-dispatch),
+[ordered dispatch](mysql-store.md#ordered-dispatch) and
+[recovery and retention](mysql-store.md#recovery-poison-rows-and-retention) together. Select the context and
+send exactly as shown in [Save without an explicit transaction](#save-without-an-explicit-transaction) and
+[Explicit transactions](#explicit-transactions). At commit, Relayer writes all buffered messages with one
+`MySqlBatch` on the same transaction as the business changes.
+
+Pass `EntityFrameworkCoreOutboxOptions` to set the store name, table prefix, lanes, ordered lease duration and attempt
+limit. `MySqlDirectDispatchOptions`, `MySqlOrderedDispatchOptions` and `MySqlMaintenanceOptions` tune the workers; leave
+their store settings unset. Call `UseMySqlOutbox` once per context to share one store between several contexts.
+
+For separate writer and worker deployments, use the individual registrations. Enlistment alone stores messages
+without starting a worker:
+
+```csharp
+services.AddRelayerMySqlEntityFrameworkCoreOutbox();
+services.AddDbContext<OrdersDbContext>((provider, options) =>
+    options.UseMySql(connectionString, serverVersion).AddRelayerMySqlOutbox(provider));
+```
+
+`AddRelayerMySqlEntityFrameworkCoreOutbox` also accepts an `IConfiguration` section. Add the
+[MySQL workers](mysql-store.md#commit-triggered-unordered-dispatch) to the hosts that dispatch, and set
+`DispatchStoreName` on the context options to wake them after commit.
+
+The MySQL integration differs from PostgreSQL in these ways:
+
+- MySQL has no schema inside a database. A `Schema` value fails; the connection selects the database, and `TablePrefix`
+  separates stores.
+- `EntityFrameworkCoreOutboxOptions.Lanes` defaults to 32, but `MySqlOutboxOptions.Lanes` and
+  `MySqlOrderedDispatchOptions.Lanes` default to 64. `UseMySqlOutbox` applies the EF Core value to its workers. Set the
+  same value yourself when you register workers separately or also write to the store with ADO.NET.
+- The context and the workers must use the same server, port and database. When a worker is registered, Relayer compares
+  them before it writes the messages. A mismatch fails the commit and rolls back the business changes.
+- After a deadlock, MySQL rolls back the complete transaction, not only the failed save. A later commit then fails. Roll
+  back and retry the complete unit, as [Retrying execution strategies](#retrying-execution-strategies) shows.
+- The EF Core consumer inbox and sagas do not support MySQL. Consumers can use the
+  [ADO.NET or Dapper inbox](mysql-store.md#atomic-consumer-inbox).
+
+### MySQL migration
+
+Call `CreateRelayerMySqlSchema` from a migration that your application owns. It runs the same idempotent script as
+`MySqlOutboxSchema.CreateScript`:
+
+```csharp
+using Microsoft.EntityFrameworkCore.Migrations;
+using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Outbox.MySql;
+
+public partial class AddRelayerOutbox : Migration
+{
+    protected override void Up(MigrationBuilder migrationBuilder)
+    {
+        migrationBuilder.CreateRelayerMySqlSchema(new MySqlOutboxOptions
+        {
+            TablePrefix = "orders_"
+        });
+    }
+}
+```
+
+Use the table prefix from your `EntityFrameworkCoreOutboxOptions`. The tables stay outside the EF model, so EF Core does
+not generate changes for them. MySQL commits each `CREATE TABLE` at once, so a migration that fails later keeps the tables
+that it created; you can run it again. There is no automatic `Down` operation, because it would delete undelivered messages.
 
 ## PostgreSQL Serializable isolation
 

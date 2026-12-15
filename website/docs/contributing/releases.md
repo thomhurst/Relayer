@@ -74,7 +74,7 @@ The packages are `Relayer`, `Relayer.Testing`, `Relayer.AspNetCore`, `Relayer.As
 `Relayer.AmazonSqs`, `Relayer.AmazonSqs.HealthChecks`, `Relayer.RabbitMQ`, `Relayer.RabbitMQ.HealthChecks`,
 `Relayer.Nats`, `Relayer.GooglePubSub`, `Relayer.Outbox.PostgreSql`, `Relayer.Outbox.SqlServer`, `Relayer.Outbox.MySql`,
 `Relayer.Outbox.EntityFrameworkCore`, `Relayer.Outbox.PostgreSql.EntityFrameworkCore`,
-`Relayer.Outbox.SqlServer.EntityFrameworkCore`, `Relayer.Sagas`,
+`Relayer.Outbox.SqlServer.EntityFrameworkCore`, `Relayer.Outbox.MySql.EntityFrameworkCore`, `Relayer.Sagas`,
 `Relayer.Sagas.EntityFrameworkCore`, `Relayer.Sagas.EntityFrameworkCore.Relational`,
 `Relayer.Sagas.SqlServer.EntityFrameworkCore` and `Relayer.Cli`, the tool that installs the `dotnet-relayer` command.
 Every package ID starts with `Relayer`, because the nuget.org trusted publishing policy only accepts that pattern.

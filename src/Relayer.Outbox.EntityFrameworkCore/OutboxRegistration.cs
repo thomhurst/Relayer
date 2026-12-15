@@ -57,7 +57,7 @@ internal static class OutboxRegistration
 
         if (builder.Options.HasRelayerOutbox())
         {
-            throw new InvalidOperationException("The Relayer outbox is already configured on these DbContext options. Configure AddRelayerOutbox or AddRelayerSqlServerOutbox once.");
+            throw new InvalidOperationException("The Relayer outbox is already configured on these DbContext options. Configure AddRelayerOutbox, AddRelayerSqlServerOutbox or AddRelayerMySqlOutbox once.");
         }
 
         options ??= services.GetRequiredService<IOptionsSnapshot<EntityFrameworkCoreOutboxOptions>>().Value;

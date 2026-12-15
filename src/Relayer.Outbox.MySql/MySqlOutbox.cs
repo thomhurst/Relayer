@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
 using Relayer.Outbox;
@@ -201,7 +202,8 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
             return null;
         }
 
-        _batch.Prepare(transaction, _rows, _count);
+        _batch.Prepare(transaction);
+        _batch.AddRange(CollectionsMarshal.AsSpan(_rows)[.._count]);
         return _batch;
     }
 

@@ -82,6 +82,9 @@
     <PackageVersion Include="Npgsql" Version="10.0.4" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageVersion Include="Npgsql" Version="11.0.0" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageVersion Include="MySqlConnector" Version="3.0.0" />
+    <!-- Tests only: applications choose their own MySqlConnector-based EF Core provider. -->
+    <PackageVersion Include="Microting.EntityFrameworkCore.MySql" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
+    <PackageVersion Include="Microting.EntityFrameworkCore.MySql" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" Condition="'$(TargetFramework)' == 'net11.0'" />
   </ItemGroup>

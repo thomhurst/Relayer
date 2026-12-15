@@ -17,7 +17,7 @@ public static class DbContextOutboxExtensions
             return save.Outbox.Select(context, save.Configuration, save.Services);
         }
 
-        throw new InvalidOperationException("Configure this DbContext with its provider's outbox registration, such as UsePostgreSqlOutbox or UseSqlServerOutbox, before calling EnlistRelayerOutbox.");
+        throw new InvalidOperationException("Configure this DbContext with its provider's outbox registration, such as UsePostgreSqlOutbox, UseSqlServerOutbox or UseMySqlOutbox, before calling EnlistRelayerOutbox.");
     }
 
     /// <summary>Returns whether these options have the Relayer outbox interceptors installed.</summary>
