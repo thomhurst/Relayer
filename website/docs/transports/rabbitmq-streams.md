@@ -149,6 +149,8 @@ On a graceful stop, Relayer refuses new messages, closes the native consumers, w
 
 A handler that ignores cancellation can still be running after its stop deadline. If you then start the consumers again through `IConsumerControl`, the start waits for that handler, so messages never overlap or run out of order. Cancel the start's token to stop waiting.
 
+Cancelling a consumer start stops every consumer on the transport and cancels its handlers without storing the final offsets. Their unfinished messages, and any completed since the last stored offset, are delivered again after the next start.
+
 Set `options.AutoStartConsumers = false` and use the keyed `IConsumerControl` to start consumers yourself.
 
 ## Connection

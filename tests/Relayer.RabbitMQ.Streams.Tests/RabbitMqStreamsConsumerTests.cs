@@ -198,6 +198,80 @@ public class RabbitMqStreamsConsumerTests
     }
 
     [Test]
+    public async Task Start_cancelled_during_native_creation_stops_the_new_consumer()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var stream = await TestStream.CreateAsync(partitions: 0, deadline.Token);
+        using var starting = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var received = Channel.CreateUnbounded<string>();
+        stream.Consume((delivery, _) =>
+        {
+            received.Writer.TryWrite(Text(delivery));
+            return new(Disposition.Complete);
+        }, options => options.ConfigureConsumer = config =>
+        {
+            config.StatusChanged += status =>
+            {
+                // The client reports Open before Create returns.
+                if (status.To == ReliableEntityStatus.Open)
+                {
+                    starting.Cancel();
+                }
+            };
+            return config;
+        });
+        await stream.Transport.InitializeAsync(deadline.Token);
+        await Assert.That(async () => await stream.Transport.StartConsumersAsync(starting.Token)).Throws<OperationCanceledException>();
+        var consumer = stream.Transport.Consumers[0];
+        await Assert.That(consumer.IsRunning).IsFalse();
+        await consumer.NativeClose.WaitAsync(deadline.Token);
+
+        await stream.SendAsync("0", deadline.Token);
+        await Assert.That(received.Reader.Count).IsEqualTo(0);
+        await stream.Transport.StartConsumersAsync(deadline.Token);
+        await Assert.That(await received.Reader.ReadAsync(deadline.Token)).IsEqualTo("0");
+        await stream.Transport.StopConsumersAsync(deadline.Token);
+        await Assert.That(received.Reader.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Cancelled_start_cancels_handlers_of_consumers_that_already_started()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var stream = await TestStream.CreateAsync(partitions: 0, deadline.Token);
+        using var starting = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Ends the handler if the start never cancels it, so a regression fails instead of blocking disposal.
+        using var fallback = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        stream.Consume(async (_, token) =>
+        {
+            running.TrySetResult();
+            using var ended = CancellationTokenSource.CreateLinkedTokenSource(token, fallback.Token);
+            await Task.Delay(Timeout.InfiniteTimeSpan, ended.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancelled.TrySetResult(token.IsCancellationRequested);
+
+            return Disposition.Complete;
+        });
+        stream.Consume((_, _) => new(Disposition.Complete), options =>
+        {
+            options.Reference = "second";
+            options.ConfigureConsumer = config =>
+            {
+                // The callback is synchronous, so it holds the second start until the first consumer's handler runs.
+                running.Task.Wait(deadline.Token);
+                starting.Cancel();
+                return config;
+            };
+        });
+        await stream.Transport.InitializeAsync(deadline.Token);
+        await stream.SendAsync("0", deadline.Token);
+        await Assert.That(async () => await stream.Transport.StartConsumersAsync(starting.Token).WaitAsync(deadline.Token)).Throws<OperationCanceledException>();
+        await Assert.That(await cancelled.Task.WaitAsync(deadline.Token)).IsTrue();
+        await Assert.That(stream.Transport.Consumers.Any(consumer => consumer.IsRunning)).IsFalse();
+    }
+
+    [Test]
     public async Task Completed_offsets_are_stored_while_the_consumer_runs()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));

@@ -397,10 +397,14 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
                     await consumer.StartAsync(system, await RabbitMqStreamEndpoint.ResolveAsync(system, consumer.Source).ConfigureAwait(false), token).ConfigureAwait(false);
                 }
             }
+
+            // The last native creation can outlast the cancellation, and a host stop may already have given up on this start.
+            token.ThrowIfCancellationRequested();
         }
         catch
         {
-            await StopConsumersCoreAsync(CancellationToken.None).ConfigureAwait(false);
+            // A cancelled start also cancels its handlers. Draining them without a deadline could block shutdown.
+            await StopConsumersCoreAsync(token).ConfigureAwait(false);
             throw;
         }
     }

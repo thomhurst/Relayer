@@ -159,6 +159,8 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
         var config = CreateConfiguration(source);
         token.ThrowIfCancellationRequested();
         _startedAt = clock.GetUtcNow();
+        // Creation takes no token and can deliver messages before it returns. Refuse them once the start is cancelled.
+        using var refusal = token.UnsafeRegister(static run => ((RabbitMqStreamConsumerRun)run!)._refusing = true, this);
         var native = await RabbitMqStreamEndpoint.CreateDetachedAsync(() => Consumer.Create(config, logging?.CreateLogger<Consumer>())).ConfigureAwait(false);
 
         lock (_closeLock)
@@ -166,7 +168,7 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
             _native = native;
         }
 
-        // A callback can fail before Create returns the consumer to close.
+        // A callback can fail, or the start can be cancelled, before Create returns the consumer to close.
         if (_refusing)
         {
             _ = CloseNative();
