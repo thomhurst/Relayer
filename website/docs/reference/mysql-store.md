@@ -590,6 +590,9 @@ Each call reads 1–1000 rows (default 20). Redrive and purge always start at th
 the rows read, not the matches. A filtered redrive cannot reach a row beyond the first 1000: redrive or purge the
 earlier rows first. A purge has no filter, so inspect that prefix before you call it.
 
+To manage dead rows over HTTP, map the [shared management endpoints](../transports/service-bus.md#outbox-dead-letters-over-http).
+An HTTP request reads at most 100 rows.
+
 Redrive and purge run in one transaction. A filter exception or database error rolls back the whole batch.
 They skip rows that another transaction has locked, so concurrent calls never process a row twice. Peek reads
 the last committed rows and does not wait for locks. Calls inside an ambient `TransactionScope` are rejected.

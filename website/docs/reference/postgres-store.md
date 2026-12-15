@@ -215,6 +215,9 @@ a row beyond that prefix. Drain earlier rows with unfiltered redrive, or explici
 purge, before reaching deeper rows. Neither operation is an inspection-only way to advance the prefix.
 Concurrent management calls skip locked dead rows. Filter errors and database failures roll back the entire batch.
 
+To manage dead rows over HTTP, map the [shared management endpoints](../transports/service-bus.md#outbox-dead-letters-over-http).
+An HTTP request reads at most 100 rows.
+
 An ordered dead row must still have its original parked row. A missing or changed barrier indicates
 inconsistent durable state; redrive fails with the row ID and rolls back every change in that batch.
 It never invents a new sequence or silently skips the inconsistency. Restore the original durable row
