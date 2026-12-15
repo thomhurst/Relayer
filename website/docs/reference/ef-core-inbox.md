@@ -193,6 +193,9 @@ The inbox is automatic when the context has the [MySQL outbox](ef-core-outbox.md
 - With an explicit isolation level and no retrying execution strategy, Relayer retries deadlocks (error 1213) up to
   three times per handling attempt. Without either, a deadlock goes to normal failure handling.
 - A deadlock rolls back the complete transaction, including the inbox row. Do not catch it in the handler and continue.
+  If the handler sent messages through the outbox, or the deadlock was in `SaveChanges` on a context with the outbox, the
+  delivery fails. Otherwise Relayer does not detect it ([#2253](https://github.com/thomhurst/Relayer/issues/2253)): the
+  message is acknowledged without its work.
 - A concurrent duplicate waits for the first delivery and then skips the handler. If the first delivery rolls back, one
   waiting duplicate runs the handler. InnoDB can end other waiting duplicates with a deadlock, so enable retries.
 - Handlers for different messages can run at the same time. There is one exception: when a duplicate runs after the

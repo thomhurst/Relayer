@@ -119,6 +119,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 | [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
+| [D110](#d110-mysql-outbox-writes-require-a-live-transaction) | MySQL outbox writes require a live transaction | Accepted |
 
 ---
 
@@ -2525,3 +2526,19 @@ Extends [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-tran
 **Alternatives rejected.** A new inbox column for an attempt ID needs a schema upgrade on deployed databases. A default of Read Committed does not avoid the gap lock described below.
 
 **Consequences.** The schema does not change. When a delivery rolls back while a duplicate waits, InnoDB gives the duplicate a gap lock, at Read Committed as well as at Repeatable Read. Inserts of neighbouring inbox rows then wait until that duplicate's handler ends, and several waiting duplicates can deadlock. The ADO.NET consumer has the same behavior. Deliveries of different messages do not wait for each other otherwise.
+
+## D110. MySQL outbox writes require a live transaction
+
+Applies the rule of [D106](#d106-postgresql-consumers-reuse-the-adonet-outbox-transaction-and-reject-discarded-commits) to MySQL (#2253).
+
+**Context.** InnoDB rolls back the complete transaction on a deadlock. Code can catch error 1213 and continue. Later statements then commit on their own, and `COMMIT` succeeds with nothing to commit. Relayer stored the outgoing messages of such a unit without its business work or inbox row, and acknowledged the delivery.
+
+MySqlConnector 3.0.0 has no public transaction state. It discards the server's in-transaction flag ([mysql-net/MySqlConnector#472](https://github.com/mysql-net/MySqlConnector/issues/472)), and a MySQL error response does not carry that flag. `CommitAsync` sends a fixed `commit`, so nothing can travel with it.
+
+**Decision.** The outbox insert batch starts with `SAVEPOINT relayer_commit; RELEASE SAVEPOINT relayer_commit`. Outside a transaction MySQL ignores `SAVEPOINT` and rejects `RELEASE` with error 1305. The server then skips the rest of the batch, and Relayer reports that the unit must be retried. The ADO.NET and EF Core packages share this batch, so the check covers both consumers and transactions that the application begins.
+
+**Cost.** No additional round trip. Each transaction that stores messages sends two short statements in the existing batch, and each scope that sends allocates one command object. Transactions without messages are unchanged.
+
+**Alternatives rejected.** A savepoint at the start of the transaction needs its own round trip when the inbox is off. Tracking failed commands misses errors raised while reading results, and commands that do not pass through Relayer.
+
+**Consequences.** A unit that stores no messages still has the defect, except after a failed `SaveChanges` on a context with the outbox. The same check there needs one more round trip per transaction, which is a performance trade-off for the maintainer; #2253 tracks it. The check cannot detect a deadlock in a session with `autocommit=0`, because MySQL then starts a new transaction implicitly.

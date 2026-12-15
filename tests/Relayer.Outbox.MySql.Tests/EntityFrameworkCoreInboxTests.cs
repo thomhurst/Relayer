@@ -149,6 +149,25 @@ public class EntityFrameworkCoreInboxTests : InboxContractTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task Swallowed_deadlock_fails_a_delivery_that_sends_messages(bool nativeRetries)
+    {
+        await using var database = await StartAsync();
+        await using var consumer = new Consumer(database, retries: nativeRetries);
+        consumer.AfterSave = context => new(Deadlock.EndTransactionAsync(database.Source,
+            sql => context.Services.GetRequiredService<OrdersContext>().Database.ExecuteSqlRawAsync(sql)));
+        var id = Guid.CreateVersion7();
+        await Assert.That(async () => await consumer.DeliverAsync(id)).Throws<InvalidOperationException>()
+            .WithMessageContaining("retry the complete unit");
+        await Assert.That(consumer.Invocations).IsEqualTo(1);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(0, 0, 0));
+        consumer.AfterSave = null;
+        await consumer.DeliverAsync(id);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, 1));
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task Serializable_deadlock_replays_the_losing_handler_in_a_fresh_scope(bool nativeRetries)
     {
         await using var database = await StartAsync();
