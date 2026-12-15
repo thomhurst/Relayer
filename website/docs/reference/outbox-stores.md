@@ -11,7 +11,7 @@ and [EF Core transaction enlistment for PostgreSQL, SQL Server and MySQL](ef-cor
 Both support ADO.NET/Dapper enlistment, atomic consumer inbox, commit-triggered unordered dispatch,
 ordered dispatch with database-sequenced lanes and fenced leases, leased recovery, poison-row handling
 and bounded dead/inbox retention. Their provider pages describe explicit schema upgrades and integration
-boundaries. [SQL Server](ef-core-outbox.md#sql-server) and [MySQL](ef-core-outbox.md#mysql) also support EF Core writers.
+boundaries. [SQL Server](ef-core-outbox.md#sql-server) and [MySQL](ef-core-outbox.md#mysql) also support EF Core writers and consumers.
 [Unordered PostgreSQL direct dispatch](direct-dispatch.md) is available after commit for both EF Core
 and ADO.NET/Dapper writers configured with a dispatch-store name.
 [Ordered PostgreSQL dispatch and lane leases](ordered-dispatch.md) are implemented separately.
@@ -25,7 +25,7 @@ consumers is implemented separately from the read/claim store contract.
 | --- | --- | --- | --- | --- |
 | PostgreSQL | Implemented | Implemented | Implemented | Implemented |
 | SQL Server | Implemented | Implemented | Implemented | Implemented |
-| MySQL | Implemented | Planned | Implemented | Implemented |
+| MySQL | Implemented | Implemented | Implemented | Implemented |
 
 PostgreSQL EF integration uses `Relayer.Outbox.PostgreSql.EntityFrameworkCore` and the native Npgsql EF
 provider. SQL Server EF integration uses `Relayer.Outbox.SqlServer.EntityFrameworkCore` and

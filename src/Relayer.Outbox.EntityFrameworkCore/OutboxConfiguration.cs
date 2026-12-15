@@ -76,11 +76,11 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
     // Names the worker registration that a rejected scheduled send needs.
     internal abstract string GetSchedulingGuidance(bool ordered);
 
-    internal abstract void ValidateProvider(string? providerName);
+    internal abstract void ValidateProvider(DbContext context);
 
     internal virtual void ValidateWriter(DbContext context)
     {
-        ValidateProvider(context.Database.ProviderName);
+        ValidateProvider(context);
     }
 
     internal abstract void ValidateProvider(IDbContextOptions options);
@@ -125,7 +125,7 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
     internal static EntityFrameworkCoreConsumerSettings ValidateConsumer(DbContext context, bool inbox,
         OutboxConfiguration fallback, bool explicitOptions, bool requireOutbox)
     {
-        fallback.ValidateProvider(context.Database.ProviderName);
+        fallback.ValidateProvider(context);
         var nativeOptions = context.GetService<IDbContextOptions>();
         ValidatePooling(nativeOptions);
         var outbox = fallback.FindConfiguration(nativeOptions);

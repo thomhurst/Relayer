@@ -118,6 +118,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D106](#d106-postgresql-consumers-reuse-the-adonet-outbox-transaction-and-reject-discarded-commits) | PostgreSQL consumers reuse the ADO.NET outbox transaction and reject discarded commits | Accepted |
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
+| [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
 
 ---
 
@@ -2506,4 +2507,21 @@ The package follows D100. It writes with the MySQL outbox's existing `MySqlBatch
 
 **Alternative rejected.** A dependency on the Microting provider would permit the driver check at configuration, but would tie every application and Relayer release to one fork.
 
-**Consequences.** When the context has a connection string, the driver is known only after the provider creates the connection. A wrong driver therefore fails when the context first enlists, saves or begins a transaction, not when its options are built. The EF Core consumer inbox and sagas for MySQL are separate work.
+**Consequences.** When the context has a connection string, the driver is known only after the provider creates the connection. A wrong driver therefore fails when the context first enlists, saves or begins a transaction, not when its options are built. D109 adds the EF Core consumer inbox. Sagas for MySQL are separate work.
+
+## D109. MySQL EF Core consumers reuse the shared consumer transaction
+
+Extends [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) to MySQL (#2243).
+
+**Context.** The neutral package owns the consumer transaction, settlement and execution-strategy replay (D76). The MySQL outbox already has an inbox table and an `INSERT IGNORE` statement that waits for a competing delivery. As on SQL Server, the retrying strategy needs to know whether an attempt with a lost commit response was committed. MySQL does not store the writing transaction with a row, and it has no `RETURNING` clause.
+
+**Decision.** `MySqlEntityFrameworkCore<TContext>` composes the shared consumer transaction. The ADO.NET and EF Core consumers share the insert statement and the consumer name rules.
+
+- **Driver check.** Startup checks the context's connection type, as D108 does, not the provider's name.
+- **Commit verification.** With a retrying strategy, the insert writes an explicit `processed_at`: the server time plus a random offset of up to 16 seconds in microsecond steps. The same command reads the value back. Verification looks for that exact value on a new connection. Both reads use `FOR SHARE`: the first does not start the handler's snapshot early, and the second waits for a commit that is still in progress.
+- **Isolation.** The default is InnoDB's Repeatable Read. MySqlConnector sets the level for every transaction, so a pooled connection does not keep another consumer's level.
+- **Conflict replay.** An explicit isolation level without a retrying strategy retries error 1213, with D51's budget. An application's retrying strategy stays authoritative.
+
+**Alternatives rejected.** A new inbox column for an attempt ID needs a schema upgrade on deployed databases. A default of Read Committed does not avoid the gap lock described below.
+
+**Consequences.** The schema does not change. When a delivery rolls back while a duplicate waits, InnoDB gives the duplicate a gap lock, at Read Committed as well as at Repeatable Read. Inserts of neighbouring inbox rows then wait until that duplicate's handler ends, and several waiting duplicates can deadlock. The ADO.NET consumer has the same behavior. Deliveries of different messages do not wait for each other otherwise.

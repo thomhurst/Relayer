@@ -28,8 +28,7 @@ internal sealed class MySqlInboxPools : IDisposable
 internal sealed class MySqlInboxPool(MySqlOutboxOptions options) : IDisposable
 {
     private readonly Segment _items = new();
-    // Validated inputs and exact affected counts make IGNORE independent of CLIENT_FOUND_ROWS.
-    private readonly string _sql = $"INSERT IGNORE INTO {MySqlOutboxSchema.InboxTable(options)} (consumer, message_id) VALUES (@consumer, @id)";
+    private readonly string _sql = MySqlInbox.InsertSql(options);
 
     internal Scratch Rent()
     {

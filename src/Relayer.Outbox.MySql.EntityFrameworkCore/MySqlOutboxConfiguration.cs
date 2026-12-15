@@ -83,6 +83,7 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
         internal readonly string Prefix;
         internal readonly string Table;
         internal readonly string Insert;
+        internal readonly MySqlInbox Inbox;
 
         internal Sql(string prefix)
         {
@@ -90,6 +91,7 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
             var store = new MySqlOutboxOptions { TablePrefix = prefix };
             Table = MySqlOutboxSchema.Table(store);
             Insert = MySqlOutboxBatch.CreateInsertSql(Table);
+            Inbox = new(store);
         }
     }
 
@@ -110,7 +112,7 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
         return _scheduling!.GetCapabilities("", _sql.Prefix, Lanes, writer as MySqlConnection ?? throw UnsupportedConnection(null, writer));
     }
 
-    internal override void ValidateWriter(DbContext context)
+    internal override void ValidateProvider(DbContext context)
     {
         // Several EF Core providers use MySqlConnector, so check the connection rather than the provider's name.
         var connection = context.Database.IsRelational() ? context.Database.GetDbConnection() : null;
@@ -125,7 +127,7 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
     {
         var relational = options.Extensions.OfType<RelationalOptionsExtension>().FirstOrDefault();
 
-        // A connection string does not identify the driver. ValidateWriter checks the connection on first use.
+        // A connection string does not identify the driver. The DbContext overload checks the connection on first use.
         if (relational is not { Connection: null or MySqlConnection })
         {
             throw UnsupportedConnection(null, relational?.Connection);
@@ -173,31 +175,22 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
         _dispatcher?.Committed(rows, count);
     }
 
-    // No MySQL registration reaches the members below: this package has no EF Core consumer inbox.
-    internal override void ValidateProvider(string? providerName)
-    {
-        throw ConsumerUnsupported();
-    }
-
     internal override IExecutionStrategy CreateConflictStrategy(DbContext context)
     {
-        throw ConsumerUnsupported();
+        return new MySqlConflictExecutionStrategy(context);
     }
 
     internal override ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
         DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken)
     {
-        throw ConsumerUnsupported();
+        ValidateTransaction(transaction);
+        return _sql.Inbox.TryInsertAsync(commands, (MySqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
     }
 
-    internal override ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
+    internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
         ulong marker, CancellationToken cancellationToken)
     {
-        throw ConsumerUnsupported();
-    }
-
-    private static NotSupportedException ConsumerUnsupported()
-    {
-        return new("Relayer has no EF Core consumer inbox for MySQL. Use the MySQL ADO.NET consumer transaction from Relayer.Outbox.MySql.");
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await _sql.Inbox.IsCommittedAsync((MySqlConnection)connection, consumer, id, marker, cancellationToken).ConfigureAwait(false);
     }
 }

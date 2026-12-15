@@ -118,11 +118,16 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         }
     }
 
-    internal override void ValidateProvider(string? providerName)
+    internal override void ValidateProvider(DbContext context)
+    {
+        ValidateProvider(context.Database.ProviderName);
+    }
+
+    private static void ValidateProvider(string? providerName)
     {
         if (providerName != "Npgsql.EntityFrameworkCore.PostgreSQL")
         {
-            throw new InvalidOperationException($"Relayer.Outbox.PostgreSql.EntityFrameworkCore requires the Npgsql.EntityFrameworkCore.PostgreSQL provider; configured provider: '{providerName ?? "none"}'. Configure UseNpgsql on this DbContext. For a SQL Server outbox, use Relayer.Outbox.SqlServer.EntityFrameworkCore. MySQL EF Core integration is planned; use its ADO.NET integration instead.");
+            throw new InvalidOperationException($"Relayer.Outbox.PostgreSql.EntityFrameworkCore requires the Npgsql.EntityFrameworkCore.PostgreSQL provider; configured provider: '{providerName ?? "none"}'. Configure UseNpgsql on this DbContext. For SQL Server, use Relayer.Outbox.SqlServer.EntityFrameworkCore. For MySQL, use Relayer.Outbox.MySql.EntityFrameworkCore.");
         }
     }
 

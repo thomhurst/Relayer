@@ -113,11 +113,16 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
         return _scheduling!.GetCapabilities(_schema, _sql.Prefix, Lanes, connection);
     }
 
-    internal override void ValidateProvider(string? providerName)
+    internal override void ValidateProvider(DbContext context)
+    {
+        ValidateProvider(context.Database.ProviderName);
+    }
+
+    private static void ValidateProvider(string? providerName)
     {
         if (providerName != ProviderName)
         {
-            throw new InvalidOperationException($"Relayer.Outbox.SqlServer.EntityFrameworkCore requires the {ProviderName} provider; configured provider: '{providerName ?? "none"}'. Configure UseSqlServer on this DbContext. For PostgreSQL, use Relayer.Outbox.PostgreSql.EntityFrameworkCore.");
+            throw new InvalidOperationException($"Relayer.Outbox.SqlServer.EntityFrameworkCore requires the {ProviderName} provider; configured provider: '{providerName ?? "none"}'. Configure UseSqlServer on this DbContext. For PostgreSQL, use Relayer.Outbox.PostgreSql.EntityFrameworkCore. For MySQL, use Relayer.Outbox.MySql.EntityFrameworkCore.");
         }
     }
 

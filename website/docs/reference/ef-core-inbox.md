@@ -1,6 +1,6 @@
 ---
 title: EF Core consumer inbox
-description: "Deduplicate deliveries and commit handler changes and outgoing messages in one PostgreSQL or SQL Server transaction."
+description: "Deduplicate deliveries and commit handler changes and outgoing messages in one PostgreSQL, SQL Server or MySQL transaction."
 ---
 
 `Relayer.Outbox.PostgreSql.EntityFrameworkCore` supplies a database boundary for single-message consumers using
@@ -9,8 +9,9 @@ the Npgsql EF Core provider. Each handling attempt owns one transaction. An inbo
 outbox rows commit together after the handler and all inner middleware finish. Native settlement
 still runs through the consume pipeline after commit and asynchronous scope disposal.
 
-`Relayer.Outbox.SqlServer.EntityFrameworkCore` supplies the same boundary for the SQL Server provider. The examples
-on this page use PostgreSQL. See [SQL Server](#sql-server) for the registration and the differences.
+`Relayer.Outbox.SqlServer.EntityFrameworkCore` supplies the same boundary for the SQL Server provider, and
+`Relayer.Outbox.MySql.EntityFrameworkCore` supplies it for providers that use MySqlConnector. The examples on this page
+use PostgreSQL. See [SQL Server](#sql-server) and [MySQL](#mysql) for the registrations and the differences.
 
 Create the [PostgreSQL schema](postgres-schema.md) first. Register an ordinary scoped DbContext and
 the [EF Core outbox](ef-core-outbox.md), using the same scoped provider as the handler's `ISender`.
@@ -146,6 +147,61 @@ pass `inbox: true`. The handler, redelivery, failure and retry rules on this pag
 - [SQL Server maintenance](sqlserver-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
 - [Sagas](../guides/sagas.md#sql-server) use this boundary through `SqlServerSaga`. The [trimming and Native AOT restriction](sqlserver-store.md) of the
   SQL Server packages applies.
+
+## MySQL
+
+Create the [MySQL schema](mysql-store.md#deployment-and-registration), register the context with an
+[EF Core provider that uses MySqlConnector](ef-core-outbox.md#mysql), and call `MySqlEntityFrameworkCore<TContext>`
+instead of `EntityFrameworkCore<TContext>`:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using MySqlConnector;
+using Relayer;
+using Relayer.Kafka;
+using Relayer.Outbox.EntityFrameworkCore;
+
+// The EF Core provider requires Allow User Variables on a data source.
+await using var dataSource = new MySqlDataSource(
+    "Server=localhost;Database=orders;User ID=app;Password=...;Allow User Variables=true");
+var serverVersion = new MySqlServerVersion(new Version(8, 4, 0));
+
+services.AddDbContext<OrdersDbContext>(options =>
+    options.UseMySql(dataSource, serverVersion, native => native.EnableRetryOnFailure()));
+services.AddRelayer(relayer =>
+{
+    relayer.AddMessageTypesFromThisAssembly();
+    relayer.UseMySqlOutbox<OrdersDbContext>(dataSource);
+    relayer.Kafka("events", kafka =>
+    {
+        kafka.Options.Configure(o => o.BootstrapServers.Add("localhost:9092"));
+        kafka.Consume("orders", consumer =>
+        {
+            consumer.Options.Group = "billing";
+            consumer.MySqlEntityFrameworkCore<OrdersDbContext>("orders.billing");
+            consumer.Handler<OrderPlacedHandler>();
+        });
+    });
+});
+```
+
+The inbox is automatic when the context has the [MySQL outbox](ef-core-outbox.md#mysql). Without an outbox, pass
+`inbox: true`. The handler, redelivery, failure and retry rules on this page apply, with these differences:
+
+- The consumer name has at most 768 UTF-8 bytes. Case and trailing spaces matter.
+- The transaction uses Repeatable Read, the InnoDB default, unless you pass `isolationLevel`.
+- With an explicit isolation level and no retrying execution strategy, Relayer retries deadlocks (error 1213) up to
+  three times per handling attempt. Without either, a deadlock goes to normal failure handling.
+- A deadlock rolls back the complete transaction, including the inbox row. Do not catch it in the handler and continue.
+- A concurrent duplicate waits for the first delivery and then skips the handler. If the first delivery rolls back, one
+  waiting duplicate runs the handler. InnoDB can end other waiting duplicates with a deadlock, so enable retries.
+- Handlers for different messages can run at the same time. There is one exception: when a duplicate runs after the
+  first delivery rolled back, InnoDB keeps a gap lock until that handler ends. New inbox rows next to it wait.
+- With `EnableRetryOnFailure`, Relayer verifies an unknown commit by the timestamp of this attempt's inbox row. For
+  these consumers, `processed_at` can be up to 16 seconds later than the server time, which keeps the value distinct
+  for each attempt. The database user needs `SELECT` on the inbox table.
+- [MySQL maintenance](mysql-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
+- Sagas do not support MySQL.
 
 ## Redelivery and failure
 
