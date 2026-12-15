@@ -191,7 +191,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
         while (!poll.IsCancellationRequested)
         {
-            ReceiveMessageResponse response;
+            ReceiveMessageResponse? response = null;
             var receive = poll;
             var probe = false;
 
@@ -246,7 +246,9 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             }
             finally
             {
-                if (probe)
+                // Keep the reservation until a received message reaches the circuit. Otherwise another worker could poll
+                // for a second message, which the circuit rejects after it has used one of its receives.
+                if (probe && response?.Messages is not { Count: > 0 })
                 {
                     Volatile.Write(ref _probePolling, 0);
                 }
@@ -312,6 +314,11 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 }
 
                 delivery.Clear();
+
+                if (probe)
+                {
+                    Volatile.Write(ref _probePolling, 0);
+                }
             }
         }
     }

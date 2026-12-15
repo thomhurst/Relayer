@@ -8,6 +8,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Relayer.AmazonSqs;
 using Relayer.HealthChecks;
+using Relayer.Pipeline;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -64,6 +65,56 @@ public sealed class SqsCircuitTests
         await Assert.That(client.Deletes).IsEqualTo(1);
         await Assert.That(client.Sends).IsEqualTo(0);
         await host.StopAsync(token);
+    }
+
+    [Test]
+    public async Task Only_the_probe_worker_polls_until_its_message_reaches_the_circuit()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        using var client = new SqsReceiveTests.ReceiveClient();
+        using var host = Host(client, new(), new());
+        var pipeline = new ConsumePipelineBuilder(host.Services.GetRequiredService<IServiceScopeFactory>(),
+                host.Services.GetRequiredService<MessageTypeRegistry>(), host.Services.GetMessageSerializer("sqs"),
+                static (_, _, _) => default)
+            .Handler(host.Services.GetRequiredService<HandlerRegistry>().Descriptors.Single())
+            .Build();
+        var telemetry = host.Services.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+        {
+            System = "aws_sqs",
+            Destination = "orders"
+        });
+        var received = Channel.CreateUnbounded<TaskCompletionSource>();
+        var clock = new ConsumerCircuitTests.Clock();
+        await using var consumer = new SqsConsumer(SqsReceiveTests.Declaration(2), client, "url", async (_, abort) =>
+        {
+            // Continuations run inline, so completing a delivery runs its worker up to its next poll or wait.
+            var release = new TaskCompletionSource();
+            using var registration = abort.Register(() => release.TrySetCanceled());
+            received.Writer.TryWrite(release);
+            await release.Task;
+        }, clock);
+        consumer.ConfigureCircuit(s_firstFailureOpens, pipeline, telemetry);
+        await consumer.StartAsync(token);
+        await client.Deliveries.Writer.WriteAsync(Message(1), token);
+        var busy = await received.Reader.ReadAsync(token);
+        await Assert.That(client.Polls).IsEqualTo(2);
+
+        pipeline.CircuitChanged!(pipeline.Circuit!.Complete(false, true));
+        clock.Recovery.Fire();
+        await WaitAsync(() => client.Polls == 3, token);
+        await client.Deliveries.Writer.WriteAsync(Message(2), token);
+        var probe = await received.Reader.ReadAsync(token);
+
+        // The probe message has not entered the circuit yet, so the other worker must wait.
+        busy.SetResult();
+        await Assert.That(client.Polls).IsEqualTo(3);
+
+        // The message never entered the circuit, so the next poll is another probe.
+        probe.SetResult();
+        await WaitAsync(() => client.Polls == 4, token);
+        await consumer.StopAsync(token);
+        await Assert.That(client.Polls).IsEqualTo(4);
     }
 
     [Test]
