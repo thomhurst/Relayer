@@ -504,6 +504,49 @@ with finer timer precision receives the exact remaining wait.
 MySQL Event Scheduler executes scheduled SQL but cannot call application transports. It is
 neither enabled nor required; recovery uses bounded application passes.
 
+## Find a missing message
+
+Use `MySqlMessageLookup.FindAsync` to see what the database knows about one message ID. It changes no rows and does not
+read message bodies.
+
+```csharp
+using Relayer.Outbox.MySql;
+
+var lookup = new MySqlMessageLookup(dataSource, options);
+var location = await lookup.FindAsync(messageId, cancellationToken);
+Console.WriteLine(location.State);
+
+foreach (var receipt in location.InboxReceipts)
+{
+    Console.WriteLine($"{receipt.Consumer}: {receipt.ProcessedAt:O}");
+}
+```
+
+The [`dotnet relayer` tool](postgres-schema.md#print-sql) runs the same lookup:
+
+```bash
+export RELAYER_MYSQL_CONNECTION_STRING='Server=localhost;Database=app;User ID=app;Password=...'
+dotnet relayer message locate --provider mysql --id 01900000-0000-7000-8000-000000000001 --prefix orders_
+```
+
+The result contains the state, destination, due time, claim, attempts, last error, failure time, lane details and
+inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead` or `not present`. These have the same
+meaning as in the [PostgreSQL lookup](postgres-store.md#find-a-missing-message), which also explains how to look up one
+destination of a message that was sent to several.
+
+`not present` means that the message was never committed or was already sent. Only PostgreSQL can keep a history of sent
+messages, so the tool rejects `--sent-history` here. Receipts are returned even when the outbox row is gone, until
+[inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
+with the consumer name.
+
+The lookup reads one consistent snapshot in a read-only transaction. It never waits for a worker, and a message that
+moves between the `outbox` and `dead` tables during the lookup is always found. The tool rejects `--schema`: select the
+database in the connection string.
+
+The database user needs `SELECT` on the `outbox`, `dead`, `leases` and `inbox` tables. Calls inside an ambient
+`TransactionScope` are rejected. Results include destinations, consumer names, claim tokens and error text, so authorize
+access before you expose them.
+
 ## Inspect, redrive and purge dead rows
 
 A row that exhausts `MaxDispatchAttempts` is copied to the `dead` table with its error, attempt count and

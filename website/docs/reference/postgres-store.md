@@ -251,7 +251,8 @@ foreach (var receipt in location.InboxReceipts)
     Console.WriteLine($"{receipt.Consumer}: {receipt.ProcessedAt:O}");
 ```
 
-The `dotnet-relayer` tool provides the same lookup. Pass the row ID or CloudEvents UUID to `--id`.
+The `dotnet-relayer` tool provides the same lookup. PostgreSQL is its default `--provider`; for the others, see
+[SQL Server](sqlserver-store.md#find-a-missing-message) and [MySQL](mysql-store.md#find-a-missing-message). Pass the row ID or CloudEvents UUID to `--id`.
 
 ```bash
 export RELAYER_POSTGRES_CONNECTION_STRING='Host=localhost;Database=app;Username=app;Password=...'

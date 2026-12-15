@@ -521,6 +521,55 @@ await upgrade.ExecuteNonQueryAsync();
 await transaction.CommitAsync();
 ```
 
+## Find a missing message
+
+Use `SqlServerMessageLookup.FindAsync` to see what the database knows about one message ID. It changes no rows and does
+not read message bodies.
+
+```csharp
+using Relayer.Outbox.SqlServer;
+
+var lookup = new SqlServerMessageLookup(connectionString, options);
+var location = await lookup.FindAsync(messageId, cancellationToken);
+Console.WriteLine(location.State);
+
+foreach (var receipt in location.InboxReceipts)
+{
+    Console.WriteLine($"{receipt.Consumer}: {receipt.ProcessedAt:O}");
+}
+```
+
+The [`dotnet relayer` tool](postgres-schema.md#print-sql) runs the same lookup:
+
+```bash
+export RELAYER_SQLSERVER_CONNECTION_STRING='Server=localhost;Database=app;User ID=app;Password=...'
+dotnet relayer message locate --provider sqlserver --id 01900000-0000-7000-8000-000000000001 --schema messaging --prefix orders_
+```
+
+The result contains the state, destination, due time, claim, attempts, last error, failure time, lane details and
+inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead` or `not present`. These have the same
+meaning as in the [PostgreSQL lookup](postgres-store.md#find-a-missing-message), which also explains how to look up one
+destination of a message that was sent to several.
+
+`not present` means that the message was never committed or was already sent. Only PostgreSQL can keep a history of sent
+messages, so the tool rejects `--sent-history` here. Receipts are returned even when the outbox row is gone, until
+[inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
+with the consumer name.
+
+A message that moves between the outbox and dead tables during the lookup is always found. How the lookup reads depends
+on the database:
+
+- **Snapshot isolation allowed:** it reads one snapshot and never waits for a worker. Lane details show the last
+  committed lease. To allow it, run `ALTER DATABASE [app] SET ALLOW_SNAPSHOT_ISOLATION ON`. It is already on in Azure SQL
+  Database.
+- **Snapshot isolation not allowed:** it takes brief shared locks. If an ordered worker is sending the requested message,
+  the lookup waits for that send, up to the connection string's `Command Timeout`. Sends of other messages do not delay it. Lane
+  details can include a lease that its worker has not committed yet.
+
+The database principal needs `SELECT` on the outbox, dead, `ordered_leases` and inbox tables. Calls inside an ambient
+`TransactionScope` are rejected. Results include destinations, consumer names, claim tokens and error text, so authorize
+access before you expose them.
+
 ## Inspect, redrive and purge dead rows
 
 A row that exhausts `MaxDispatchAttempts` is copied to `outbox_dead` with its error, attempt count and

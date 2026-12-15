@@ -4,8 +4,13 @@ using Microsoft.Data.SqlClient;
 
 namespace Relayer.Outbox.SqlServer.Tests;
 
-internal sealed class StoreData(SqlServerFixture database, SqlServerOutboxOptions? options = null)
+internal sealed class StoreData(string connectionString, SqlServerOutboxOptions? options = null)
 {
+    internal StoreData(SqlServerFixture database, SqlServerOutboxOptions? options = null)
+        : this(database.ConnectionString, options)
+    {
+    }
+
     // A fixed base plus TUnit's integer isolation ID stays SQL-safe and leaves room for schema suffixes.
     internal SqlServerOutboxOptions Options
     {
@@ -19,7 +24,7 @@ internal sealed class StoreData(SqlServerFixture database, SqlServerOutboxOption
 
     internal SqlServerOutboxStore Store()
     {
-        return new(database.ConnectionString, Options);
+        return new(connectionString, Options);
     }
 
     internal async Task Create()
@@ -29,7 +34,7 @@ internal sealed class StoreData(SqlServerFixture database, SqlServerOutboxOption
 
     internal async Task Execute(string sql)
     {
-        await using var connection = new SqlConnection(database.ConnectionString);
+        await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new SqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync();
@@ -56,7 +61,7 @@ internal sealed class StoreData(SqlServerFixture database, SqlServerOutboxOption
             WriteHeader(writer, "empty", []);
         }
 
-        await using var connection = new SqlConnection(database.ConnectionString);
+        await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new SqlCommand($"""
             INSERT INTO {Table} (id, lane, transport, message_type, destination, body, headers, ordering_key,

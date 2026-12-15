@@ -16,5 +16,7 @@
     <ProjectReference Include="../Relayer.AzureServiceBus/Relayer.AzureServiceBus.csproj" />
     <ProjectReference Include="../Relayer.AmazonSqs/Relayer.AmazonSqs.csproj" />
     <InternalsVisibleTo Include="Relayer.Outbox.PostgreSql.Tests" />
+    <InternalsVisibleTo Include="Relayer.Outbox.MySql.Tests" />
+    <InternalsVisibleTo Include="Relayer.Outbox.SqlServer.Tests" />
   </ItemGroup>
 </Project>

@@ -105,13 +105,15 @@ need their own idempotency. See the [inbox reference](../reference/ef-core-inbox
 
 ## Recover and inspect pending messages
 
-The outbox workers resume pending sends after a restart. If a message is missing, start with
-[message lookup](../reference/postgres-store.md#find-a-missing-message) to see whether it is pending,
-parked or dead. Fix the underlying failure before
-[redriving the row or releasing its key](../reference/postgres-store.md#poison-rows-and-key-release).
+The outbox workers resume pending sends after a restart. If a message is missing, start with message lookup to see
+whether it is pending, parked or dead. Fix the underlying failure before you redrive the row or release its key.
+Maintenance covers polling, cleanup and retention.
 
-For polling, cleanup and retention, see
-[PostgreSQL maintenance](../reference/postgres-maintenance.md).
+| Database | Find a message | Redrive or purge | Maintenance |
+| --- | --- | --- | --- |
+| PostgreSQL | [Lookup](../reference/postgres-store.md#find-a-missing-message) | [Dead rows](../reference/postgres-store.md#poison-rows-and-key-release) | [Maintenance](../reference/postgres-maintenance.md) |
+| SQL Server | [Lookup](../reference/sqlserver-store.md#find-a-missing-message) | [Dead rows](../reference/sqlserver-store.md#inspect-redrive-and-purge-dead-rows) | [Maintenance](../reference/sqlserver-store.md#recovery-poison-rows-and-retention) |
+| MySQL | [Lookup](../reference/mysql-store.md#find-a-missing-message) | [Dead rows](../reference/mysql-store.md#inspect-redrive-and-purge-dead-rows) | [Maintenance](../reference/mysql-store.md#recovery-poison-rows-and-retention) |
 
 ## Other transaction options
 
