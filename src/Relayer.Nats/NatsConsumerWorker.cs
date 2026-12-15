@@ -10,9 +10,18 @@ using Relayer.Transports;
 namespace Relayer.Nats;
 
 internal sealed partial class NatsConsumerWorker(string stream, string name, NatsJSConsumeOpts settings, int concurrency,
-    MessageTracing tracing, ILogger<NatsConsumerWorker>? logger = null, string? deadLetterSubject = null, string? clientId = null)
+    MessageTracing tracing, ILogger<NatsConsumerWorker>? logger = null, string? deadLetterSubject = null, string? clientId = null,
+    NatsServerEndpoint server = default)
 {
-    private readonly MessageOperationTracing _ack = new(tracing, new() { System = "nats", Destination = stream, Subscription = name, ClientId = clientId }, MessagingOperation.Settle, "ack");
+    private readonly MessageOperationTracing _ack = new(tracing, new()
+    {
+        System = "nats",
+        Destination = stream,
+        Subscription = name,
+        ClientId = clientId,
+        ServerAddress = server.Address,
+        ServerPort = server.Port
+    }, MessagingOperation.Settle, "ack");
     private CancellationTokenSource? _pull;
     private CancellationTokenSource? _processing;
 

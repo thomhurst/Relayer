@@ -203,6 +203,24 @@ which connection or client instance performed an operation. Set the ID through t
 
 Relayer reads the ID once at startup. It is not a metric dimension.
 
+### Broker address
+
+Relayer spans and metrics carry `server.address` and `server.port` when the native client
+exposes its endpoint, so you can separate two brokers or regions that use the same queue, topic
+or subject name:
+
+| Transport | Source of `server.address` and `server.port` |
+|---|---|
+| RabbitMQ | The `ConnectionFactory` host and port. |
+| Azure Service Bus | `ServiceBusClient.FullyQualifiedNamespace`. No port. |
+| Amazon SQS and SNS | The endpoint the AWS client resolves from its region or `ServiceURL`, for example `sqs.eu-west-1.amazonaws.com` and `443`. |
+| NATS JetStream | `NatsOpts.Url` when it names one server. This is the configured endpoint: after a failover, the client can be connected to another server in the same cluster. Omitted when the URL lists several servers. |
+| Google Pub/Sub | Omitted. The API clients you supply do not expose their endpoint. |
+| Kafka | Omitted. The client picks the broker for each record. |
+| In-memory, PostgreSQL local work | Omitted. No external message broker. |
+
+Relayer reads the address once at startup.
+
 ## Delivery and settlement tracing
 
 The [provider-owned tracing source](#tracing-registration-and-primitives) supplies delivery and settlement spans; setting `CreationContextAsParent = false` disables creation-context parenting, and `IncludeBodySize = true` records serialized body sizes.
@@ -321,10 +339,8 @@ also use this timing. Calls made directly on the caller-owned `PublisherApi` byp
 The logical batch span can cover several native calls, so its duration can differ.
 
 Durations carry `messaging.system`, `messaging.operation.name = "send"` and
-`messaging.destination.name`. Service Bus also supplies `server.address` from the native
-client's fully qualified namespace. RabbitMQ supplies `server.address` and `server.port`
-from the `ConnectionFactory`. No other transport supplies either. Kafka does not claim a broker address or port before
-native routing identifies it. Failed calls, including cancellation returned by the native
+`messaging.destination.name`, plus the [broker address](#broker-address) on transports that
+supply it. Failed calls, including cancellation returned by the native
 client, add `error.type = "_OTHER"`; successful calls omit it. Empty batches, validation
 or preparation failures before a native call, and outbox enqueue emit no send duration.
 Outbox dispatch uses the same native timing, without a second measurement in the pipeline.
