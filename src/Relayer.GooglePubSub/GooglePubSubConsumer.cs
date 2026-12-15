@@ -8,6 +8,13 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
 {
     private static readonly Task<SubscriberClient.Reply> s_ack = Task.FromResult(SubscriberClient.Reply.Ack);
     private static readonly Task<SubscriberClient.Reply> s_nack = Task.FromResult(SubscriberClient.Reply.Nack);
+    // Running handlers finish unless the caller's token cancels the stop. The client also limits a stop to this time.
+    // Its default, MaxTotalAckExtension, cancels handlers at once when it is 30 seconds or less.
+    private static readonly SubscriberClient.ShutdownOptions s_drain = new()
+    {
+        Mode = SubscriberClient.ShutdownMode.WaitForProcessing,
+        Timeout = TimeSpan.FromMilliseconds(int.MaxValue),
+    };
     private readonly MessageOperationTracing _ack = new(tracing, new() { System = "gcp_pubsub", Destination = topic, Subscription = subscription }, MessagingOperation.Settle, "ack");
     private readonly MessageOperationTracing _nack = new(tracing, new() { System = "gcp_pubsub", Destination = topic, Subscription = subscription }, MessagingOperation.Settle, "nack");
     private readonly Lock _lifecycle = new();
@@ -210,7 +217,7 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
             // The SDK's StopAsync and DisposeAsync both return the subscriber's shutdown completion.
             if (native is not null && stopDeadline is { } token)
             {
-                await native.StopAsync(new SubscriberClient.ShutdownOptions { Mode = SubscriberClient.ShutdownMode.WaitForProcessing }, token).ConfigureAwait(false);
+                await native.StopAsync(s_drain, token).ConfigureAwait(false);
             }
             else if (native is not null)
             {
