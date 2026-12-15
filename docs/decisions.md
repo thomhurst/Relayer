@@ -111,6 +111,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D99](#d99-kafka-batch-handlers-take-the-batches-dekaf-has-ready) | Kafka batch handlers take the batches Dekaf has ready | Accepted |
 | [D100](#d100-sql-server-ef-core-reuses-the-sql-server-write-path) | SQL Server EF Core reuses the SQL Server write path | Accepted |
 | [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a-prefetch-of-one) | The RabbitMQ circuit cancels the consumer and probes with a prefetch of one | Accepted |
+| [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once) | The SQS circuit stops polling and returns messages at once | Accepted |
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 
 ---
