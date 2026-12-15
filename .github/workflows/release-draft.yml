@@ -1,55 +1,74 @@
 name: Release Draft
 
 # Keeps one draft release up to date with main: its tag is one patch above the latest release
-# (see .github/scripts/release_draft.py), its target is the newest commit, and its notes list the
-# changes since the latest release.
+# (see .github/scripts/release_draft.py), its target is the newest commit whose CI passed, and its
+# notes list the changes since the latest release.
 #
 # To release, edit the draft on GitHub and publish it. Change the draft's tag to override the
 # version (for example v0.3.0 for a minor or v1.0.0 for a major release, or v1.0.0-rc.1 for a
-# prerelease); later pushes keep a higher version you set. Set it back to the suggestion (or lower)
+# prerelease); later updates keep a higher version you set. Set it back to the suggestion (or lower)
 # to return to the default. Publishing creates the tag on the draft's commit and runs release.yml,
 # which packs that commit with the tag's version and pushes the packages to NuGet. Notes are
 # categorised by .github/release.yml.
 #
-# Every push to main retargets the draft at the newest commit and regenerates its notes, so edits to
-# the notes are lost if main moves before it is published. The draft this workflow owns carries
-# DRAFT_MARKER, a hidden comment, at the end of its notes: keep it when editing the notes, or the
-# next push creates a second draft. Other drafts and releases (such as performance evidence) are
-# left alone.
+# Each CI run that passes on main retargets the draft at the commit it tested and regenerates the
+# notes, so edits to the notes are lost if another run passes before the draft is published. A
+# pending, failed or cancelled run leaves the draft unchanged, because release.yml rejects a commit
+# without a successful `CI Passed`. The draft never moves back to an older commit.
+#
+# The draft this workflow owns carries DRAFT_MARKER, a hidden comment, at the end of its notes: keep
+# it when editing the notes, or the next update creates a second draft. Other drafts and releases
+# (such as performance evidence) are left alone.
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
+  # Refreshes the draft from the tip of main, if its CI passed.
   workflow_dispatch:
 
 permissions: {}
 
-# Only the newest commit's draft matters.
+# Runs queue instead of replacing each other: a late run for an older commit, or one that ends up
+# skipped, must not cancel the update for a newer commit.
 concurrency:
   group: release-draft
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   draft:
-    # A dispatch on another branch would point main's draft at an unmerged commit.
-    if: github.ref == 'refs/heads/main'
+    # A dispatch on another branch would point main's draft at an unmerged commit. The branch filter
+    # above also matches a pull request from a fork's `main`, so check the CI run's event as well.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      checks: read
     env:
       DRAFT_MARKER: '<!-- relayer-release-draft -->'
+      # The commit CI tested; main may have moved since.
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # The version comes from the release tags in main's history.
           persist-credentials: false
 
-      - name: Suggest version
+      - name: Check the commit and suggest a version
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/release_draft.py
 
       - name: Update draft release
+        if: steps.version.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -59,13 +78,6 @@ jobs:
           shopt -s inherit_errexit
           repo="repos/$GITHUB_REPOSITORY"
           suggested="v$VERSION"
-
-          # A re-run of an older run keeps its original commit; it must not move the draft back.
-          tip=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
-          if [ "$tip" != "$GITHUB_SHA" ]; then
-            echo "main is at $tip, not $GITHUB_SHA; a newer run owns the draft. Leaving it unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
 
           # Whether a tag or a published release already has this name. Drafts have no tag yet, so
           # the draft itself never counts. A failed lookup fails the step.
@@ -90,6 +102,16 @@ jobs:
             echo "::warning::Several drafts carry the release-draft marker ($draft_ids); updating the newest, $draft_id. Delete the others." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
+          # CI runs can finish out of order or be repeated; never move the draft to an older commit.
+          if [ -n "$draft_id" ]; then
+            draft_target=$(gh api "$repo/releases/$draft_id" --jq .target_commitish)
+            back=$(python3 .github/scripts/release_draft.py moves-back "$draft_target" "$TARGET_SHA")
+            if [ "$back" = "true" ]; then
+              echo "The draft already points at $draft_target, which is newer than $TARGET_SHA. Leaving it unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
           # Keep a higher version the maintainer set on the draft, unless it is already taken.
           tag="$suggested"
           kept=""
@@ -112,7 +134,7 @@ jobs:
             exit 0
           fi
 
-          notes_args=(-f tag_name="$tag" -f target_commitish="$GITHUB_SHA")
+          notes_args=(-f tag_name="$tag" -f target_commitish="$TARGET_SHA")
           if [ -n "$PREVIOUS_TAG" ]; then
             notes_args+=(-f previous_tag_name="$PREVIOUS_TAG")
           fi
@@ -121,7 +143,7 @@ jobs:
 
           if [ -z "$draft_id" ]; then
             url=$(gh api -X POST "$repo/releases" \
-              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="${tag#v}" \
+              -f tag_name="$tag" -f target_commitish="$TARGET_SHA" -f name="${tag#v}" \
               -F draft=true -f body="$body" --jq .html_url)
           else
             # The maintainer may have published the draft since it was read. Re-read it, and
@@ -133,7 +155,7 @@ jobs:
               echo "Release $draft_id was published meanwhile; leaving it unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            update_args=(-f target_commitish="$GITHUB_SHA" -f body="$body")
+            update_args=(-f target_commitish="$TARGET_SHA" -f body="$body")
             if [ -z "$kept" ]; then
               # A kept tag keeps its name too; only the target and notes are refreshed.
               update_args+=(-f tag_name="$tag" -f name="${tag#v}")
@@ -146,4 +168,4 @@ jobs:
           else
             source="suggested"
           fi
-          echo "Draft release $tag ($source) for $GITHUB_SHA, previous release ${PREVIOUS_TAG:-none}: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Draft release $tag ($source) for $TARGET_SHA, previous release ${PREVIOUS_TAG:-none}: $url" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,14 @@
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
-from release_draft import is_greater, kept_override, owned_drafts, suggest
+import release_draft
+from release_draft import ineligible, is_greater, kept_override, moves_back, owned_drafts, suggest
 
 
 class SuggestVersionTests(unittest.TestCase):
@@ -68,6 +76,99 @@ class OwnedDraftTests(unittest.TestCase):
     def test_none(self):
         self.assertEqual(owned_drafts([[]], self.MARKER), [])
         self.assertEqual(owned_drafts([], self.MARKER), [])
+
+
+class TargetTests(unittest.TestCase):
+    """Run against a real repository: main has commits 0 to 3, and a side branch starts at commit 1."""
+
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(directory.cleanup)
+        cls.addClassCleanup(os.chdir, os.getcwd())
+        os.chdir(directory.name)
+        cls.git("init", "-q")
+        cls.main = [cls.commit(f"main {number}") for number in range(2)]
+        cls.side = cls.commit("side")
+        cls.git("checkout", "-q", cls.main[1])
+        cls.main += [cls.commit(f"main {number}") for number in range(2, 4)]
+        cls.git("update-ref", "refs/remotes/origin/main", cls.main[3])
+
+    @staticmethod
+    def git(*args):
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        return subprocess.check_output(["git", *identity, *args], text=True).strip()
+
+    @classmethod
+    def commit(cls, message):
+        cls.git("commit", "-q", "--allow-empty", "-m", message)
+        return cls.git("rev-parse", "HEAD")
+
+    def tag(self, name, commit):
+        self.git("update-ref", f"refs/tags/{name}", commit)
+        self.addCleanup(self.git, "update-ref", "-d", f"refs/tags/{name}")
+
+    @staticmethod
+    def checks(commit, status="completed", conclusion="success"):
+        return [{"check_runs": [{"name": "CI Passed", "head_sha": commit, "app": {"id": 15368},
+                                 "status": status, "conclusion": conclusion}]}]
+
+    def test_accepts_a_passed_commit_behind_the_tip_of_main(self):
+        self.assertIsNone(ineligible(self.main[2], self.checks(self.main[2])))
+
+    def test_rejects_a_commit_whose_ci_has_not_passed(self):
+        commit = self.main[2]
+        for pages in ([], self.checks(commit, "in_progress", None), self.checks(commit, conclusion="failure"),
+                      self.checks(commit, conclusion="cancelled"), self.checks(self.main[3])):
+            with self.subTest(pages=pages):
+                self.assertIn("CI Passed has not succeeded", ineligible(commit, pages))
+
+    def test_rejects_a_commit_outside_main(self):
+        self.assertIn("not on main", ineligible(self.side, self.checks(self.side)))
+
+    def test_rejects_a_released_commit_and_its_ancestors(self):
+        self.tag("v0.1.0", self.main[2])
+        for commit in self.main[1:3]:
+            self.assertIn("already released in v0.1.0", ineligible(commit, self.checks(commit)))
+        self.assertIsNone(ineligible(self.main[3], self.checks(self.main[3])))
+
+    def test_only_version_tags_on_main_release_a_commit(self):
+        self.tag("v0.1.0", self.side)
+        self.tag("v9", self.main[2])
+        self.tag("performance-evidence-555", self.main[2])
+        self.assertIsNone(ineligible(self.main[1], self.checks(self.main[1])))
+
+    def test_only_an_older_commit_moves_the_draft_back(self):
+        self.assertTrue(moves_back(self.main[2], self.main[1]))
+        self.assertFalse(moves_back(self.main[2], self.main[2]))
+        self.assertFalse(moves_back(self.main[2], self.main[3]))
+
+    def test_a_draft_target_that_is_not_a_commit_of_main_can_be_replaced(self):
+        for target in ("main", "", "--help", "0" * 40, self.side):
+            with self.subTest(target=target):
+                self.assertFalse(moves_back(target, self.main[0]))
+
+    def run_main(self, commit, pages):
+        with tempfile.TemporaryDirectory() as directory:
+            files = {name: Path(directory, name) for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
+            for file in files.values():
+                file.touch()
+            environment = {name: str(file) for name, file in files.items()} | {"TARGET_SHA": commit}
+            with (mock.patch.dict(os.environ, environment), mock.patch("sys.argv", ["release_draft.py"]),
+                  mock.patch.object(release_draft, "check_run_pages", return_value=pages),
+                  contextlib.redirect_stdout(io.StringIO())):
+                release_draft.main()
+            return tuple(file.read_text(encoding="utf-8") for file in files.values())
+
+    def test_version_comes_from_the_tested_commit_not_the_checkout(self):
+        self.tag("v0.1.0", self.main[0])
+        output, _ = self.run_main(self.main[1], self.checks(self.main[1]))
+        self.assertEqual(output, "version=0.1.1\nprevious_tag=v0.1.0\n")
+
+    def test_no_version_is_output_when_ci_has_not_passed(self):
+        output, summary = self.run_main(self.main[1], [])
+        self.assertEqual(output, "")
+        self.assertIn("Leaving the draft unchanged", summary)
 
 
 if __name__ == "__main__":

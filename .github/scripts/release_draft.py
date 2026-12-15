@@ -1,16 +1,20 @@
-"""Suggest the version of main's draft release: one patch above the latest released version.
+"""Choose the commit and version of main's draft release.
 
-Released versions are the version tags on the pushed commit's history: a published GitHub release
+The draft only points at a commit of main that verify_release.py accepts, and only moves forward. Its
+version is one patch above the latest released version.
+
+Released versions are the version tags on that commit's history: a published GitHub release
 creates its tag, and versions released before drafts were introduced are plain tags. Tags that are
 not release versions (see verify_release.py) are ignored.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 
-from verify_release import release_version
+from verify_release import check_run_pages, release_version, require_ci
 
 # MinVerMinimumMajorMinor in Directory.Build.props: the version before any release.
 FIRST_VERSION = "0.1.0"
@@ -77,6 +81,49 @@ def owned_drafts(pages, marker):
     return [release["id"] for release in drafts]
 
 
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def is_ancestor(commit, other):
+    """Whether a commit is the other one or in its history. An unknown commit is an error."""
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", commit, other])
+    if result.returncode > 1:
+        result.check_returncode()
+    return result.returncode == 0
+
+
+def ineligible(commit, pages):
+    """Why the draft must not point at the commit, or None. `pages` are its check runs."""
+    if not is_ancestor(commit, "origin/main"):
+        return f"{commit} is not on main"
+    try:
+        require_ci(pages, commit)
+    except ValueError:
+        return f"CI Passed has not succeeded on {commit}"
+    # CI can be repeated on a commit that is already released. A tag on another branch does not count.
+    for tag in git("tag", "--contains", commit, "--merged", "origin/main", "--list", "v*").split():
+        try:
+            release_version(tag)
+        except ValueError:
+            continue
+        return f"{commit} is already released in {tag}"
+    return None
+
+
+def moves_back(draft_target, commit):
+    """Whether retargeting the draft at the commit would move it back in main's history.
+
+    CI runs can finish out of order or be repeated. A draft target that is not a commit of main, such
+    as a branch name the maintainer picked, has no position to protect.
+    """
+    if draft_target == commit or not re.fullmatch(r"[0-9a-f]{40}", draft_target):
+        return False
+    known = subprocess.run(["git", "cat-file", "-e", f"{draft_target}^{{commit}}"], stderr=subprocess.DEVNULL)
+    return (known.returncode == 0 and is_ancestor(draft_target, "origin/main")
+            and is_ancestor(commit, draft_target))
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "drafts":
         # Reads the release pages on stdin and prints the owned drafts' ids, newest first.
@@ -86,8 +133,20 @@ def main():
         # Prints the draft's tag when it should be kept, or nothing.
         print(kept_override(sys.argv[2], sys.argv[3]) or "")
         return
-    tags = subprocess.check_output(["git", "tag", "--merged", "HEAD", "--list", "v*"], text=True).split()
-    version, previous = suggest(tags)
+    if len(sys.argv) == 4 and sys.argv[1] == "moves-back":
+        # Prints true or false for a draft target and the commit to move the draft to.
+        print(str(moves_back(sys.argv[2], sys.argv[3])).lower())
+        return
+    commit = os.environ["TARGET_SHA"]
+    reason = ineligible(commit, check_run_pages(commit))
+    if reason:
+        # Without a version output the workflow skips the update.
+        message = f"{reason}. Leaving the draft unchanged."
+        print(message)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(message + "\n")
+        return
+    version, previous = suggest(git("tag", "--merged", commit, "--list", "v*").split())
     print(f"Suggested version {version} (latest release tag: {previous or 'none'})")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"version={version}\nprevious_tag={previous or ''}\n")

@@ -134,22 +134,28 @@ for account and policy requirements. Confirm the policy is configured before tri
 
 ## Release behavior
 
-The `Release Draft` workflow (`release-draft.yml`) keeps one draft GitHub release for `main`, rewritten
-on every push. Its tag is one patch above the latest release (`v0.2.0` suggests `v0.2.1`), however many
+The `Release Draft` workflow (`release-draft.yml`) keeps one draft GitHub release for `main`.
+It updates the draft when a CI run on `main` passes, and points it at the commit that run tested. Publishing
+requires a successful `CI Passed` check on that commit. A pending, failed or cancelled run leaves the draft
+unchanged, so its target can be older than the tip of `main`. A late or repeated run for an older commit
+never moves the draft back.
+
+The draft's tag is one patch above the latest release (`v0.2.0` suggests `v0.2.1`), however many
 commits were merged; after a prerelease such as `v1.0.0-rc.1` it suggests `v1.0.0`. The latest release
-is the highest version tag in `main`'s history, so tags pushed before drafts were introduced count. Its
-target is the newest commit on `main`, and its notes are GitHub's generated notes since that release.
+is the highest version tag in the target's history, so tags pushed before drafts were introduced count. The
+notes are GitHub's generated notes from that release up to the target.
 Commit messages do not choose the version. The workflow recognizes its draft by a hidden marker
 (`<!-- relayer-release-draft -->`) at the end of the notes and never changes other drafts or releases.
-Keep the marker when editing the notes: without it, the next push creates a second draft. The workflow
+Keep the marker when editing the notes: without it, the next update creates a second draft. The workflow
 also leaves the draft alone when a tag or release already exists for the suggested version.
 
-To release, wait for `CI Passed` on the draft's commit, then edit the draft on GitHub and publish it.
+To release, check that the draft's target includes the changes you want, then edit the draft on GitHub and publish it.
+If you change the target yourself, choose a commit on `main` with a successful `CI Passed` check.
 Change the draft's tag to override the version (for example `v0.3.0` or `v1.0.0`, or a prerelease such as
-`v1.0.0-rc.1`, marked as a pre-release); later pushes keep a higher version you set. Set it back to the
-suggestion (or lower) to return to the default. A push to `main` before publishing retargets the draft at
-the new commit and regenerates its notes, discarding edits to the notes. Publishing creates the tag on the
-draft's commit and starts the `Release NuGet packages` workflow (`release.yml`).
+`v1.0.0-rc.1`, marked as a pre-release); later updates keep a higher version you set. Set it back to the
+suggestion (or lower) to return to the default. If another CI run passes on `main` before you publish,
+the draft moves to that commit and its notes are regenerated, discarding edits to the notes. Publishing
+creates the tag on the draft's commit and starts the `Release NuGet packages` workflow (`release.yml`).
 
 The notes are grouped by PR label, as configured in `.github/release.yml`: Breaking Changes, New Features,
 Bug Fixes, Performance, Documentation, Other Changes and Dependencies. Label a PR `breaking` for a breaking
@@ -169,3 +175,17 @@ nothing is overwritten. Never move a release tag to change an existing NuGet ver
 
 Releases run one at a time. New releases leave the active release running and can queue up to
 100 pending releases. GitHub Actions cancels additional runs if the queue is full.
+
+### Recover a release whose CI did not pass
+
+If a release was published on a commit whose CI was cancelled or failed for a reason unrelated to the code,
+`Verify tag and required CI` fails with `Release commit requires a successful CI Passed check from GitHub Actions`.
+Re-running the release workflow alone fails again. Run CI on the tagged commit first, then re-run the release:
+
+1. Start CI on the release's tag: `gh workflow run ci.yml --ref v1.2.3`. Use the tag rather than re-running the
+   original `main` run: runs on `main` share a concurrency group, so the next push would cancel it again, and
+   re-running it would cancel CI for a newer commit.
+2. Wait for `CI Passed` to succeed on that commit.
+3. Re-run the failed release workflow run: `gh run rerun <run-id>`.
+
+If CI fails because of the code, fix it on `main` and publish a new version instead.
