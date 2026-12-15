@@ -16,9 +16,12 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
     private readonly SqlServerDirectDispatcher? _dispatcher;
     private readonly SqlServerOutboxBatch.CompletedReads? _reads;
     private readonly Sql _sql;
+    private readonly OutboxScheduling<SqlConnection>? _scheduling;
+    private readonly (bool Unordered, bool Ordered) _registeredScheduling;
+    private readonly string _schema;
 
     internal SqlServerOutboxConfiguration(EntityFrameworkCoreOutboxOptions options, SqlServerDirectDispatcher? dispatcher = null,
-        SqlServerOutboxBatch.CompletedReads? reads = null, SqlCache? cache = null)
+        SqlServerOutboxBatch.CompletedReads? reads = null, SqlCache? cache = null, OutboxScheduling<SqlConnection>? scheduling = null)
     {
         ValidateOptions(options);
         dispatcher?.ValidateStore(options.Schema, options.TablePrefix);
@@ -28,6 +31,16 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
         Table = _sql.Table;
         _dispatcher = dispatcher;
         _reads = reads;
+        _scheduling = scheduling;
+        _schema = options.Schema ?? "dbo";
+        _registeredScheduling = GetRegisteredScheduling(scheduling, options);
+    }
+
+    // The application selects the database later, so this checks only the registered worker settings.
+    internal static (bool Unordered, bool Ordered) GetRegisteredScheduling(OutboxScheduling<SqlConnection>? scheduling,
+        EntityFrameworkCoreOutboxOptions options)
+    {
+        return scheduling?.GetCapabilities(options.Schema ?? "dbo", options.TablePrefix, options.Lanes) ?? default;
     }
 
     internal static void ValidateOptions(EntityFrameworkCoreOutboxOptions options)
@@ -80,11 +93,24 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
     // another consumer's Serializable or Snapshot. Read Committed is SQL Server's own default.
     internal override IsolationLevel DefaultIsolationLevel => IsolationLevel.ReadCommitted;
 
-    internal override string SchedulingError => "The SQL Server EF Core outbox does not support scheduled sends. Remove DeliverAt, or use SendWithoutOutboxAsync with a transport that schedules natively.";
+    internal override string GetSchedulingGuidance(bool ordered)
+    {
+        return SqlServerSchedulingWorker.Guidance(ordered) + " UseSqlServerOutbox registers every worker for its store.";
+    }
 
     internal override (bool Unordered, bool Ordered) GetScheduling(DbConnection writer)
     {
-        return default;
+        if (_registeredScheduling == default)
+        {
+            return default;
+        }
+
+        if (writer is not SqlConnection connection)
+        {
+            throw new InvalidOperationException("Scheduled sends through the SQL Server EF Core outbox require a SqlConnection. Configure UseSqlServer with a connection string or SqlConnection, without a wrapping ADO.NET provider.");
+        }
+
+        return _scheduling!.GetCapabilities(_schema, _sql.Prefix, Lanes, connection);
     }
 
     internal override void ValidateProvider(string? providerName)

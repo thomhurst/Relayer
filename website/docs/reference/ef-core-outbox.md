@@ -359,8 +359,6 @@ The SQL Server integration differs from PostgreSQL in these ways:
 - The context and the workers must use the same server and database. The worker connection string must name the
   database (`Initial Catalog`). When a worker is registered, Relayer compares the `Data Source` text and the
   database name before it writes the messages. A mismatch fails the commit and rolls back the business changes.
-- Scheduled sends are not supported. A send with a delivery time fails when you enqueue it. Use
-  `SendWithoutOutboxAsync` with a transport that schedules natively.
 - EF Core does not create savepoints when the connection string enables `MultipleActiveResultSets`. A failed save in
   an explicit transaction then requires a rollback of the complete transaction.
 - `SqlBulkCopy` has its own [30-second timeout](sqlserver-store.md#adonet-and-dapper-transactions). The EF Core command
@@ -469,12 +467,12 @@ run under the JIT and do not establish end-to-end EF Native AOT support.
 
 ### Declared scheduling requirements
 
-This section applies to PostgreSQL. The SQL Server integration does not support scheduled sends.
+A send with `DeliverAt` stores the message now and delivers it after that time. It needs a hosted worker for the selected context's store: maintenance for unordered sends, or ordered dispatch for sends with an ordering key. `UsePostgreSqlOutbox` and `UseSqlServerOutbox` register both. Without a matching worker, the send fails when you enqueue it, and the error names the registration to add.
 
-For `SendRouteOptions.RequiredDeliveryDelay` fallback, register matching [maintenance](postgres-maintenance.md) or [ordered dispatch](ordered-dispatch.md) workers. Keep the global `EntityFrameworkCoreOutboxOptions` used by startup validation consistent with the participating DbContext's schema, prefix and lane count. A scheduled send requires a worker for the selected DbContext's PostgreSQL host, port, database, schema and table prefix. An ordered send also requires a worker with the same lane count. Relayer checks the writer when you enqueue the send and checks the committing connection before writing the buffered rows. Direct commit dispatch alone cannot deliver future schedules. See [send requirements](../guides/sending.md) for native limits and transaction guarantees.
+For `SendRouteOptions.RequiredDeliveryDelay` fallback, register matching workers for [PostgreSQL](postgres-maintenance.md) or [SQL Server](sqlserver-store.md#scheduled-sends). Keep the global `EntityFrameworkCoreOutboxOptions` used by startup validation consistent with the participating DbContext's schema, prefix and lane count. A scheduled send requires a worker for the selected DbContext's server, database, schema and table prefix. PostgreSQL also compares the port. An ordered send also requires a worker with the same lane count. Relayer checks the writer when you enqueue the send and checks the committing connection before writing the buffered rows. Direct commit dispatch alone cannot deliver future schedules. See [send requirements](../guides/sending.md) for native limits and transaction guarantees.
 
-If an EF Core connection interceptor supplies the writer connection for scheduled sends, return an `NpgsqlConnection` so Relayer can identify the PostgreSQL database.
+If an EF Core connection interceptor supplies the writer connection for scheduled sends, return an `NpgsqlConnection` or `SqlConnection` so Relayer can identify the database.
 
-Default scheduling capabilities are cached per options version. Resolving a sender without a DbContext
+Resolving a sender without a DbContext
 does not generate database SQL. Configuration reload updates defaults for newly resolved scopes;
 an existing enlistment keeps its defaults. A selected DbContext always uses its own validated store settings.

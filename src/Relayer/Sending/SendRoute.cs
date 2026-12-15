@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks.Sources;
 using Relayer.InMemory;
+using Relayer.Outbox;
 using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Transports;
@@ -508,24 +509,22 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
             if (Options.DeliverAt is { } deliverAt)
             {
+                var ordered = Options.OrderingKey is not null || _route._orderingKey is not null;
                 bool supported;
 
                 if (_outbox is null)
                 {
                     supported = _route._capabilities.MaxDeliveryDelay is { } maxDelay && deliverAt - _route._deliveryClock.GetUtcNow() <= maxDelay;
                 }
-                else if (Options.OrderingKey is not null || _route._orderingKey is not null)
-                {
-                    supported = _outbox.SupportsOrderedScheduling;
-                }
                 else
                 {
-                    supported = _outbox.SupportsScheduling;
+                    supported = ordered ? _outbox.SupportsOrderedScheduling : _outbox.SupportsScheduling;
                 }
 
                 if (!supported)
                 {
-                    throw new InvalidOperationException($"Send route '{_route._messageType}' on transport '{_route._transport.Name}' to endpoint '{_route._destination}' cannot execute DeliverAt. Use sufficient native MaxDeliveryDelay for direct sends, or an active outbox transaction with a matching due-row dispatch worker.");
+                    var guidance = (_outbox as IOutboxSchedulingGuidance)?.GetSchedulingGuidance(ordered);
+                    throw new InvalidOperationException($"Send route '{_route._messageType}' on transport '{_route._transport.Name}' to endpoint '{_route._destination}' cannot execute DeliverAt. Use sufficient native MaxDeliveryDelay for direct sends, or an active outbox transaction with a matching due-row dispatch worker.{(guidance is null ? null : " " + guidance)}");
                 }
             }
 

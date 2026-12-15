@@ -9,7 +9,7 @@ namespace Relayer.Outbox.PostgreSql;
 
 /// <summary>Scoped PostgreSQL transaction enlistment. Dispatch workers are configured separately.</summary>
 /// <remarks>Use one unit at a time in a scope. Commit through the returned transaction, and use its Connection for Dapper commands.</remarks>
-public sealed class PostgreSqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposable
+public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable, IAsyncDisposable
 {
     private readonly List<BufferedOutboxMessage> _rows = [];
     private readonly PostgreSqlOutboxBatch _batch = new();
@@ -67,6 +67,11 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDis
     public bool SupportsOrderedScheduling
     {
         get; private set;
+    }
+
+    string IOutboxSchedulingGuidance.GetSchedulingGuidance(bool ordered)
+    {
+        return PostgreSqlSchedulingRegistration.Guidance(ordered);
     }
 
     /// <inheritdoc />

@@ -73,10 +73,8 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract (bool Unordered, bool Ordered) GetScheduling(DbConnection writer);
 
-    internal abstract string SchedulingError
-    {
-        get;
-    }
+    // Names the worker registration that a rejected scheduled send needs.
+    internal abstract string GetSchedulingGuidance(bool ordered);
 
     internal abstract void ValidateProvider(string? providerName);
 

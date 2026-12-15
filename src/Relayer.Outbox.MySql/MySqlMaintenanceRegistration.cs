@@ -12,7 +12,7 @@ namespace Relayer.Outbox.MySql;
 public static partial class MySqlOutboxServiceCollectionExtensions
 {
     /// <summary>Registers leased unordered recovery and bounded dead-row/inbox retention against existing tables.</summary>
-    /// <remarks>Use the same database and prefix as the writer. Ordered recovery requires the ordered lane dispatcher.</remarks>
+    /// <remarks>Use the same database and prefix as the writer. Unordered sends with a delivery time need this worker. Ordered recovery requires the ordered lane dispatcher.</remarks>
     public static IServiceCollection AddRelayerMySqlMaintenance(this IServiceCollection services,
         string name, MySqlConnector.MySqlDataSource dataSource, MySqlMaintenanceOptions? options = null)
     {
@@ -42,6 +42,12 @@ public static partial class MySqlOutboxServiceCollectionExtensions
             provider.GetService<RelayerInstrumentation>(), storeName: name,
             hostLifetime: provider.GetService<IHostApplicationLifetime>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<MySqlMaintenanceWorker>(name));
+        services.AddSingleton<OutboxSchedulingWorker<MySqlConnector.MySqlConnection>>(provider =>
+        {
+            var settings = provider.GetRequiredService<IOptionsMonitor<MySqlMaintenanceOptions>>().Get(name);
+            _ = settings.Validate();
+            return new MySqlSchedulingWorker(dataSource, settings.TablePrefix);
+        });
         return services;
     }
 

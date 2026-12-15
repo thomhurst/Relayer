@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -13,7 +14,7 @@ namespace Relayer.Outbox.SqlServer;
 public static partial class SqlServerOutboxServiceCollectionExtensions
 {
     /// <summary>Starts one named worker for ordered rows. Deploy schema and register native transports first.</summary>
-    /// <remarks>Native connection settings pass through unchanged. Writer and all workers must use identical database, schema, prefix and lane count.</remarks>
+    /// <remarks>Native connection settings pass through unchanged. Writer and all workers must use identical database, schema, prefix and lane count. Ordered sends with a delivery time need this worker, with Initial Catalog (Database) in its connection string.</remarks>
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     public static IServiceCollection AddRelayerSqlServerOrderedDispatch(this IServiceCollection services,
@@ -22,7 +23,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _ = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connectionString);
+        _ = new SqlConnectionStringBuilder(connectionString);
         options ??= new();
         _ = options.Validate();
 
@@ -47,6 +48,12 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
                 instrumentation: provider.GetService<RelayerInstrumentation>(),
                 hostLifetime: provider.GetService<IHostApplicationLifetime>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqlServerOrderedDispatcher>(name));
+        services.AddSingleton<OutboxSchedulingWorker<SqlConnection>>(provider =>
+        {
+            var settings = provider.GetRequiredService<IOptionsMonitor<SqlServerOrderedDispatchOptions>>().Get(name);
+            _ = settings.Validate();
+            return new SqlServerSchedulingWorker(connectionString, settings.Schema, settings.TablePrefix, settings.Lanes);
+        });
         return services;
     }
 
