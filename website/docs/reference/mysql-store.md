@@ -149,8 +149,33 @@ When `DispatchStoreName` matches a locally registered ordered worker's name, a m
 in lane counts fails host startup. If writer configuration reloads, new writer scopes also
 reject lane counts that differ from the running worker. Configure matching counts explicitly
 for unnamed writers or writers and workers running in separate hosts.
-The enlistment reports no scheduling support until matching due-row workers are implemented.
 Registering this integration alone does not send persisted rows to a broker.
+
+### Scheduled sends
+
+Set `DeliverAt` on a send to store the message now and deliver it later:
+
+```csharp
+await sender.SendAsync(new PaymentReminder(orderId),
+    options => options.DeliverAt = DateTimeOffset.UtcNow.AddDays(1));
+```
+
+A hosted worker delivers the message after that time. Register the worker that matches the send:
+
+- Without an ordering key: `AddRelayerMySqlMaintenance`.
+- With an ordering key: `AddRelayerMySqlOrderedDispatch`.
+
+The worker must use the outbox's server, port, database and table prefix. Ordered dispatch also needs the same lane
+count. Relayer compares the server name, port and database name when the transaction begins, so use the same spelling in both
+connection strings. Credentials and pool settings can differ. Direct dispatch does not deliver future messages.
+
+Without a matching worker in the same service provider, the send fails before it is stored, and the error names the
+registration to add. In a writer-only process, use a transport with native scheduling through `SendWithoutOutboxAsync`,
+or send from the process that hosts the workers.
+
+MySQL's clock decides when a message is due. Maintenance delivers it on the next sweep, and never earlier than
+`RecoveryDelay` after the send (30 seconds by default). Ordered dispatch delivers it on the next poll. A scheduled
+message at the head of a lane holds back the later messages in that lane.
 
 ## Atomic consumer inbox
 
@@ -334,8 +359,8 @@ Completion requires the same token and an unexpired claim. Cancellation, connect
 uncertain completion rolls back the batch; broker sends can be duplicated. Delivery remains
 at least once. Shutdown releases this member's leases after outstanding sends finish; crashes
 leave leases to expire. Ordered rows are polled after restart. Register the separate maintenance
-worker below for unordered recovery and retention. Writer scheduling capabilities remain false; registration does not enable
-delayed `ISender` calls.
+worker below for unordered recovery and retention. This registration also enables ordered
+[scheduled sends](#scheduled-sends).
 
 ### Upgrade existing tables
 

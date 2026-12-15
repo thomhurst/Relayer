@@ -11,7 +11,7 @@ namespace Relayer.Outbox.SqlServer;
 
 /// <summary>Scoped SQL Server transaction enlistment. Dispatch workers are configured separately.</summary>
 /// <remarks>Use one unit at a time in a scope. Commit through the returned transaction, and use its Connection for Dapper commands.</remarks>
-public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposable
+public sealed class SqlServerOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable, IAsyncDisposable
 {
     private readonly List<BufferedOutboxMessage> _rows = [];
     private readonly SqlServerOutboxBatch.CompletedReads? _reads;
@@ -21,6 +21,10 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
     private readonly int _lanes;
     private readonly RelayerInstrumentation? _instrumentation;
     private readonly SqlServerDirectDispatcher? _dispatcher;
+    private readonly OutboxScheduling<SqlConnection>? _scheduling;
+    private readonly string _schema;
+    private readonly string _tablePrefix;
+    private readonly (bool Unordered, bool Ordered) _configuredScheduling;
     private SqlServerOutboxTransaction? _transaction;
     private int _count;
     private bool _disposed;
@@ -36,7 +40,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     internal SqlServerOutbox(IOptionsSnapshot<SqlServerOutboxOptions> options, RelayerInstrumentation? instrumentation,
-        SqlServerDirectDispatcher? dispatcher, SqlServerOutboxBatch.CompletedReads? reads = null)
+        SqlServerDirectDispatcher? dispatcher, SqlServerOutboxBatch.CompletedReads? reads = null, OutboxScheduling<SqlConnection>? scheduling = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ValidateOptions(options.Value);
@@ -53,12 +57,35 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         _instrumentation = instrumentation;
         _table = SqlServerOutboxSchema.Table(options.Value);
         _sequence = SqlServerOutboxSchema.Sequence(options.Value);
+        _scheduling = scheduling;
+        _schema = options.Value.Schema ?? "dbo";
+        _tablePrefix = options.Value.TablePrefix;
+        // Startup can check the worker topology. The application chooses the database when it begins a transaction.
+        _configuredScheduling = scheduling?.GetCapabilities(_schema, _tablePrefix, _lanes) ?? default;
+        (SupportsScheduling, SupportsOrderedScheduling) = _configuredScheduling;
     }
 
     /// <summary>The active borrowed transaction. Create business commands through its Connection; consumer middleware owns completion.</summary>
     public DbTransaction? CurrentTransaction => _transaction is { IsActive: true } ? _transaction : null;
 
     internal string Table => _table;
+
+    /// <inheritdoc />
+    public bool SupportsScheduling
+    {
+        get; private set;
+    }
+
+    /// <inheritdoc />
+    public bool SupportsOrderedScheduling
+    {
+        get; private set;
+    }
+
+    string IOutboxSchedulingGuidance.GetSchedulingGuidance(bool ordered)
+    {
+        return SqlServerSchedulingWorker.Guidance(ordered);
+    }
 
     /// <inheritdoc />
     public bool IsActive => _transaction is { IsActive: true };
@@ -73,7 +100,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         RejectAmbientTransaction();
         _dispatcher?.ValidateConnection(connection);
         var native = (SqlTransaction)await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
-        return _transaction = new(this, native, null);
+        return Begin(native, connection, null);
     }
 
     /// <summary>Opens and owns a connection using the native connection string unchanged.</summary>
@@ -90,13 +117,23 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             _dispatcher?.ValidateConnection(connection);
             var native = (SqlTransaction)await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
-            return _transaction = new(this, native, connection);
+            return Begin(native, connection, connection);
         }
         catch
         {
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private SqlServerOutboxTransaction Begin(SqlTransaction native, SqlConnection writer, SqlConnection? owned)
+    {
+        if (_configuredScheduling != default)
+        {
+            (SupportsScheduling, SupportsOrderedScheduling) = _scheduling!.GetCapabilities(_schema, _tablePrefix, _lanes, writer);
+        }
+
+        return _transaction = new(this, native, owned);
     }
 
     private void EnsureAvailable()
@@ -175,6 +212,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
 
         OutboxBufferRetention.Trim(_rows);
         _count = 0;
+        (SupportsScheduling, SupportsOrderedScheduling) = _configuredScheduling;
         _transaction = null;
     }
 

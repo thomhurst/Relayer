@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -13,7 +14,7 @@ namespace Relayer.Outbox.SqlServer;
 public static partial class SqlServerOutboxServiceCollectionExtensions
 {
     /// <summary>Registers leased unordered recovery and bounded dead-row/inbox retention against existing tables.</summary>
-    /// <remarks>Use the same schema and prefix as the writer. Ordered recovery requires the ordered lane dispatcher.</remarks>
+    /// <remarks>Use the same schema and prefix as the writer. Unordered sends with a delivery time need this worker. Ordered recovery requires the ordered lane dispatcher.</remarks>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported.")]
     public static IServiceCollection AddRelayerSqlServerMaintenance(this IServiceCollection services,
@@ -45,6 +46,12 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             provider.GetService<RelayerInstrumentation>(), storeName: name,
             hostLifetime: provider.GetService<IHostApplicationLifetime>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqlServerMaintenanceWorker>(name));
+        services.AddSingleton<OutboxSchedulingWorker<SqlConnection>>(provider =>
+        {
+            var settings = provider.GetRequiredService<IOptionsMonitor<SqlServerMaintenanceOptions>>().Get(name);
+            _ = settings.Validate();
+            return new SqlServerSchedulingWorker(connectionString, settings.Schema, settings.TablePrefix);
+        });
         return services;
     }
 

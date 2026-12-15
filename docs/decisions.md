@@ -2336,7 +2336,7 @@ SQL Server buffers use the core's `BufferedOutboxMessage`, as PostgreSQL does, s
 
 Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayerSqlServerOutbox`). An application can then reference both provider packages without ambiguous calls. `EnlistRelayerOutbox` and `HasRelayerOutbox` apply to every provider, so they move to the neutral package. Type forwards and hidden members keep compiled callers working.
 
-Scheduled sends fail at enqueue, as they do in the SQL Server ADO.NET outbox. D46's trimming and Native AOT restriction applies.
+Scheduled sends follow the PostgreSQL rule on every store (#2212). The outbox accepts `DeliverAt` only when the service provider also registers a due-row worker for the writer's server, database and tables: maintenance for unordered rows, or ordered dispatch with the writer's lane count. Otherwise the send fails at enqueue and the error names the registration. The existing workers deliver due rows, because SQL Server Agent and the MySQL Event Scheduler cannot call application transports. D46's trimming and Native AOT restriction applies.
 
 **Consequences.** PostgreSQL call sites do not change. Saga persistence remains PostgreSQL-only; D103 adds the EF Core consumer inbox. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
 

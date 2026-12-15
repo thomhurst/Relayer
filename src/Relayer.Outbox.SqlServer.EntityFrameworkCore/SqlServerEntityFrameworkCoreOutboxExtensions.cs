@@ -1,8 +1,10 @@
 using System.Diagnostics.CodeAnalysis;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Relayer.Outbox.SqlServer;
 using Relayer.Transports;
 
@@ -16,10 +18,17 @@ public static class SqlServerEntityFrameworkCoreOutboxExtensions
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     public static IServiceCollection AddRelayerSqlServerEntityFrameworkCoreOutbox(this IServiceCollection services)
     {
-        OutboxRegistration.AddServices<SqlServerOptionsValidator>(services,
-            static provider => new(instrumentation: provider.GetService<RelayerInstrumentation>()));
+        OutboxRegistration.AddServices<SqlServerOptionsValidator>(services, static provider =>
+        {
+            // Startup validation reads these defaults. A selected DbContext reports its own database's workers.
+            var (unordered, ordered) = SqlServerOutboxConfiguration.GetRegisteredScheduling(
+                provider.GetRequiredService<OutboxScheduling<SqlConnection>>(),
+                provider.GetRequiredService<IOptionsMonitor<EntityFrameworkCoreOutboxOptions>>().CurrentValue);
+            return new(unordered, ordered, provider.GetService<RelayerInstrumentation>());
+        });
         services.TryAddSingleton<SqlServerOutboxBatch.CompletedReads>();
         services.TryAddSingleton<SqlServerOutboxConfiguration.SqlCache>();
+        services.TryAddSingleton<OutboxScheduling<SqlConnection>>();
         return services;
     }
 
@@ -53,7 +62,8 @@ public static class SqlServerEntityFrameworkCoreOutboxExtensions
         }
 
         return new(options, dispatcher, services.GetService<SqlServerOutboxBatch.CompletedReads>(),
-            services.GetService<SqlServerOutboxConfiguration.SqlCache>());
+            services.GetService<SqlServerOutboxConfiguration.SqlCache>(),
+            services.GetService<OutboxScheduling<SqlConnection>>());
     }
 
     private sealed class SqlServerOptionsValidator : OutboxOptionsValidator

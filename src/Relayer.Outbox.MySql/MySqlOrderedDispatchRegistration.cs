@@ -14,7 +14,7 @@ namespace Relayer.Outbox.MySql;
 public static partial class MySqlOutboxServiceCollectionExtensions
 {
     /// <summary>Starts one named worker for ordered rows. Deploy schema and register native transports first.</summary>
-    /// <remarks>The application owns the data source. Writer and all workers must use identical schema, prefix and lane count.</remarks>
+    /// <remarks>The application owns the data source. Writer and all workers must use identical schema, prefix and lane count. Ordered sends with a delivery time need this worker.</remarks>
     public static IServiceCollection AddRelayerMySqlOrderedDispatch(this IServiceCollection services,
         string name, MySqlDataSource dataSource, MySqlOrderedDispatchOptions? options = null)
     {
@@ -56,6 +56,12 @@ public static partial class MySqlOutboxServiceCollectionExtensions
                 hostLifetime: provider.GetService<IHostApplicationLifetime>());
         });
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<MySqlOrderedDispatcher>(name));
+        services.AddSingleton<OutboxSchedulingWorker<MySqlConnection>>(provider =>
+        {
+            var settings = provider.GetRequiredService<IOptionsMonitor<MySqlOrderedDispatchOptions>>().Get(name);
+            _ = settings.Validate();
+            return new MySqlSchedulingWorker(dataSource, settings.TablePrefix, settings.Lanes);
+        });
         return services;
     }
 

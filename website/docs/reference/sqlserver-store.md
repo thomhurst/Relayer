@@ -131,12 +131,37 @@ fresh validator dependencies, while an existing scope keeps its resolved snapsho
 
 Use one unit at a time per scope. Ambient `TransactionScope`, nested transactions and savepoints are
 rejected. Do not complete native transactions, close native connections or issue SQL transaction-control
-commands behind the wrapper. Native per-send callbacks cannot be persisted. No custom retry, pool,
-scheduler is installed by transaction enlistment alone. Future scheduled sender calls fail explicitly until a SQL Server
-scheduling worker exists. Low-level `IOutboxEnlistment.EnlistAsync` can preserve a supplied `DeliverAt`
-for a future dispatcher. Cancellation is passed to SqlClient; some server-side bulk-copy waits can end
+commands behind the wrapper. Native per-send callbacks cannot be persisted. Transaction enlistment alone
+installs no worker, retry or scheduler; see [scheduled sends](#scheduled-sends). Cancellation is passed to SqlClient; some server-side bulk-copy waits can end
 only when the server responds or the native timeout expires ([SqlClient #4965](https://github.com/dotnet/SqlClient/issues/4965)). Cancellation before native commit still
 rolls back the complete unit.
+
+### Scheduled sends
+
+Set `DeliverAt` on a send to store the message now and deliver it later:
+
+```csharp
+await sender.SendAsync(new PaymentReminder(orderId),
+    options => options.DeliverAt = DateTimeOffset.UtcNow.AddDays(1));
+```
+
+A hosted worker delivers the message after that time. Register the worker that matches the send:
+
+- Without an ordering key: [`AddRelayerSqlServerMaintenance`](#recovery-poison-rows-and-retention).
+- With an ordering key: [`AddRelayerSqlServerOrderedDispatch`](#ordered-dispatch).
+
+The worker must use the outbox's server, database, schema and table prefix. Ordered dispatch also needs the same
+lane count. Name the database (`Initial Catalog`) in the worker's connection string. Relayer compares the
+`Data Source` text and the database name when the transaction begins, so use the same spelling in both connection strings.
+Direct dispatch does not deliver future messages.
+
+Without a matching worker in the same service provider, the send fails before it is stored, and the error names the
+registration to add. In a writer-only process, use a transport with native scheduling through `SendWithoutOutboxAsync`,
+or send from the process that hosts the workers.
+
+SQL Server's clock decides when a message is due. Maintenance delivers it on the next sweep, and never earlier than
+`RecoveryDelay` after the send (30 seconds by default). Ordered dispatch delivers it on the next poll. A scheduled
+message at the head of a lane holds back the later messages in that lane.
 
 ## Atomic consumer inbox
 
@@ -240,8 +265,8 @@ failure after a successful send retains the claim without incrementing send atte
 after shutdown remain durable. A full or stopped queue attempts to log an error. A logging failure leaves
 the commit result intact. Shutdown drains queued work until the host's cancellation deadline. Hosted
 [RabbitMQ](../transports/rabbitmq.md) publishers stay available during this drain regardless of registration
-order. Applications must register the maintenance worker below to recover missed sends. Future scheduled
-`ISender` calls still fail explicitly because this worker cannot establish scheduling support.
+order. Applications must register the maintenance worker below to recover missed sends and to accept
+[scheduled sends](#scheduled-sends).
 
 Commit notification is local to this process. It does not enable Service Broker or query notifications,
 create conversation queues or claim cross-process wakeup support. Application-owned native Service Broker
@@ -292,7 +317,7 @@ after exhausting the fixed scan, losing admission, or a pass error. Failed rows 
 per scan; locked, scheduled and otherwise ineligible rows do not cause a retry loop. Cleanup is checked
 between batches.
 Ordered lanes and parked rows remain untouched.
-Stored schedules are respected; this registration does not yet enable future scheduled `ISender` calls.
+This registration also enables unordered [scheduled sends](#scheduled-sends).
 Recovery reuses direct dispatch's endpoint grouping, capability cache and fenced claims in one database
 transaction. A crash or database error rolls back the whole pass, including completions for messages
 already accepted by the broker; those messages can all replay with their original identities. Delivery

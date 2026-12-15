@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -30,12 +31,14 @@ public static class SqlServerOutboxRegistration
         }
 
         services.TryAddSingleton<SqlServerOutboxBatch.CompletedReads>();
+        services.TryAddSingleton<OutboxScheduling<SqlConnection>>();
         services.TryAddScoped<SqlServerOutbox>(provider =>
         {
             var snapshot = provider.GetRequiredService<IOptionsSnapshot<SqlServerOutboxOptions>>();
             var dispatcher = snapshot.Value.DispatchStoreName is { } name
                 ? provider.GetRequiredKeyedService<SqlServerDirectDispatcher>(name) : null;
-            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher, provider.GetRequiredService<SqlServerOutboxBatch.CompletedReads>());
+            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher,
+                provider.GetRequiredService<SqlServerOutboxBatch.CompletedReads>(), provider.GetRequiredService<OutboxScheduling<SqlConnection>>());
         });
         services.TryAddScoped<IOutboxEnlistment>(static provider => provider.GetRequiredService<SqlServerOutbox>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<SqlServerOutboxOptions>, Validator>());

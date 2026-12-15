@@ -168,7 +168,10 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
 
     internal override string RegistrationMethod => nameof(EntityFrameworkCoreOutboxExtensions.AddRelayerOutbox);
 
-    internal override string SchedulingError => "Scheduled EF Core outbox sends require a matching due-row dispatch worker for the selected DbContext database, schema, table prefix and ordered lane count. Register matching maintenance or ordered dispatch for that store.";
+    internal override string GetSchedulingGuidance(bool ordered)
+    {
+        return PostgreSqlSchedulingRegistration.Guidance(ordered);
+    }
 
     internal override (bool Unordered, bool Ordered) GetScheduling(DbConnection writer)
     {

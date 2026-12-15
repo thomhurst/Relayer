@@ -10,7 +10,7 @@ namespace Relayer.Outbox.MySql;
 
 /// <summary>Scoped MySQL transaction enlistment. Dispatch workers are configured separately.</summary>
 /// <remarks>Use one unit at a time in a scope. Commit through the returned transaction, and use its Connection for Dapper commands.</remarks>
-public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposable
+public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable, IAsyncDisposable
 {
     private readonly List<BufferedOutboxMessage> _rows = [];
     private readonly MySqlOutboxBatch _batch;
@@ -18,6 +18,8 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
     private readonly MySqlOutboxOptions _options;
     private readonly RelayerInstrumentation? _instrumentation;
     private readonly MySqlDirectDispatcher? _dispatcher;
+    private readonly OutboxScheduling<MySqlConnection>? _scheduling;
+    private readonly (bool Unordered, bool Ordered) _configuredScheduling;
     private MySqlOutboxTransaction? _transaction;
     private int _count;
     private bool _disposed;
@@ -31,7 +33,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
     }
 
     internal MySqlOutbox(IOptionsSnapshot<MySqlOutboxOptions> options, RelayerInstrumentation? instrumentation,
-        MySqlDirectDispatcher? dispatcher, MySqlInboxPools? inboxPools = null)
+        MySqlDirectDispatcher? dispatcher, MySqlInboxPools? inboxPools = null, OutboxScheduling<MySqlConnection>? scheduling = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         var value = options.Value;
@@ -49,11 +51,32 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
         _lanes = value.Lanes;
         _instrumentation = instrumentation;
         _batch = new(MySqlOutboxBatch.CreateInsertSql(MySqlOutboxSchema.Table(value)));
+        _scheduling = scheduling;
+        // Startup can check the worker topology. The application chooses the database when it begins a transaction.
+        _configuredScheduling = scheduling?.GetCapabilities("", value.TablePrefix, _lanes) ?? default;
+        (SupportsScheduling, SupportsOrderedScheduling) = _configuredScheduling;
     }
 
     /// <summary>The active transaction for ADO.NET/Dapper business commands, or null outside a unit.</summary>
     /// <remarks>During consumer handling Relayer owns completion. Use Connection to create commands; do not dispose or complete the transaction.</remarks>
     public DbTransaction? CurrentTransaction => IsActive ? _transaction : null;
+
+    /// <inheritdoc />
+    public bool SupportsScheduling
+    {
+        get; private set;
+    }
+
+    /// <inheritdoc />
+    public bool SupportsOrderedScheduling
+    {
+        get; private set;
+    }
+
+    string IOutboxSchedulingGuidance.GetSchedulingGuidance(bool ordered)
+    {
+        return MySqlSchedulingWorker.Guidance(ordered);
+    }
 
     /// <inheritdoc />
     public bool IsActive => _transaction is { IsActive: true };
@@ -68,7 +91,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
         RejectAmbientTransaction();
         _dispatcher?.ValidateConnection(connection);
         var native = await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
-        return _transaction = new(this, native, null);
+        return Begin(native, connection, null);
     }
 
     /// <summary>Opens a connection from an application-owned data source. The transaction owns that connection only.</summary>
@@ -84,13 +107,23 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
         {
             _dispatcher?.ValidateConnection(connection);
             var native = await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
-            return _transaction = new(this, native, connection);
+            return Begin(native, connection, connection);
         }
         catch
         {
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private MySqlOutboxTransaction Begin(MySqlTransaction native, MySqlConnection writer, MySqlConnection? owned)
+    {
+        if (_configuredScheduling != default)
+        {
+            (SupportsScheduling, SupportsOrderedScheduling) = _scheduling!.GetCapabilities("", _options.TablePrefix, _lanes, writer);
+        }
+
+        return _transaction = new(this, native, owned);
     }
 
     private static void RejectAmbientTransaction()
@@ -202,6 +235,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposab
 
         OutboxBufferRetention.Trim(_rows);
         _count = 0;
+        (SupportsScheduling, SupportsOrderedScheduling) = _configuredScheduling;
         _transaction = null;
     }
 

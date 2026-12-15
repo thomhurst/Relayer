@@ -7,6 +7,7 @@
     <Compile Include="../Shared/InboxContractTests.cs" Link="InboxContractTests.cs" />
     <Compile Include="../Shared/OutboxDirectDispatchContractTests.cs" Link="OutboxDirectDispatchContractTests.cs" />
     <Compile Include="../Shared/OutboxRowBufferAssertions.cs" Link="OutboxRowBufferAssertions.cs" />
+    <Compile Include="../Shared/OutboxSchedulingContractTests.cs" Link="OutboxSchedulingContractTests.cs" />
     <Compile Include="../Shared/OutboxStoreContractTests.cs" Link="OutboxStoreContractTests.cs" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
     <PackageReference Include="TUnit" />

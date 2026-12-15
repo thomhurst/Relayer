@@ -10,7 +10,7 @@ namespace Relayer.Outbox.EntityFrameworkCore;
 
 // Scoped, like DbContext and ISender. Never shared by concurrent units of work.
 internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false, bool supportsOrderedScheduling = false,
-    RelayerInstrumentation? instrumentation = null) : IOutboxEnlistment, IDisposable
+    RelayerInstrumentation? instrumentation = null) : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable
 {
     private readonly List<OutboxContext> _contexts = [];
     private IOutboxBatch? _batch;
@@ -24,6 +24,11 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
     public bool SupportsScheduling => _activeContext?.SupportsScheduling ?? supportsScheduling;
 
     public bool SupportsOrderedScheduling => _activeContext?.SupportsOrderedScheduling ?? supportsOrderedScheduling;
+
+    public string? GetSchedulingGuidance(bool ordered)
+    {
+        return _activeContext?.Configuration.GetSchedulingGuidance(ordered);
+    }
 
     public bool IsActive
     {
@@ -647,10 +652,18 @@ internal sealed class OutboxContext(DbContext context, OutboxConfiguration confi
         // A pending selection can buffer sends before EF opens the committing connection.
         var (unordered, ordered) = GetScheduling(transaction.Connection!);
 
-        if ((_scheduled.Unordered && !unordered) || (_scheduled.Ordered && !ordered))
+        var missingOrdered = _scheduled.Ordered && !ordered;
+
+        if (missingOrdered || (_scheduled.Unordered && !unordered))
         {
-            throw new InvalidOperationException(Configuration.SchedulingError);
+            throw SchedulingUnavailable(missingOrdered);
         }
+    }
+
+    private InvalidOperationException SchedulingUnavailable(bool ordered)
+    {
+        return new("Scheduled EF Core outbox sends require a matching due-row dispatch worker for the selected DbContext. " +
+            Configuration.GetSchedulingGuidance(ordered));
     }
 
     internal void Add(OutboxRecord record, long enqueueOrder)
@@ -662,9 +675,11 @@ internal sealed class OutboxContext(DbContext context, OutboxConfiguration confi
 
         var scheduled = record.Message.DeliverAt is not null;
 
-        if (scheduled && !(record.Message.OrderingKey is not null ? SupportsOrderedScheduling : SupportsScheduling))
+        var ordered = record.Message.OrderingKey is not null;
+
+        if (scheduled && !(ordered ? SupportsOrderedScheduling : SupportsScheduling))
         {
-            throw new InvalidOperationException(Configuration.SchedulingError);
+            throw SchedulingUnavailable(ordered);
         }
 
         if (Configuration.TenantBinding is { } tenant)

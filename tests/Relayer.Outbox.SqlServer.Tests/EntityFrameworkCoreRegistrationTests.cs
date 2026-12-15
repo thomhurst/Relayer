@@ -101,14 +101,15 @@ public class EntityFrameworkCoreRegistrationTests
         using (scope.ServiceProvider.GetRequiredService<OrdersContext>().EnlistRelayerOutbox())
         {
             await Assert.That(outbox.IsActive).IsTrue();
-            await Assert.That(outbox.SupportsScheduling).IsFalse();
-            var scheduled = new OutboxRecord(Guid.CreateVersion7(), "events", "order;v=1",
-                new OutgoingMessage("orders", new byte[1], default, deliverAt: DateTimeOffset.UtcNow.AddDays(1)), DateTimeOffset.UtcNow);
-            await Assert.That(async () => await outbox.EnlistAsync(scheduled, default))
-                .Throws<InvalidOperationException>().WithMessageContaining("does not support scheduled sends");
+            // The composed workers deliver scheduled sends for the context's database.
+            await Assert.That(outbox.SupportsScheduling).IsTrue();
+            await Assert.That(outbox.SupportsOrderedScheduling).IsTrue();
         }
 
         await Assert.That(outbox.IsActive).IsFalse();
+        // Startup validation reads the composed defaults before any context is selected.
+        await Assert.That(outbox.SupportsScheduling).IsTrue();
+        await Assert.That(outbox.SupportsOrderedScheduling).IsTrue();
     }
 
     [Test]

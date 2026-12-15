@@ -11,6 +11,13 @@ internal sealed record PostgreSqlSchedulingRegistration(NpgsqlDataSource DataSou
         get;
     } = new(DataSource.ConnectionString);
 
+    internal static string Guidance(bool ordered)
+    {
+        return ordered
+            ? "Register AddRelayerPostgreSqlOrderedDispatch with the same host, port, database, schema, table prefix and lane count as this outbox."
+            : "Register AddRelayerPostgreSqlMaintenance with the same host, port, database, schema and table prefix as this outbox.";
+    }
+
     internal static (bool Unordered, bool Ordered) GetCapabilities(IEnumerable<PostgreSqlSchedulingRegistration> workers,
         string? schema, string prefix, int lanes, NpgsqlConnection? writer = null)
     {

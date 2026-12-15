@@ -17,8 +17,7 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     private bool _recovering;
     private readonly string _schema;
     private readonly string _prefix;
-    private readonly string _dataSource;
-    private readonly string _database;
+    private readonly SqlServerDatabaseTarget _target;
     private readonly SqlServerOrderedDispatcher? _ordered;
 
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
@@ -30,9 +29,7 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     {
         _store = store ?? new(connectionString, storeOptions);
         _retrySendFailure = storeOptions.RetrySendFailure;
-        var target = ValidateConnectionString(connectionString);
-        _dataSource = target.DataSource;
-        _database = target.InitialCatalog;
+        _target = new(ValidateConnectionString(connectionString));
         _schema = storeOptions.Schema ?? "dbo";
         _prefix = storeOptions.TablePrefix;
         _claimSql = _store.CreateDispatchClaimSql(options.ClaimDuration);
@@ -65,11 +62,10 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
 
     internal void ValidateConnection(SqlConnection writer)
     {
-        if (!StringComparer.OrdinalIgnoreCase.Equals(writer.DataSource, _dataSource) ||
-            !StringComparer.Ordinal.Equals(writer.Database, _database))
+        if (!_target.Matches(writer))
         {
             throw new InvalidOperationException("The SQL Server outbox transaction and its direct dispatcher must use the same server and database. " +
-                $"The transaction uses database '{writer.Database}' on '{writer.DataSource}'; the dispatcher uses '{_database}' on '{_dataSource}'. " +
+                $"The transaction uses database '{writer.Database}' on '{writer.DataSource}'; the dispatcher uses '{_target.Database}' on '{_target.DataSource}'. " +
                 "Set the same Data Source and Initial Catalog in both connection strings.");
         }
     }

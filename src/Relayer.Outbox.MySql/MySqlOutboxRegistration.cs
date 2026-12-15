@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using MySqlConnector;
 using Relayer.Outbox;
 using Relayer.Transports;
 
@@ -27,12 +28,14 @@ public static class MySqlOutboxRegistration
         }
 
         services.TryAddSingleton<MySqlInboxPools>();
+        services.TryAddSingleton<OutboxScheduling<MySqlConnection>>();
         services.TryAddScoped<MySqlOutbox>(provider =>
         {
             var snapshot = provider.GetRequiredService<IOptionsSnapshot<MySqlOutboxOptions>>();
             var dispatcher = snapshot.Value.DispatchStoreName is { } name
                 ? provider.GetRequiredKeyedService<MySqlDirectDispatcher>(name) : null;
-            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher, provider.GetRequiredService<MySqlInboxPools>());
+            return new(snapshot, provider.GetService<RelayerInstrumentation>(), dispatcher,
+                provider.GetRequiredService<MySqlInboxPools>(), provider.GetRequiredService<OutboxScheduling<MySqlConnection>>());
         });
         services.TryAddScoped<IOutboxEnlistment>(static provider => provider.GetRequiredService<MySqlOutbox>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<MySqlOutboxOptions>, Validator>());
