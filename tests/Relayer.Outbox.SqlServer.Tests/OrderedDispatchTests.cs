@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics.Metrics;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -240,6 +241,71 @@ public sealed class OrderedDispatchTests(SqlServerFixture database)
         await Assert.That(reader.GetInt32(0)).IsEqualTo(1);
         await Assert.That(reader.GetString(1).StartsWith("System.IO.InvalidDataException: Malformed outbox row:", StringComparison.Ordinal)).IsTrue();
         await Assert.That(reader.GetString(2)).IsEqualTo("parked");
+    }
+
+    [Test]
+    public async Task Committed_park_raises_one_alert_and_keeps_the_row_pending_in_metrics()
+    {
+        var data = new StoreData(database);
+        await data.Create();
+        await data.Insert(Id(1), DateTimeOffset.UtcNow, 0, orderedHeaders: true);
+        using var instrumentation = new RelayerInstrumentation();
+        long pending = 0, alerts = 0, committedParks = 0;
+        using var listener = new MeterListener();
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            if (instrument == instrumentation.OutboxPending)
+            {
+                pending += value;
+                return;
+            }
+
+            alerts += value;
+            // READPAST skips the row while its transaction is open, so only a committed park is counted.
+            using var connection = new SqlConnection(database.ConnectionString);
+            connection.Open();
+            using var query = new SqlCommand($"SELECT COUNT_BIG(*) FROM {data.Table} WITH (READPAST) WHERE status = 'parked'", connection);
+            committedParks = (long)query.ExecuteScalar();
+        });
+        listener.EnableMeasurementEvents(instrumentation.OutboxPending);
+        listener.EnableMeasurementEvents(instrumentation.OutboxPoison);
+        // Stands for the commit of the row.
+        instrumentation.AddOutboxPending(1);
+        var sends = 0;
+        // The first failure is retryable; the second is unclassified and counts against the attempt limit.
+        var transport = new RecordingTransport((_, _) => ValueTask.FromException(
+            ++sends == 1 ? new IOException("broker offline") : new InvalidOperationException("rejected")));
+        using var worker = new SqlServerOrderedDispatcher(database.ConnectionString, new()
+        {
+            TablePrefix = data.Options.TablePrefix,
+            Lanes = 1,
+            MaxDispatchAttempts = 1,
+            RetrySendFailure = static error => error is IOException
+        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance, instrumentation: instrumentation);
+        await using var connection = await Open();
+        await using var state = new SqlCommand($"SELECT CONCAT(status, ':', attempts) FROM {data.Table}", connection);
+
+        // A retry at the attempt limit is not a park.
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(0);
+        await Assert.That(sends).IsEqualTo(1);
+        await Assert.That((string?)await state.ExecuteScalarAsync()).IsEqualTo("pending:1");
+        await Assert.That(alerts).IsEqualTo(0L);
+        await Assert.That(pending).IsEqualTo(1L);
+
+        await data.Execute($"UPDATE {data.Table} SET deliver_at = NULL");
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(1);
+        await Assert.That(sends).IsEqualTo(2);
+        await Assert.That((string?)await state.ExecuteScalarAsync()).IsEqualTo("parked:2");
+        await Assert.That(instrumentation.OutboxPoison.Name).IsEqualTo("relayer.outbox.dead_lettered");
+        await Assert.That(alerts).IsEqualTo(1L);
+        await Assert.That(committedParks).IsEqualTo(1L);
+        await Assert.That(pending).IsEqualTo(1L);
+
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(0);
+        await Assert.That(sends).IsEqualTo(2);
+        await Assert.That((string?)await state.ExecuteScalarAsync()).IsEqualTo("parked:2");
+        await Assert.That(alerts).IsEqualTo(1L);
+        await Assert.That(pending).IsEqualTo(1L);
     }
 
     [Test]

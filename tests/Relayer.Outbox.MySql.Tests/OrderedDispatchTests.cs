@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -368,6 +369,66 @@ public sealed class OrderedDispatchTests
         await database.Execute("UPDATE relayer_outbox SET status = 'pending', attempts = 0, transport = 'events' WHERE status = 'parked'");
         await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(2);
         await Assert.That(transport.Ids.SequenceEqual([Id(1), Id(3), Id(2)])).IsTrue();
+    }
+
+    [Test]
+    public async Task Committed_park_raises_one_alert_and_keeps_the_row_pending_in_metrics()
+    {
+        await using var database = new MySqlFixture();
+        await database.StartAsync();
+        await Insert(database, Id(1));
+        using var instrumentation = new RelayerInstrumentation();
+        long pending = 0, alerts = 0, committedParks = 0;
+        using var listener = new MeterListener();
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            if (instrument == instrumentation.OutboxPending)
+            {
+                pending += value;
+                return;
+            }
+
+            alerts += value;
+            // Another connection sees the parked status only after the dispatcher's transaction commits.
+            using var query = database.Source.CreateCommand("SELECT COUNT(*) FROM relayer_outbox WHERE status = 'parked'");
+            committedParks = Convert.ToInt64(query.ExecuteScalar());
+        });
+        listener.EnableMeasurementEvents(instrumentation.OutboxPending);
+        listener.EnableMeasurementEvents(instrumentation.OutboxPoison);
+        // Stands for the commit of the row.
+        instrumentation.AddOutboxPending(1);
+        var sends = 0;
+        var transport = new RecordingTransport((_, _) =>
+        {
+            sends++;
+            return ValueTask.FromException(new IOException("broker offline"));
+        });
+        using var worker = new MySqlOrderedDispatcher(database.Source, new()
+        {
+            Lanes = 1,
+            MaxDispatchAttempts = 1
+        }, [transport], NullLogger<MySqlOrderedDispatcher>.Instance, instrumentation: instrumentation);
+
+        // A retry at the attempt limit is not a park.
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(0);
+        await Assert.That(sends).IsEqualTo(1);
+        await Assert.That(await Scalar(database, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'pending' AND attempts = 1")).IsEqualTo(1L);
+        await Assert.That(alerts).IsEqualTo(0L);
+        await Assert.That(pending).IsEqualTo(1L);
+
+        // Only preparation failures count against the attempt limit.
+        await database.Execute("UPDATE relayer_outbox SET deliver_at = NULL, transport = 'missing'");
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(1);
+        await Assert.That(await Scalar(database, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'parked' AND attempts = 2")).IsEqualTo(1L);
+        await Assert.That(alerts).IsEqualTo(1L);
+        await Assert.That(committedParks).IsEqualTo(1L);
+        await Assert.That(pending).IsEqualTo(1L);
+
+        await Assert.That(await worker.DispatchLaneAsync(0, default)).IsEqualTo(0);
+        await Assert.That(await Scalar(database, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'parked' AND attempts = 2")).IsEqualTo(1L);
+        await Assert.That(alerts).IsEqualTo(1L);
+        await Assert.That(pending).IsEqualTo(1L);
+        await Assert.That(sends).IsEqualTo(1);
     }
 
     [Test]
