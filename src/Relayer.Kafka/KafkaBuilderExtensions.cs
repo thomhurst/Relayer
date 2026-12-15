@@ -115,22 +115,9 @@ public static class KafkaBuilderExtensions
 
     private static void ValidateBatch(ConsumerDefinition<KafkaConsumerOptions> consumer, HandlerRegistry handlers)
     {
-        var selected = handlers.Descriptors.Where(consumer.Selects).ToArray();
-        var batchHandler = Array.Find(selected, static handler => handler.IsBatch);
-
-        if (consumer.BatchSize <= 1)
+        if (consumer.SelectBatchHandler(handlers, "Kafka", "Batch(maxSize, TimeSpan.Zero)", "a separate consumer with its own group") is null)
         {
-            if (batchHandler is not null)
-            {
-                throw new InvalidOperationException($"Kafka consumer '{consumer.Source}': '{batchHandler.HandlerType}' is a batch handler. Add Batch(maxSize, TimeSpan.Zero) with a maxSize above 1, or use IHandler<TMessage>.");
-            }
-
             return;
-        }
-
-        if (batchHandler is null || selected.Length != 1)
-        {
-            throw new InvalidOperationException($"Kafka consumer '{consumer.Source}': Batch requires exactly one IBatchHandler<TMessage> and no other handlers. Remove Batch to use IHandler<TMessage>, or declare the other handlers on a separate consumer with its own group.");
         }
 
         if (consumer.BatchWait != TimeSpan.Zero)

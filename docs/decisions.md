@@ -2350,7 +2350,7 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 
 **Decision.** Run `IBatchHandler<TMessage>` on `RunPartitionedBatchesAsync` and the core batch pipeline (D28), without a second batching loop.
 
-- `TimeSpan.Zero` is now a valid batch wait and means "process what is ready". Kafka requires it and rejects any other wait at startup. The core client-side receive executor still requires a positive wait. A native wait is requested in [Dekaf #5162](https://github.com/thomhurst/Dekaf/issues/5162); support positive waits by passing them through once it ships.
+- `TimeSpan.Zero` is now a valid batch wait and means "process what is ready". Kafka requires it and rejects any other wait at startup. The in-memory transport accepts it too, through the core receive executor, so a test can use the production declaration (#2246). The executor asks for the first delivery with `Timeout.InfiniteTimeSpan` and takes later ones only when they are ready. A native wait is requested in [Dekaf #5162](https://github.com/thomhurst/Dekaf/issues/5162); support positive waits by passing them through once it ships.
 - The batch size sets the native `MaxHandlerBatchSize`. Dekaf lowers the size when its buffer cannot hold a full batch for each handler, so Relayer's defaults size the buffer to fit and startup rejects supplied options that do not.
 - Dekaf marks a batch processed as a whole, so Relayer returns only after every record has a durable outcome. A failure that escapes the failure pipeline replays the whole batch.
 - Exactly-once processing is supported, because the batch attempt's sends and failure copies already use the consumer's send redirect. A circuit breaker is rejected, because the core circuit admits and holds single deliveries.

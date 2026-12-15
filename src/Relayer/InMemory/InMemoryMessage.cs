@@ -162,13 +162,13 @@ public sealed class InMemoryMessage
 /// <summary>Native receive view. Its storage and settlement handle are valid only during processing.</summary>
 public readonly struct InMemoryDelivery
 {
-    private readonly InMemoryReceiver _receiver;
+    private readonly InMemoryDeliverySlot _slot;
 
-    internal InMemoryDelivery(InMemoryReceiver receiver, InMemoryMessage message)
+    internal InMemoryDelivery(InMemoryDeliverySlot slot, InMemoryMessage message)
     {
-        _receiver = receiver;
+        _slot = slot;
         Message = message;
-        Attempt = receiver.Attempt;
+        Attempt = slot.Attempt;
     }
 
     /// <summary>Native message storage.</summary>
@@ -180,11 +180,11 @@ public readonly struct InMemoryDelivery
     /// <summary>Native partition number.</summary>
     public int Partition => Message.Partition;
 
-    internal string PartitionId => _receiver.PartitionId;
+    internal string PartitionId => _slot.PartitionId;
 
     internal bool TryConsumeLoggedSettlementError(Exception error)
     {
-        return _receiver.TryConsumeLoggedSettlementError(error);
+        return _slot.TryConsumeLoggedSettlementError(error);
     }
 
     /// <summary>Native position, starting at zero. Logs commit after processing succeeds.</summary>
@@ -198,30 +198,30 @@ public readonly struct InMemoryDelivery
 
     internal void Settle(Disposition disposition)
     {
-        _receiver.Settle(disposition);
+        _slot.Settle(disposition);
     }
 
-    internal DispositionKind SettlementKind => _receiver?.SettlementKind ?? DispositionKind.Unset;
+    internal DispositionKind SettlementKind => _slot?.SettlementKind ?? DispositionKind.Unset;
 
-    internal ReadOnlyMemory<KeyValuePair<string, WireString>> RedeliveryHeaders => _receiver.RedeliveryHeaders;
+    internal ReadOnlyMemory<KeyValuePair<string, WireString>> RedeliveryHeaders => _slot.RedeliveryHeaders;
 
     /// <summary>Manually completes this delivery. Return SettledByHandler to prevent another settlement.</summary>
     public void Complete()
     {
-        _receiver.Settle(Disposition.Complete);
+        _slot.Settle(Disposition.Complete);
     }
 
     /// <summary>Manually requests native redelivery.</summary>
     /// <exception cref="InvalidOperationException">Redelivery is unavailable, or the delay exceeds the endpoint's scheduling limits.</exception>
     public void Redeliver(TimeSpan delay)
     {
-        _receiver.Settle(Disposition.Redeliver(delay));
+        _slot.Settle(Disposition.Redeliver(delay));
     }
 
     /// <summary>Manually dead-letters this delivery.</summary>
     public void DeadLetter(DeadLetterInfo info)
     {
-        _receiver.Settle(Disposition.DeadLettered(info));
+        _slot.Settle(Disposition.DeadLettered(info));
     }
 }
 

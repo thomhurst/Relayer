@@ -64,7 +64,7 @@ local.Consume("orders", consumer =>
 
 Queue consumers compete for individual messages. Unordered queues use one partition and support multiple concurrent receivers. In ordered queues, a key hashes to one partition. Logs fan out records to each declared consumer group, assign positions in native partition order, and advance each group's position only after settlement. A group has one consumer declaration. Ordered queues and logs require concurrency equal to the partition count, with one serial receiver per partition. Retries hold that ordered partition's head; unordered queue retries allow ready messages to proceed. The core partition scheduler can later add finer key-level parallelism without changing native ordering.
 
-`Capacity * Partitions` bounds all outstanding native messages, including scheduled sends, retries and messages retained by slow log groups. Sends await admission and observe caller cancellation. A buffered send back to a full queue waits for admission during the flush. When the route timeout cancels that wait, the hosted receiver faults with `TimeoutException` and leaves the original delivery unsettled. Scheduled sends complete when accepted, before their due time. Direct sends through `ISender` and the native transport both use the transport's configured `TimeProvider` to check future `DeliverAt` values against `MaxDeliveryDelay`. The scheduler considers all accepted due times; a future message does not block immediate sends. Native size limits count UTF-8 body, header names, header values and ordering key. Batch sends preserve input order and may partially complete. Native replay, transactions, pause/resume and batch-handler composition are not implemented; requesting them fails explicitly.
+`Capacity * Partitions` bounds all outstanding native messages, including scheduled sends, retries and messages retained by slow log groups. Sends await admission and observe caller cancellation. A buffered send back to a full queue waits for admission during the flush. When the route timeout cancels that wait, the hosted receiver faults with `TimeoutException` and leaves the original delivery unsettled. Scheduled sends complete when accepted, before their due time. Direct sends through `ISender` and the native transport both use the transport's configured `TimeProvider` to check future `DeliverAt` values against `MaxDeliveryDelay`. The scheduler considers all accepted due times; a future message does not block immediate sends. Native size limits count UTF-8 body, header names, header values and ordering key. Batch sends preserve input order and may partially complete. Native replay, transactions and pause/resume are not implemented; requesting them fails explicitly.
 
 Each partition dispatches pending scheduled messages in `DeliverAt` order, with equal deadlines dispatched in admission order. Before selecting the next due message, the scheduler includes schedules accepted while it reads the clock. For future messages, it calculates the remaining delay after draining incoming schedules, so time spent draining does not extend the wait. It rechecks the deadline after arming the timer so a deadline reached during arming can dispatch without another clock advance.
 
@@ -89,3 +89,34 @@ Inspect owned dead-letter snapshots with `transport.DeadLetters(endpoint)` and n
 For populated-queue allocation measurements, use the [64-message batch and channel controls](../contributing/performance.md#populated-queues-and-asynchronous-coordination). The native receive loop no longer adds a pooled async wrapper around channel reads. Callback continuations, concurrent channel waits, serialization and DI can still allocate; inclusive round-trip totals do not measure native message storage alone.
 
 The native adapter preserves `traceparent` and `tracestate` unchanged. Its system identifier is `InMemoryTransport.MessagingSystem` (`relayer.inmemory`). Queue and partitioned log modes pass the reusable [transport conformance suite](conformance.md), including shared send/process/settlement tracing and creation-context preservation.
+
+## Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call. Queues and logs both support it:
+
+```csharp
+local.Consume("audit", consumer => consumer
+    .Handler<AuditHandler>()
+    .Batch(100, TimeSpan.Zero)); // Up to 100 messages, without waiting for more.
+```
+
+| `maxWait` | A batch holds |
+|---|---|
+| `TimeSpan.Zero` | The messages that are ready when the receiver is free. Kafka accepts only this value. |
+| Positive | Up to `maxSize` messages. The wait starts with the first message and uses the transport's `TimeProvider`. |
+
+An idle consumer waits for its first message without polling. A full batch starts at once. Each receiver builds its own batches, so on an ordered queue or a log a batch never spans partitions and keeps the partition's order.
+
+Only failed items are retried or dead-lettered. An in-process retry runs after the other items of its batch, as on Kafka. If order within a key matters to your handler, also fail the later items with the same key.
+
+A delayed redelivery returns an item to an unordered queue. On an ordered queue or a log, the item stays at the head of its partition: later messages wait until the delay ends, then join it in the next batch. A log group's committed position stays before that item, even when later items of its batch completed.
+
+Messages in a batch count towards `Capacity` until they settle. Startup fails in these cases, and the error names the fix:
+
+- the batch size is larger than the endpoint's `Capacity * Partitions`, so a batch could never fill
+- the consumer has a batch handler but no `Batch` call, or `Batch` without exactly one batch handler
+- the consumer uses single-message middleware, a database inbox or tenancy
+
+Stopping keeps a partial batch for the next start. If the handler call cannot finish, for example because a settlement fails, items that already settled stay settled and the others are retained.
+
+Batch consumers emit one process span per batch and count dead letters in `relayer.dead_lettered`. They do not record the single-message process metrics.

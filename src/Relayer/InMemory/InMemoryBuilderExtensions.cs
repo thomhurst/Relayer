@@ -87,16 +87,18 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
         ValidateHostedRouteHeaders(configuration, headerNames);
 
         // Compose every pipeline before registering any native receivers so a failed composition can be retried.
-        var receivers = new List<(string Source, InMemoryReceiveDelegate Receive, string? Group, int Concurrency)>(
-            configuration.Consumers.Count);
+        var registrations = new List<Action>(configuration.Consumers.Count);
 
         foreach (var declaration in configuration.Consumers)
         {
             var consumer = (ConsumerDefinition<InMemoryConsumerOptions>)declaration;
+            var batchHandler = consumer.SelectBatchHandler(handlers, "In-memory", "Batch(maxSize, maxWait)", "another endpoint or log group");
 
-            if (consumer.BatchSize != 1)
+            var outstanding = transport.GetMaxOutstandingMessages(consumer.Source);
+
+            if (batchHandler is not null && consumer.BatchSize > outstanding)
             {
-                throw new NotSupportedException($"In-memory consumer '{consumer.Source}': batch-handler composition is not implemented. Use single-message handlers.");
+                throw new InvalidOperationException($"In-memory consumer '{consumer.Source}': a batch of {consumer.BatchSize} can never fill, because the endpoint admits {outstanding} unsettled messages. Raise InMemoryEndpointOptions.Capacity or lower the batch size.");
             }
 
             if (!transport.GetCapabilities(consumer.Source).DeadLetter &&
@@ -105,12 +107,6 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
                 throw new InvalidOperationException($"In-memory consumer '{consumer.Source}': DeadLetterEndpoint must differ from the source so a dead-letter copy does not wait on its own admission credit. Enable native dead-lettering or select a separate endpoint.");
             }
 
-            var failure = new FailurePipeline(provider, name, consumer.Source, consumer.Options.Group ?? consumer.Source,
-                true, consumer.Failure, Copy, provider.GetService<IFailureScheduler>(),
-                provider.GetRequiredService<IOptionsMonitor<InMemoryTransportOptions>>().Get(name).TimeProvider);
-            var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-                provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name),
-                failure, consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
             var endpoint = new MessagingEndpoint
             {
                 System = InMemoryTransport.MessagingSystem,
@@ -123,7 +119,32 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
                 Destination = endpoint.Destination,
                 ConsumerGroup = endpoint.ConsumerGroup,
             });
-            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), endpoint).Telemetry(telemetry).Settle(SettleAsync);
+            var clock = provider.GetRequiredService<IOptionsMonitor<InMemoryTransportOptions>>().Get(name).TimeProvider;
+            var failure = new FailurePipeline(provider, name, consumer.Source, consumer.Options.Group ?? consumer.Source,
+                true, consumer.Failure, Copy, provider.GetService<IFailureScheduler>(), clock)
+            {
+                // A batch pipeline has no endpoint recorder, so its dead letters are counted here and at settlement.
+                EnlistDeadLetterCount = batchHandler is null ? null : () => telemetry.RecordDeadLettered(),
+            };
+            var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+                provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name),
+                failure, consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
+            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), endpoint);
+
+            if (batchHandler is not null)
+            {
+                pipeline.Settle(context => SettleBatchItemAsync(context, telemetry));
+                pipeline.ConfigureConsumer(provider, consumer);
+                var batch = new ReceivePipeline<InMemoryDelivery, InMemoryMessageBinding>(pipeline.BuildBatch(batchHandler, consumer),
+                    headerNames, checked(consumer.BatchSize * consumer.Concurrency));
+                registrations.Add(() => transport.RegisterBatchConsumer(consumer.Source, batch.ProcessBatchAsync,
+                    singleReceive => new(provider, name, consumer, consumer.Options.Group ?? consumer.Source,
+                        singleReceive: singleReceive, timeProvider: clock),
+                    consumer.Options.Group, consumer.Concurrency));
+                continue;
+            }
+
+            pipeline.Telemetry(telemetry).Settle(SettleAsync);
             pipeline.ConfigureConsumer(provider, consumer);
 
             foreach (var handler in handlers.Descriptors)
@@ -136,14 +157,14 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
 
             var receive = new ReceivePipeline<InMemoryDelivery, InMemoryMessageBinding>(
                 pipeline.Build(consumer.Concurrency), headerNames, consumer.Concurrency);
-            receivers.Add((consumer.Source, receive.ProcessAsync, consumer.Options.Group, consumer.Concurrency));
+            registrations.Add(() => transport.RegisterConsumer(consumer.Source, receive.ProcessAsync, consumer.Options.Group, consumer.Concurrency));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        foreach (var receiver in receivers)
+        foreach (var register in registrations)
         {
-            transport.RegisterConsumer(receiver.Source, receiver.Receive, receiver.Group, receiver.Concurrency);
+            register();
         }
 
         return transport;
@@ -167,6 +188,19 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
     {
         var message = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Message.Message;
         return new(destination, message.Body, message.Headers, message.OrderingKey);
+    }
+
+    private static ValueTask SettleBatchItemAsync(MessageContext context, EndpointTelemetry telemetry)
+    {
+        var deadLetter = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Disposition.Kind == DispositionKind.DeadLetter;
+        var settlement = SettleAsync(context);
+
+        if (deadLetter)
+        {
+            telemetry.RecordDeadLettered();
+        }
+
+        return settlement;
     }
 
     private static ValueTask SettleAsync(MessageContext context)

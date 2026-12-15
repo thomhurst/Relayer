@@ -7,7 +7,8 @@ namespace Relayer.Pipeline;
 /// <summary>Receives native deliveries into borrowed caller storage, respecting native count and byte limits.</summary>
 /// <returns>The number written, from zero through destination.Length.</returns>
 /// <remarks>
-/// Return zero when maximumWait expires without a delivery. Honor cancellation and maximumWait, and do not
+/// Return zero when maximumWait expires without a delivery. A maximumWait of Timeout.InfiniteTimeSpan waits for a
+/// first delivery without a limit; TimeSpan.Zero takes only a delivery that is ready. Honor cancellation and maximumWait, and do not
 /// retain destination. Keep delivered bodies and headers alive until processing and native settlement finish.
 /// The client-side executor always passes one slot; a native executor can fill multiple slots.
 /// </remarks>
@@ -18,11 +19,13 @@ public delegate ValueTask<int> BatchReceiveDelegate<TIncoming>(Memory<TIncoming>
 /// Compose before starting receives. Configuration and capabilities alone are not executors. Native batching
 /// takes precedence and is capped by both declared limits; native byte limits may return a smaller batch.
 /// The fallback accumulates individually received deliveries without changing ordering or settlement.
+/// A BatchWait of TimeSpan.Zero waits for one delivery, then processes it with the others that are ready.
 /// </remarks>
 public sealed class BatchReceiveExecutor<TIncoming>
 {
     private readonly BatchReceiveDelegate<TIncoming> _receive;
     private readonly TimeSpan _wait;
+    private readonly TimeSpan _firstWait;
     private readonly TimeProvider _time;
 
     /// <summary>Validates the endpoint and chooses an available executor for this consumer declaration.</summary>
@@ -37,9 +40,9 @@ public sealed class BatchReceiveExecutor<TIncoming>
         ArgumentException.ThrowIfNullOrWhiteSpace(consumer.Source);
         var location = $"Consumer '{consumerName}' from '{consumer.Source}' on transport '{transportName}'";
 
-        if (consumer.BatchSize < 1 || consumer.BatchWait <= TimeSpan.Zero)
+        if (consumer.BatchSize < 1 || consumer.BatchWait < TimeSpan.Zero)
         {
-            throw new InvalidOperationException($"{location}: BatchSize must be positive and BatchWait must be positive.");
+            throw new InvalidOperationException($"{location}: BatchSize must be positive and BatchWait must not be negative.");
         }
 
         ITransport? selected = null;
@@ -78,6 +81,8 @@ public sealed class BatchReceiveExecutor<TIncoming>
         _receive = (UsesNativeBatching ? nativeReceive : singleReceive)
             ?? throw new InvalidOperationException($"{location}: BatchSize {consumer.BatchSize} has no executor. Register native batch receive within MaxBatchSize or a single-message receive executor for core client-side batching.");
         _wait = consumer.BatchWait;
+        // Without this, an idle consumer with a zero wait would poll its client in a loop.
+        _firstWait = _wait == TimeSpan.Zero ? Timeout.InfiniteTimeSpan : _wait;
         _time = timeProvider ?? TimeProvider.System;
     }
 
@@ -112,7 +117,7 @@ public sealed class BatchReceiveExecutor<TIncoming>
 
         if (UsesNativeBatching)
         {
-            var nativeCount = ValidateCount(await _receive(destination[..MaximumSize], _wait, cancellationToken).ConfigureAwait(false), MaximumSize);
+            var nativeCount = ValidateCount(await _receive(destination[..MaximumSize], _firstWait, cancellationToken).ConfigureAwait(false), MaximumSize);
             cancellationToken.ThrowIfCancellationRequested();
             return nativeCount;
         }
@@ -122,11 +127,17 @@ public sealed class BatchReceiveExecutor<TIncoming>
 
         while (count < MaximumSize)
         {
-            var remaining = count == 0 ? _wait : _wait - _time.GetElapsedTime(started);
+            var remaining = _firstWait;
 
-            if (remaining <= TimeSpan.Zero)
+            if (count != 0)
             {
-                break;
+                remaining = _wait == TimeSpan.Zero ? TimeSpan.Zero : _wait - _time.GetElapsedTime(started);
+
+                // An expired deadline ends the batch. A zero wait still takes what is ready.
+                if (remaining <= TimeSpan.Zero && _wait != TimeSpan.Zero)
+                {
+                    break;
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
