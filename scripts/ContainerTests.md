@@ -9,8 +9,8 @@ PostgreSQL inbox crash tests on a dedicated runner, use the following commands.
 sudo systemctl restart docker
 bash scripts/Prepare-ContainerTests.sh
 bash scripts/Test-ContainerPortAllocation.sh
-docker pull apache/kafka:4.0.2
-docker pull postgres:18-alpine
+bash scripts/Pull-ContainerImage.sh apache/kafka:4.0.2
+bash scripts/Pull-ContainerImage.sh postgres:18-alpine
 dotnet test -c Release --project tests/Relayer.Outbox.PostgreSql.Tests --treenode-filter '/*/*/KafkaInboxCrashTests/*'
 ```
 
@@ -63,7 +63,7 @@ execution and all broker assertions. It does not promise that an explicitly boun
 host listener or actual port exhaustion cannot fail.
 
 Preparation failures and container startup failures remain test failures. There
-is no automatic retry. Hosted failure logs do not identify their conflicting
+is no automatic retry for either. Hosted failure logs do not identify their conflicting
 socket owners; an isolated reproduction establishes the allocator mechanism,
 not the destroyed runner's exact socket state.
 
@@ -72,8 +72,10 @@ On a cold runner, downloading and unpacking Kafka consumed 48 seconds of its
 lifecycle tests' two-minute deadline (#195). PostgreSQL's `docker run` commands
 also have a 60-second deadline that includes any missing-image acquisition.
 Preparing both images removes acquisition from these budgets; it does not
-guarantee container startup completes within them. Image preparation fails the
-job if either pull fails; it does not retry. Keep these image tags aligned with
+guarantee container startup completes within them.
+[Pull-ContainerImage.sh](Pull-ContainerImage.sh) tries each image up to three times,
+three minutes per attempt, because Docker does not time out a stalled layer download.
+The job fails when every attempt fails. Keep these image tags aligned with
 their fixtures. CI also pulls the Aspire sample's images, listed in
 [sample-images.txt](../tests/Relayer.Aspire.Tests/sample-images.txt), before the order
 recovery test, whose four-minute deadline otherwise includes the downloads
