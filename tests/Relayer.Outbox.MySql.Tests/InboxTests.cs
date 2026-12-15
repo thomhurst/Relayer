@@ -100,6 +100,30 @@ public class InboxTests : InboxContractTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Swallowed_deadlock_fails_a_delivery_that_sends_messages(bool inbox)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var consumer = new Consumer(database, "orders", inbox);
+        consumer.AfterSave = context => new(Deadlock.EndTransactionAsync(database.Fixture.Source, async sql =>
+        {
+            var transaction = context.Services.GetRequiredService<MySqlOutbox>().CurrentTransaction!;
+            await using var command = transaction.Connection!.CreateCommand();
+            command.CommandText = sql;
+            await command.ExecuteNonQueryAsync();
+        }));
+        var id = Guid.CreateVersion7();
+        await Assert.That(async () => await consumer.DeliverAsync(id)).Throws<InvalidOperationException>()
+            .WithMessageContaining("retry the complete unit");
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(0, 0, 0));
+        consumer.AfterSave = null;
+        await consumer.DeliverAsync(id);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, inbox ? 1 : 0, 1));
+    }
+
+    [Test]
     public async Task Outbox_failure_rolls_back_inbox_and_business_work()
     {
         await using var database = new Database();

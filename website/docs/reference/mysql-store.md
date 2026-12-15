@@ -141,7 +141,9 @@ throws `ArgumentOutOfRangeException` at commit and rolls back the transaction.
 Both synchronous and asynchronous commit, rollback and disposal are supported. An insert
 failure or cancellation before commit rolls back the entire transaction, including earlier
 successful inserts in the batch. Disposing the transaction or scope without committing
-discards buffered sends and rolls back business writes. As with the native client, loss of
+discards buffered sends and rolls back business writes. If MySQL has already ended the transaction,
+for example because of a deadlock that your code caught, a commit with buffered messages throws
+`InvalidOperationException` and stores none of them. As with the native client, loss of
 connection or cancellation during COMMIT can leave the outcome unknown; retry the complete
 unit with application idempotency rather than assuming it failed.
 
@@ -237,6 +239,13 @@ connection. Configure ordinary consumer failure handling for complete-attempt re
 Pass an optional native `IsolationLevel` to `MySql`. InnoDB lock timeouts, deadlocks and other
 native errors propagate to the ordinary failure policy. The same InnoDB, implicit-commit,
 ambient-transaction and command-connection restrictions as transactional enqueue apply.
+
+Do not catch a deadlock in the handler and continue. MySQL has already rolled back the complete
+transaction, including the inbox row. If the handler sent messages, the delivery fails and follows
+the failure policy. If it sent none, Relayer does not detect the deadlock
+([#2253](https://github.com/thomhurst/Relayer/issues/2253)): the message is acknowledged without
+its work.
+
 The boundary supports single-message ADO.NET/Dapper handlers, with optional unordered commit
 dispatch. For EF Core handlers, use the [EF Core consumer inbox](ef-core-inbox.md#mysql). Saga persistence and
 batch consumers are not supported. [Maintenance](#recovery-poison-rows-and-retention) deletes old inbox rows. With `inbox: false` it still owns the atomic business/outbox

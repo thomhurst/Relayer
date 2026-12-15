@@ -464,8 +464,10 @@ The MySQL integration differs from PostgreSQL in these ways:
   same value yourself when you register workers separately or also write to the store with ADO.NET.
 - The context and the workers must use the same server, port and database. When a worker is registered, Relayer compares
   them before it writes the messages. A mismatch fails the commit and rolls back the business changes.
-- After a deadlock, MySQL rolls back the complete transaction, not only the failed save. A later commit then fails. Roll
-  back and retry the complete unit, as [Retrying execution strategies](#retrying-execution-strategies) shows.
+- After a deadlock, MySQL rolls back the complete transaction, not only the failed statement. A later commit then fails
+  if the deadlock was in `SaveChanges` or the unit has buffered messages. Without messages, a commit after a deadlock in
+  raw SQL succeeds and stores nothing. Roll back and retry the complete unit, as
+  [Retrying execution strategies](#retrying-execution-strategies) shows.
 - Message consumers register the [EF Core consumer inbox](ef-core-inbox.md#mysql) with `MySqlEntityFrameworkCore`.
   Sagas do not support MySQL.
 
