@@ -268,11 +268,14 @@ public class TopologyTests
 
         internal StreamSystemConfig Configuration(string username = "relayer")
         {
+            var endpoint = new DnsEndPoint(container.Hostname, container.GetMappedPublicPort(5552));
             return new()
             {
                 UserName = username,
                 Password = username,
-                Endpoints = [new DnsEndPoint(container.Hostname, container.GetMappedPublicPort(5552))],
+                Endpoints = [endpoint],
+                // Producers and consumers otherwise connect to the container's advertised host name.
+                AddressResolver = new AddressResolver(endpoint),
                 RpcTimeOut = TimeSpan.FromSeconds(5),
             };
         }
