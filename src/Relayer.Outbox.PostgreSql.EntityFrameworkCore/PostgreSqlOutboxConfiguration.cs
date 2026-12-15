@@ -1,4 +1,3 @@
-using System.Data;
 using System.Data.Common;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
@@ -6,7 +5,6 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure.Internal;
-using NpgsqlTypes;
 using Relayer.Outbox.PostgreSql;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
@@ -23,18 +21,14 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         get;
     }
 
-    internal string InboxInsertSql
-    {
-        get;
-    }
+    internal string InboxInsertSql => _inbox.InsertSql;
 
     internal (bool Unordered, bool Ordered) RegisteredScheduling
     {
         get;
     }
 
-    private readonly string _inboxInsertWithTransactionIdSql;
-    private readonly string _verifyInboxCommitSql;
+    private readonly PostgreSqlInbox _inbox;
     private readonly string? _schema;
     private readonly string _tablePrefix;
     private readonly PostgreSqlLocalStore[] _localStores;
@@ -48,9 +42,7 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         var sql = cache?.Get(options) ?? new Sql(options);
         Table = sql.Table;
         InsertSql = sql.Insert;
-        InboxInsertSql = sql.InboxInsert;
-        _inboxInsertWithTransactionIdSql = sql.InboxInsertWithTransactionId;
-        _verifyInboxCommitSql = sql.VerifyInboxCommit;
+        _inbox = sql.Inbox;
         Lanes = options.Lanes;
         _schema = options.Schema;
         _tablePrefix = options.TablePrefix;
@@ -94,23 +86,15 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         internal readonly string Prefix;
         internal readonly string Table;
         internal readonly string Insert;
-        internal readonly string InboxInsert;
-        internal readonly string InboxInsertWithTransactionId;
-        internal readonly string VerifyInboxCommit;
+        internal readonly PostgreSqlInbox Inbox;
 
         internal Sql(EntityFrameworkCoreOutboxOptions options)
         {
             Schema = options.Schema;
             Prefix = options.TablePrefix;
-            var schema = PostgreSqlOutboxSchema.QuoteIdentifier(Schema ?? "public");
-            Table = schema + "." + PostgreSqlOutboxSchema.QuoteIdentifier(Prefix + "outbox");
+            Table = PostgreSqlOutboxSchema.QuoteIdentifier(Schema ?? "public") + "." + PostgreSqlOutboxSchema.QuoteIdentifier(Prefix + "outbox");
             Insert = PostgreSqlOutboxBatch.CreateInsertSql(Table);
-            var inbox = schema + "." + PostgreSqlOutboxSchema.QuoteIdentifier(Prefix + "inbox");
-            InboxInsert = $"INSERT INTO {inbox} (consumer, message_id, processed_at) VALUES (@consumer, @id, clock_timestamp()) ON CONFLICT (consumer, message_id) DO NOTHING";
-            InboxInsertWithTransactionId = InboxInsert + " RETURNING pg_catalog.pg_current_xact_id()";
-            // Check the full transaction ID so a reused 32-bit xmin cannot verify an old attempt.
-            VerifyInboxCommit = $"SELECT EXISTS (SELECT 1 FROM {inbox} WHERE consumer = @consumer AND message_id = @id " +
-                "AND xmin = CAST(@transaction_id AS xid) AND pg_catalog.pg_xact_status(@transaction_id) = 'committed')";
+            Inbox = new(Schema, Prefix);
         }
     }
 
@@ -210,50 +194,15 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         Dispatcher?.Committed(rows, count);
     }
 
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal override async ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
+    internal override ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
         DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken)
     {
-        var sql = captureMarker ? _inboxInsertWithTransactionIdSql : InboxInsertSql;
-        var command = (NpgsqlCommand?)commands.TryRent() ?? CreateInboxCommand(consumer);
-
-        try
-        {
-            // The current delivery selects both the tenant table and the RETURNING clause.
-            command.CommandText = sql;
-            command.Connection = (NpgsqlConnection)connection;
-            command.Transaction = (NpgsqlTransaction)transaction;
-            ((NpgsqlParameter<Guid>)command.Parameters[1]).TypedValue = id;
-
-            if (!captureMarker)
-            {
-                return (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0, 0);
-            }
-
-            var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
-
-            await using (reader.ConfigureAwait(false))
-            {
-                return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                    ? (true, reader.GetFieldValue<ulong>(0))
-                    : (false, 0);
-            }
-        }
-        finally
-        {
-            command.Transaction = null;
-            command.Connection = null;
-            commands.TryReturn(command);
-        }
+        return _inbox.TryInsertAsync(commands, (NpgsqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
     }
 
-    private static NpgsqlCommand CreateInboxCommand(string consumer)
+    internal override Task PrepareConsumerCommitAsync(DbTransaction transaction, CancellationToken cancellationToken)
     {
-        var command = new NpgsqlCommand();
-        command.Parameters.Add(new NpgsqlParameter<string>("consumer", consumer));
-        command.Parameters.Add(new NpgsqlParameter<Guid>("id", Guid.Empty));
-        return command;
+        return PostgreSqlInbox.RejectAbortedCommitAsync((NpgsqlTransaction)transaction, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -262,10 +211,6 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         ulong marker, CancellationToken cancellationToken)
     {
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new NpgsqlCommand(_verifyInboxCommitSql, (NpgsqlConnection)connection);
-        command.Parameters.Add(new NpgsqlParameter<string>("consumer", consumer));
-        command.Parameters.Add(new NpgsqlParameter<Guid>("id", id));
-        command.Parameters.Add(new NpgsqlParameter<ulong>("transaction_id", NpgsqlDbType.Xid8) { TypedValue = marker });
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return await _inbox.IsCommittedAsync((NpgsqlConnection)connection, consumer, id, marker, cancellationToken).ConfigureAwait(false);
     }
 }

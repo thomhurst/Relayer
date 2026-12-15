@@ -115,6 +115,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) | Saga persistence has one package per EF Core provider | Accepted |
 | [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-with-a-pull-of-one) | The NATS circuit drains the pull enumeration and probes with a pull of one | Accepted |
+| [D106](#d106-postgresql-consumers-reuse-the-adonet-outbox-transaction-and-reject-discarded-commits) | PostgreSQL consumers reuse the ADO.NET outbox transaction and reject discarded commits | Accepted |
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 
@@ -2453,6 +2454,22 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to NATS JetStream consumer
 **Consequences.** Consumers without a circuit breaker make the same native calls as before. An idle worker can receive a returned message before the server processes its unsubscribe; it returns that message again without running the handler, which raises the native delivery count. A worker whose handler is still running drains after that handler ends. The server keeps returned messages in memory only, so after a server restart `AckWait` controls their redelivery.
 
 **Alternatives rejected.** The native `PauseConsumerAsync` pauses the durable consumer for every application instance, including healthy ones, and needs server 2.11 and API permissions. A NAK with the break duration as its delay also hides the message from healthy consumers.
+
+## D106. PostgreSQL consumers reuse the ADO.NET outbox transaction and reject discarded commits
+
+**Context.** #2222 asks for the ADO.NET/Dapper consumer inbox on PostgreSQL, which D58 and D59 provide for MySQL and SQL Server. D32 already has the scoped transaction and command connection, and the EF Core package has the inbox insert (D36).
+
+PostgreSQL discards a transaction after any failed statement. `COMMIT` then performs a rollback and reports it only in its command tag. Npgsql 10.0.4 and 11.0.0 return normally from `CommitAsync`. A handler that catches a SQL exception and returns would therefore have its message settled without its work. The EF Core consumer had the same defect for raw SQL commands.
+
+**Decision.** `PostgreSql(dataSource, consumer, inbox)` wraps the handler in the existing outbox transaction, with the ownership and settlement rules of D58.
+
+- **One insert.** `PostgreSqlInbox` in the ADO.NET package holds the insert and the commit verification for both PostgreSQL packages.
+- **Discarded commits.** Both consumers call Npgsql's `SaveAsync` after the handler. PostgreSQL rejects `SAVEPOINT` in a discarded transaction with `25P02`, so the delivery fails and follows the failure policy. Npgsql sends the savepoint together with `COMMIT`, so it adds no round trip. The ADO.NET consumer skips it when it writes outgoing messages, because that insert fails in the same way.
+- **Tenants.** The schema and prefix come from the outbox options of the delivery scope. With tenancy, composition checks only that the outbox is registered, because a tenant exists only during a delivery.
+
+**Alternatives rejected.** A query before every commit adds a round trip. Tracking failed commands in the connection wrapper misses errors raised while reading results, and cannot tell when a handler has recovered with its own savepoint.
+
+**Consequences.** Conflicts and unknown commit outcomes go to the failure policy, as in D58. A caller that begins and commits its own outbox transaction keeps Npgsql's commit behavior. Batch consumers and sagas are not supported. Each delivery allocates the scoped outbox, its transaction and its command connection, as in D58. Handlers can keep a reference to the transaction, so pooling it needs a guard against use in a later delivery; [#2235](https://github.com/thomhurst/Relayer/issues/2235) tracks reducing these allocations. See the [PostgreSQL guide](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox).
 
 ## D107. The Pub/Sub circuit stops the subscriber and probes with a new one
 

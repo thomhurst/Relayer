@@ -489,14 +489,15 @@ After dispatch, rows are deleted in batches; PostgreSQL can opt in to keeping mi
 - The inbox is opt-in per consumer. It is enabled automatically when the outbox is used on the same DbContext.
 
 A consumer declares its database boundary explicitly: an EF Core context (PostgreSQL, SQL Server) or an
-ADO.NET transaction (SQL Server, MySQL). The boundary owns the transaction around the whole
+ADO.NET transaction (PostgreSQL, SQL Server, MySQL). The boundary owns the transaction around the whole
 handler attempt and inserts the inbox key before dispatch. The database's unique constraint
 coordinates overlapping instances, and a waiting delivery runs if the first one rolls back.
 Native settlement follows the commit.
 
-D36, D51, D58, D59 and D103 record isolation levels, conflict replay and provider specifics. See
-[the EF Core inbox](https://relayer.tomlonghurst.dev/docs/reference/ef-core-inbox) and
-[SQL Server consumer boundaries](../website/docs/reference/sqlserver-store.md#atomic-consumer-inbox).
+D36, D51, D58, D59, D103, D104 and D106 record isolation levels, conflict replay and provider specifics. See
+[the EF Core inbox](https://relayer.tomlonghurst.dev/docs/reference/ef-core-inbox) and the ADO.NET boundaries for
+[PostgreSQL](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox) and
+[SQL Server](../website/docs/reference/sqlserver-store.md#atomic-consumer-inbox).
 
 ### 6.6 Multi-tenancy
 

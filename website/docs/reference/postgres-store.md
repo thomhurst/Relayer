@@ -11,7 +11,7 @@ It supplies durable reads, atomic claims, renewal, completion, failure persisten
 supply atomic enqueue. [Unordered direct dispatch](direct-dispatch.md) can send due rows immediately after
 either writer commits when configured with a dispatch-store name. [Ordered dispatch with lane leases](ordered-dispatch.md)
 is available through separate registration. [Leased recovery and cleanup](postgres-maintenance.md) are available separately.
-[Inbox deduplication](ef-core-inbox.md) is available through the EF Core consumer boundary.
+Inbox deduplication is available for [EF Core](ef-core-inbox.md) and [ADO.NET/Dapper](postgres-outbox.md#atomic-consumer-inbox) consumers.
 
 ## Registration
 

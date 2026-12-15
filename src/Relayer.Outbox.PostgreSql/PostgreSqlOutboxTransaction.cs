@@ -22,6 +22,19 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
         _isolationLevel = native.IsolationLevel;
     }
 
+    internal bool ConsumerOwned
+    {
+        get; set;
+    }
+
+    private void EnsureCallerOwnership()
+    {
+        if (ConsumerOwned)
+        {
+            throw new InvalidOperationException("Relayer owns the PostgreSQL consumer transaction. Return from the handler or request retry/dead-letter instead of completing it.");
+        }
+    }
+
     internal bool IsActive
     {
         get
@@ -66,6 +79,7 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
 
     public override void Commit()
     {
+        EnsureCallerOwnership();
         EnsureActive();
         _lifecycle.BeginCompletion();
 
@@ -83,7 +97,18 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
         }
     }
 
-    public override async Task CommitAsync(CancellationToken cancellationToken = default)
+    public override Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureCallerOwnership();
+        return CommitCoreAsync(rejectAborted: false, cancellationToken);
+    }
+
+    internal Task CommitConsumerAsync(CancellationToken cancellationToken)
+    {
+        return CommitCoreAsync(rejectAborted: true, cancellationToken);
+    }
+
+    private async Task CommitCoreAsync(bool rejectAborted, CancellationToken cancellationToken)
     {
         EnsureActive();
         _lifecycle.BeginCompletion();
@@ -95,6 +120,11 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
             if (_owner.Prepare(_native) is { } batch)
             {
                 await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (rejectAborted)
+            {
+                // The batch above already fails on an aborted transaction.
+                await PostgreSqlInbox.RejectAbortedCommitAsync(_native, cancellationToken).ConfigureAwait(false);
             }
 
             var observation = _owner.ObserveCommit();
@@ -111,6 +141,7 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
 
     public override void Rollback()
     {
+        EnsureCallerOwnership();
         EnsureActive();
         _lifecycle.BeginCompletion();
 
@@ -126,6 +157,7 @@ internal sealed class PostgreSqlOutboxTransaction : DbTransaction
 
     public override async Task RollbackAsync(CancellationToken cancellationToken = default)
     {
+        EnsureCallerOwnership();
         EnsureActive();
         _lifecycle.BeginCompletion();
 
