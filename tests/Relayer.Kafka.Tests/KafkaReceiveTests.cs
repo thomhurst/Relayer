@@ -249,9 +249,8 @@ public class KafkaReceiveTests
         }, token);
         await fixture.Transport.SendAsync(Message(source, 3), token);
         await Assert.That(await control.ReadHandledAsync(transport.Consumers[0].Completion, token)).IsEqualTo(3);
-        native.CollectLag();
+        var lag = await native.WaitForZeroLagAsync(token);
         await host.StopAsync(token);
-        var lag = native.Points.Single(p => p.Instrument.Name == "dekaf.consumer.lag");
         await Assert.That(lag.Instrument.Unit).IsEqualTo("{message}");
         await Assert.That(lag.Value).IsEqualTo(0d);
         await Assert.That(lag.Tags["messaging.consumer.group.name"]).IsEqualTo(source);
