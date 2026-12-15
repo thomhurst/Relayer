@@ -65,6 +65,7 @@
     "ServiceBusWebApiSampleTests",
     "SnsSendFlociTests",
     "SqsBatchFlociTests",
+    "SqsCircuitFlociTests",
     "SqsConformanceTests",
     "AwsTelemetryTests",
     "SqsConsumerControlTests",

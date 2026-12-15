@@ -57,6 +57,9 @@ internal sealed class ConsumerCircuit : IDisposable
         _ => 0
     };
 
+    // Distinguishes an unclaimed probe from one that is already running. Both report state 2.
+    internal bool IsProbeAvailable => Volatile.Read(ref _state) == ProbeAvailable;
+
     // The caller must complete each admitted attempt exactly once. A bool token distinguishes an admitted
     // probe from work already in flight when the circuit opens. Rejected admission must not run a handler.
     // An aborted probe must complete as failed (or dispose the policy during shutdown).

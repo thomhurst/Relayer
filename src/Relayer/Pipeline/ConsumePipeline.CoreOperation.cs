@@ -122,6 +122,12 @@ public sealed partial class ConsumePipeline
                                     {
                                         _context.FailureDisposition = Disposition.Redeliver(TimeSpan.Zero);
                                         _context.ApplyFailureDisposition();
+
+                                        if (_owner.CircuitDecidesBeforeSettlement)
+                                        {
+                                            goto case Stage.PrepareSettlement;
+                                        }
+
                                         // Native lock expiry returns rejected Service Bus callbacks.
                                         Finish(null);
                                         return;
@@ -385,6 +391,11 @@ public sealed partial class ConsumePipeline
 
                             goto case Stage.PrepareSettlement;
                         case Stage.PrepareSettlement:
+                            if (_owner.CircuitDecidesBeforeSettlement)
+                            {
+                                RecordCircuitOutcome();
+                            }
+
                             _stage = Stage.Settlement;
                             _pending = (_owner._settlement?.Invoke(_context) ?? default).ConfigureAwait(false).GetAwaiter();
                             goto case Stage.Settlement;
@@ -399,18 +410,7 @@ public sealed partial class ConsumePipeline
                                 _owner.Telemetry?.RecordDeadLettered();
                             }
 
-                            if (_owner._failures is not null && _owner.Circuit is { } circuit && !_outcomeRecorded)
-                            {
-                                _outcomeRecorded = true;
-                                var failedProbe = _probe && _context.Settlement.Request is { Kind: DispositionKind.Redeliver };
-                                var opened = circuit.Complete(_probe, failedProbe);
-
-                                if (opened || _probe)
-                                {
-                                    _owner.CircuitChanged?.Invoke(opened);
-                                }
-                            }
-
+                            RecordCircuitOutcome();
                             Finish(null);
                             return;
                     }
@@ -485,6 +485,24 @@ public sealed partial class ConsumePipeline
                         return;
                     }
                 }
+            }
+        }
+
+        // Records a delivery that did not fail. A probe whose handler requests another delivery reopens the circuit.
+        private void RecordCircuitOutcome()
+        {
+            if (_owner.Circuit is not { } circuit || !_admitted || _outcomeRecorded)
+            {
+                return;
+            }
+
+            _outcomeRecorded = true;
+            var failedProbe = _probe && _context.Settlement.Request is { Kind: DispositionKind.Redeliver };
+            var opened = circuit.Complete(_probe, failedProbe);
+
+            if (opened || _probe)
+            {
+                _owner.CircuitChanged?.Invoke(opened);
             }
         }
 

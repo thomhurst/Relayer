@@ -94,6 +94,10 @@ SQS visibility changes cannot update attributes. The binding combines `Approxima
 
 SQS redrive cannot attach application failure metadata. `Failure.DeadLetterEndpoint` is required and must name a separately declared queue of the same standard/FIFO kind. The existing failure pipeline sends a copy with original identity, body, attributes, trace context and group key, then deletes the source only after that send succeeds. Copy or settlement failures leave the source available for native redelivery; duplicates are possible. Reserve room within SQS's ten-attribute limit for up to four failure attributes, and within the destination's native message-size limit for error history. These limits apply to externally produced messages too. Error history is bounded and shortened to the declared destination size budget as described in [failure handling](../guides/failure-handling.md). Native attribute type bytes and properties applied by native callbacks still count toward SQS’s size limit. If the copy still cannot fit, Relayer retains the original and logs the failure; it preserves application attributes and the body. Configure native `RedrivePolicy` as the broker safety net for messages that cannot be copied; native redrive preserves the original attributes but cannot add failure metadata. Direct failure copies preserve native binary and typed attributes through a native callback. For scheduled redelivery, Relayer rejects copies that require a native callback and leaves the original available for redelivery. FIFO copies preserve the native deduplication identity when the source or destination envelope identity is missing, cannot be used as a native SQS deduplication token (1–128 ASCII alphanumeric or punctuation characters, without spaces), or is a native typed attribute rather than an exact `String` attribute. The copy preserves the original attributes, including a valid destination identity attribute when the source binding has no usable identity. That attribute cannot replace the native fallback. This fallback also requires a non-persistable native callback. Standard fair-queue copies preserve native `MessageGroupId` through the same non-persistable callback without requesting portable ordering. Text-only copies with both identities and no standard-queue group remain persistable.
 
+### Consumer failure circuit
+
+Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The consumer stops calling `ReceiveMessage`, so messages stay in the queue instead of going to the dead-letter queue, and one message tests recovery after the break. Each receive counts toward the queue's `maxReceiveCount`, so SQS can still dead-letter a message during a long outage. See [consumer circuit breaking](../guides/failure-handling.md#amazon-sqs) for configuration and recovery.
+
 ### Start consumers later
 
 Consumers start polling with the host by default. Set `AutoStartConsumers = false` to bring the host up first and start the long polls yourself through the transport's keyed `IConsumerControl`:
@@ -135,7 +139,7 @@ or settling probe messages. A transport with no declared queues reports `Unhealt
 
 Receiver snapshots distinguish idle pollers from active handlers and report the oldest active worker's activation time.
 A busy healthy worker cannot hide a stalled one. Receivers report unavailable state during startup and after stopping.
-A faulted worker reports failure.
+A faulted worker reports failure. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle.
 Tracking is enabled only with this companion and adds no per-message allocation.
 
 `SqsReceiveBindingBenchmarks` compares pooled receive-body preparation with raw-client UTF-8 preparation using `MemoryDiagnoser`. This isolates adapter work; it does not establish the end-to-end 5% default-JSON throughput budget.
