@@ -139,7 +139,7 @@ Run one application instance for each reference. Every instance receives every m
 
 `RetryDelays` retries in the process while the partition waits. Relayer then sends a copy to the dead-letter stream, waits for its confirmation and continues. The copy keeps the body, the native properties and the application properties, and adds the [failure metadata](../guides/failure-handling.md).
 
-The dead-letter stream is `{source}.dead-letter` unless you set `DeadLetterEndpoint`. It must exist when the application starts. `RedeliveryDelays` is rejected, because a stream cannot deliver one message again.
+The dead-letter stream is `{source}.dead-letter` unless you set `DeadLetterEndpoint`. It must exist when the application starts and share no partition with the source. For example, startup rejects `orders-0` as the dead-letter stream of the super stream `orders`, because the consumer would receive its own copies. `RedeliveryDelays` is rejected, because a stream cannot deliver one message again.
 
 If the copy is not confirmed, the consumer stops and the host reports the failure. The stored offset stays before the failed message, so a restart delivers it again. A consumer also stops when its stream is deleted or when a chunk fails its checksum. The native client skips a message that it cannot parse and logs an error.
 

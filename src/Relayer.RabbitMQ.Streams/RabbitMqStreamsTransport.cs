@@ -394,7 +394,10 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
             {
                 if (!consumer.IsRunning)
                 {
-                    await consumer.StartAsync(system, await RabbitMqStreamEndpoint.ResolveAsync(system, consumer.Source).ConfigureAwait(false), token).ConfigureAwait(false);
+                    var source = await RabbitMqStreamEndpoint.ResolveAsync(system, consumer.Source).ConfigureAwait(false);
+                    // Every declared consumer has an open dead-letter producer here.
+                    var deadLetterPartitions = _producers.GetValueOrDefault(consumer.DeadLetterStream)?.Partitions ?? [];
+                    await consumer.StartAsync(system, source, deadLetterPartitions, token).ConfigureAwait(false);
                 }
             }
 

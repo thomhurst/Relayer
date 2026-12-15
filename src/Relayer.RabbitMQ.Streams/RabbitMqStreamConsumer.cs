@@ -22,6 +22,8 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
 
     internal string Source => declaration.Source;
 
+    internal string DeadLetterStream => GetDeadLetterStream(declaration);
+
     internal bool IsRunning => _run is not null;
 
     /// <summary>The latest native close. It can outlast a stop deadline while the client reconnects.</summary>
@@ -66,7 +68,7 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
         return consumer.Failure.DeadLetterEndpoint ?? consumer.Source + ".dead-letter";
     }
 
-    internal async Task StartAsync(StreamSystem system, RabbitMqStreamEndpoint source, CancellationToken token)
+    internal async Task StartAsync(StreamSystem system, RabbitMqStreamEndpoint source, string[] deadLetterPartitions, CancellationToken token)
     {
         if (!source.IsSuperStream && declaration.Concurrency != 1)
         {
@@ -76,6 +78,12 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
         if (declaration.Concurrency < source.Partitions.Length)
         {
             throw new InvalidOperationException($"RabbitMQ Streams consumer '{Source}': the native client runs one callback per partition and cannot limit them. Set Concurrency({source.Partitions.Length}) or higher for the {source.Partitions.Length} partitions.");
+        }
+
+        // The names can differ while a super stream contains the other stream. The consumer would receive its own copies.
+        if (source.Partitions.Intersect(deadLetterPartitions, StringComparer.Ordinal).FirstOrDefault() is { } shared)
+        {
+            throw new InvalidOperationException($"RabbitMQ Streams consumer '{Source}': DeadLetterEndpoint '{DeadLetterStream}' shares partition '{shared}' with the source, so the consumer would receive its own dead-letter copies. Choose a stream outside the source.");
         }
 
         // A new run has its own gates, so starting it earlier would overlap that work and break the partition order.

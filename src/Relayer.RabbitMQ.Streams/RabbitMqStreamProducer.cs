@@ -41,6 +41,12 @@ internal sealed partial class RabbitMqStreamProducer
         get;
     }
 
+    /// <summary>The streams that a send can reach, as of the last open.</summary>
+    internal string[] Partitions
+    {
+        get; private set;
+    } = [];
+
     internal bool IsOpen => Volatile.Read(ref _native) is not null;
 
     internal SendTracing Tracing
@@ -73,6 +79,7 @@ internal sealed partial class RabbitMqStreamProducer
         }
 
         _isSuperStream = endpoint.IsSuperStream;
+        Partitions = endpoint.Partitions;
         _drained = null;
         _native = await RabbitMqStreamEndpoint.CreateDetachedAsync(() => Producer.Create(config, _logger)).ConfigureAwait(false);
 

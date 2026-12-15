@@ -125,6 +125,30 @@ public class RabbitMqStreamsExecutionTests
     }
 
     [Test]
+    [Arguments("", "-0")]
+    [Arguments("-0", "")]
+    public async Task Dead_letter_endpoint_that_shares_a_partition_with_the_source_fails_host_start(string source, string deadLetter)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var broker = await RabbitMqStreamsTestBroker.Current.WaitAsync(deadline.Token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("orders" + source);
+        await using var host = CreateHost(broker, stream, 2, new(), source: stream + source, deadLetter: stream + deadLetter);
+        var error = await Assert.That(async () => await host.Value.StartAsync(deadline.Token)).Throws<InvalidOperationException>();
+        await Assert.That(error!.Message).Contains($"DeadLetterEndpoint '{stream + deadLetter}' shares partition '{stream}-0'");
+    }
+
+    [Test]
+    public async Task Dead_letter_endpoint_can_be_another_partition_of_the_same_super_stream()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var broker = await RabbitMqStreamsTestBroker.Current.WaitAsync(deadline.Token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("orders");
+        await using var host = CreateHost(broker, stream, 2, new(), source: stream + "-0", deadLetter: stream + "-1");
+        await host.Value.StartAsync(deadline.Token);
+        await host.Value.StopAsync(deadline.Token);
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(3)]
     public async Task Batch_confirms_every_message_in_order(int partitions)
@@ -271,7 +295,7 @@ public class RabbitMqStreamsExecutionTests
     }
 
     private static OwnedHost CreateHost(TopologyTests.Broker broker, string stream, int partitions, ExecutionControl control,
-        Action<RabbitMqStreamsOptions>? configure = null, bool provision = true)
+        Action<RabbitMqStreamsOptions>? configure = null, bool provision = true, string? source = null, string? deadLetter = null)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(control);
@@ -308,10 +332,19 @@ public class RabbitMqStreamsExecutionTests
                     configure?.Invoke(options);
                 });
                 transport.Send<ExecutionMessage>(stream);
-                transport.Consume(stream, consumer =>
+                transport.Consume(source ?? stream, consumer =>
                 {
                     consumer.Options.Reference = "billing";
-                    consumer.Concurrency(Math.Max(1, partitions));
+                    consumer.Concurrency(source is null || source == stream ? Math.Max(1, partitions) : 1);
+
+                    if (deadLetter is not null)
+                    {
+                        consumer.Failures(new FailureOptions
+                        {
+                            DeadLetterEndpoint = deadLetter
+                        });
+                    }
+
                     consumer.Handler<ExecutionHandler>();
                 });
             });
