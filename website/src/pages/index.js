@@ -323,7 +323,7 @@ const status = [
   ['EF Core consumer inbox for PostgreSQL, SQL Server and MySQL', 'Implemented deduplication, isolation levels and bounded conflict replay', true],
   ['Saga state transitions on the EF Core inbox/outbox', 'Preview: Implemented', true],
   ['Kafka connectivity and receiver liveness health adapters', 'Implemented', true],
-  ['Service Bus, SQS and RabbitMQ connectivity and receiver liveness health adapters', 'Implemented', true],
+  ['Service Bus, SQS, RabbitMQ and NATS JetStream connectivity and receiver liveness health adapters', 'Implemented', true],
   ['Ordered PostgreSQL dispatch and lane leases', 'Implemented with consumer insert sequences', true],
   ['PostgreSQL poison-row limits, key parking and dead-letter management', 'Implemented', true],
   ['PostgreSQL outbox recovery and retention cleanup', 'Implemented', true],

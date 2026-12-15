@@ -753,7 +753,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.Testing.Containers` (planned) | Testcontainers fixtures | `Testcontainers` |
 | `Relayer.Aspire` | OpenTelemetry subscription (D61); connections use extensions in the existing transport packages, native AppHost resources and existing health adapters | Relayer core, `OpenTelemetry.Extensions.Hosting` |
 | `Relayer.HealthChecks` | Connectivity, consumer liveness and outbox backlog health integration | `Microsoft.Extensions.Diagnostics.HealthChecks` |
-| `Relayer.Kafka.HealthChecks`, `.AzureServiceBus.HealthChecks`, `.AmazonSqs.HealthChecks`, `.RabbitMQ.HealthChecks` | Optional native connectivity probes and receiver-owned liveness | The transport package, `Relayer.HealthChecks` |
+| `Relayer.Kafka.HealthChecks`, `.AzureServiceBus.HealthChecks`, `.AmazonSqs.HealthChecks`, `.RabbitMQ.HealthChecks`, `.Nats.HealthChecks` | Optional native connectivity probes and receiver-owned liveness | The transport package, `Relayer.HealthChecks` |
 | `Relayer.AspNetCore` | Optional authorized HTTP endpoints for dead-letter management | `Relayer`, ASP.NET Core |
 | `Relayer.Cli` | The `dotnet relayer` tool: topology export and database schema scripts | `Relayer.Outbox.PostgreSql`, `Relayer.Outbox.SqlServer`, `Relayer.Outbox.MySql`, `Relayer.AzureServiceBus`, `Relayer.AmazonSqs` |
 | Later | `Relayer.Pulsar` | — |

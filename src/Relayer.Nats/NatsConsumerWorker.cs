@@ -59,7 +59,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         {
             for (var i = 0; i < tasks.Length; i++)
             {
-                tasks[i] = RunAsync(consumer, _pull.Token, _processing.Token);
+                tasks[i] = RunAsync(consumer, i, _pull.Token, _processing.Token);
             }
         }
         else
@@ -68,12 +68,13 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             {
                 for (var i = 0; i < tasks.Length; i++)
                 {
-                    tasks[i] = RunAsync(consumer, _pull.Token, _processing.Token);
+                    tasks[i] = RunAsync(consumer, i, _pull.Token, _processing.Token);
                 }
             }
         }
 
         Completion = Task.WhenAll(tasks);
+        Volatile.Write(ref _loops, tasks);
     }
 
     internal static void Validate(ConsumerConfig config, string stream, string name)
@@ -167,13 +168,13 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         return filterTokens.Length == subjectTokens.Length;
     }
 
-    private async Task RunAsync(INatsJSConsumer consumer, CancellationToken pull, CancellationToken processing)
+    private async Task RunAsync(INatsJSConsumer consumer, int loop, CancellationToken pull, CancellationToken processing)
     {
         try
         {
             await (_circuit is null
-                ? ReceiveAsync(consumer, settings, probe: false, pull, processing)
-                : RunCircuitAsync(consumer, pull, processing)).ConfigureAwait(false);
+                ? ReceiveAsync(consumer, settings, loop, probe: false, pull, processing)
+                : RunCircuitAsync(consumer, loop, pull, processing)).ConfigureAwait(false);
         }
         catch
         {
@@ -184,13 +185,20 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
     }
 
-    private async Task ReceiveAsync(INatsJSConsumer consumer, NatsJSConsumeOpts options, bool probe, CancellationToken pull,
+    internal async Task ReceiveAsync(INatsJSConsumer consumer, NatsJSConsumeOpts options, int loop, bool probe, CancellationToken pull,
         CancellationToken processing)
     {
+        var active = _active;
+
         await foreach (var message in consumer.ConsumeAsync(NatsRawSerializer<ReadOnlyMemory<byte>>.Default, options, pull).ConfigureAwait(false))
         {
             message.EnsureSuccess();
             var delivery = new NatsDelivery(message, consumer);
+
+            if (active is not null)
+            {
+                Volatile.Write(ref active[loop], _clock!.GetUtcNow().UtcTicks);
+            }
 
             try
             {
@@ -208,6 +216,13 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
                 if (logger is not null)
                 {
                     ProcessingFailed(logger, error, stream, name);
+                }
+            }
+            finally
+            {
+                if (active is not null)
+                {
+                    Volatile.Write(ref active[loop], 0);
                 }
             }
 

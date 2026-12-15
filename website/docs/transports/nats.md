@@ -84,6 +84,34 @@ JetStream NAK cannot persist changed failure headers. Portable `RedeliveryDelays
 
 Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The consumer stops pulling, so messages stay in the stream instead of going to the dead-letter subject, and one message tests recovery after the break. Relayer returns unfinished messages with a confirmed native NAK. See [consumer circuit breaking](../guides/failure-handling.md#nats-jetstream) for configuration and recovery.
 
+## Health
+
+Reference `Relayer.Nats.HealthChecks` alongside `Relayer.HealthChecks` and register before host startup:
+
+```csharp
+using Relayer.HealthChecks;
+using Relayer.Nats;
+
+services.AddRelayerNatsHealthProviders("events"); // Exact transport name.
+services.AddRelayerHealthChecks();
+```
+
+The connectivity check reads `INatsConnection.ConnectionState` from the transport's existing connection. It opens no connection and sends no message. Only `Open` is healthy, so the transport is unhealthy before startup, while the server is unreachable and after shutdown. It becomes healthy again after the native client reconnects.
+
+When the server closes the connection, the native client notices at once. When the network drops without closing it, the client notices only after its pings go unanswered. That takes up to `PingInterval` × (`MaxPingOut` + 1), about six minutes with the native defaults. Set a shorter `PingInterval` in `ConnectionOptions` to find these failures sooner.
+
+The liveness check reports each consumer as follows:
+
+| Consumer | Result |
+| --- | --- |
+| Every pull loop waits for a message | Healthy (idle) |
+| A handler is running | Healthy until the oldest running message reaches `ConsumerStallTimeout`, then unhealthy. Newer messages that complete do not hide it. |
+| Paused by its [circuit breaker](#consumer-failure-circuit) | Healthy (idle). The `relayer.circuit.state` metric reports the pause. |
+| Connection not open, host not started, or consumer stopped | Unhealthy |
+| Native receive failed, for example because the durable consumer was deleted during a pull | Unhealthy, with the native exception |
+
+Time in `RetryDelays` counts as running time, so set `ConsumerStallTimeout` above the longest expected handler time including its retries. The checks do not query the JetStream API. Use [topology validation](#topology-modes) to check that streams and durable consumers exist.
+
 ## Native access and tracing
 
 ```csharp

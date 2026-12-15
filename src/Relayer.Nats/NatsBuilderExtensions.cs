@@ -144,6 +144,11 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
             }
 
+            if (transport.HealthTracking)
+            {
+                worker.TrackHealth(consumer, provider.GetService<TimeProvider>());
+            }
+
             workers.Add(worker);
         }
 
