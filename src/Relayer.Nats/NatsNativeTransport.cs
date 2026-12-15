@@ -179,7 +179,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             {
                 // A bounded stop may return before native drain completes. Finish that
                 // lifecycle before replacing the connection and starting fresh pull loops.
-                await StopConsumersAsync(cancellationToken, restarting: true).ConfigureAwait(false);
+                await StopConsumersAsync(cancellationToken, afterStop: true).ConfigureAwait(false);
                 await CloseAsync().ConfigureAwait(false);
             }
 
@@ -291,7 +291,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
             try
             {
-                await StopConsumersAsync(CancellationToken.None).ConfigureAwait(false);
+                await StopConsumersAsync(CancellationToken.None, afterStop: true).ConfigureAwait(false);
             }
             finally
             {
@@ -304,7 +304,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         }
     }
 
-    private async Task StopConsumersAsync(CancellationToken token, bool restarting = false)
+    private async Task StopConsumersAsync(CancellationToken token, bool afterStop = false)
     {
         var stops = new Task[Consumers.Count];
 
@@ -324,10 +324,10 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             {
                 await stops[i].ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (restarting && consumer.Completion.IsCanceled && !token.IsCancellationRequested)
+            catch (OperationCanceledException) when (afterStop && consumer.Completion.IsCanceled && !token.IsCancellationRequested)
             {
                 // The previous stop canceled processing; its completed cancellation is
-                // expected. Native faults and cancellation of this start still propagate.
+                // expected. Native faults and cancellation of this call still propagate.
             }
             catch (Exception error)
             {

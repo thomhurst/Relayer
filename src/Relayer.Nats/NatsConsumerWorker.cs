@@ -273,6 +273,12 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         {
             await Completion.WaitAsync(token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Token callbacks run newest first, so the wait can end and unregister the abort callback before it runs.
+            _processing!.Cancel();
+            throw;
+        }
         finally
         {
             if (Completion.IsCompleted)

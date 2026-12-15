@@ -741,7 +741,8 @@ public class NatsTopologyTests
 
         internal async Task SetConnectedAsync(bool connected, CancellationToken token)
         {
-            var command = connected ? "rm -f /tmp/relayer-offline" : "touch /tmp/relayer-offline && killall -TERM nats-server";
+            // A new native connection does not retry its first connect, so return only once the server accepts one.
+            var command = connected ? "rm -f /tmp/relayer-offline && until nc -z 127.0.0.1 4222; do sleep 0.1; done" : "touch /tmp/relayer-offline && killall -TERM nats-server";
             var result = await container.ExecAsync(["/bin/sh", "-c", command], token);
 
             if (result.ExitCode != 0)
