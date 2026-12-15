@@ -92,7 +92,15 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
         {
             var consumer = (ConsumerDefinition<NatsConsumerOptions>)declaration;
             var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
-            var endpoint = new MessagingEndpoint { System = "nats", Destination = consumer.Options.Stream, Subscription = consumer.Source, ClientId = transport.ClientId };
+            var endpoint = new MessagingEndpoint
+            {
+                System = "nats",
+                Destination = consumer.Options.Stream,
+                Subscription = consumer.Source,
+                ClientId = transport.ClientId,
+                ServerAddress = transport.Server.Address,
+                ServerPort = transport.Server.Port
+            };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
@@ -101,7 +109,9 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 {
                     System = "nats",
                     Destination = consumer.Options.Stream,
-                    Subscription = consumer.Source
+                    Subscription = consumer.Source,
+                    ServerAddress = endpoint.ServerAddress,
+                    ServerPort = endpoint.ServerPort
                 }));
             var worker = transport.CreateConsumer(consumer.Options.Stream, consumer.Source, consumer.Options.Settings,
                 consumer.Concurrency, consumer.Failure.DeadLetterEndpoint);

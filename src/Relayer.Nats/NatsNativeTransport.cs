@@ -39,6 +39,11 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
     // The configured connection name. The server's numeric client ID changes on every reconnect.
     internal string? ClientId => _options.Name;
 
+    internal NatsServerEndpoint Server
+    {
+        get;
+    }
+
     internal NatsNativeTransport(string name, NatsTransportOptions options, TransportDefinition definition, MessageTracing tracing, ILoggerFactory? logging = null)
     {
         Name = name;
@@ -46,6 +51,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         _consumerLogger = logging?.CreateLogger<NatsConsumerWorker>();
         ArgumentNullException.ThrowIfNull(options.ConnectionOptions);
         _options = options.ConnectionOptions;
+        Server = NatsServerEndpoint.From(_options);
         _jetStreamOptions = options.JetStreamOptions;
         _publishOptions = options.PublishOptions;
         _topology = new(options);
@@ -89,7 +95,14 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         }
 
         _endpoints = destinations.ToFrozenDictionary(destination => destination,
-            destination => new Endpoint(new(tracing, new() { System = "nats", Destination = destination, ClientId = ClientId }, SendCoreAsync, SendBatchCoreAsync, headerNames: new("ce-")), _options.CaseSensitiveHeaders), StringComparer.Ordinal);
+            destination => new Endpoint(new(tracing, new()
+            {
+                System = "nats",
+                Destination = destination,
+                ClientId = ClientId,
+                ServerAddress = Server.Address,
+                ServerPort = Server.Port
+            }, SendCoreAsync, SendBatchCoreAsync, headerNames: new("ce-")), _options.CaseSensitiveHeaders), StringComparer.Ordinal);
 
         foreach (var destination in destinations)
         {
@@ -360,7 +373,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             throw new InvalidOperationException($"Undeclared NATS consumer '{stream}/{name}'.");
         }
 
-        return new(stream, name, settings, concurrency, _tracing, _consumerLogger, deadLetterSubject, ClientId);
+        return new(stream, name, settings, concurrency, _tracing, _consumerLogger, deadLetterSubject, ClientId, Server);
     }
 
     public SendTracing? GetSendTracing(string destination)

@@ -109,6 +109,7 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
             }
         }
 
+        var server = tracing is null ? default : AwsServerEndpoint.Resolve(client, client.DetermineServiceOperationEndpoint, new PublishRequest());
         var endpoints = new Dictionary<string, Endpoint>(StringComparer.Ordinal);
 
         foreach (var declaration in options.Topics)
@@ -122,7 +123,9 @@ internal sealed class SnsSendTransport : ITransport, ITransportSendTracing
                 endpoint.Tracing = new(tracing, new()
                 {
                     System = "aws.sns",
-                    Destination = declaration.Name
+                    Destination = declaration.Name,
+                    ServerAddress = server.Address,
+                    ServerPort = server.Port
                 },
                     SendCoreAsync, SendBatchCoreAsync, logging?.CreateLogger<SnsSendTransport>());
             }

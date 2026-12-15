@@ -141,6 +141,9 @@ public sealed class NatsTelemetryTests
         await CheckNative(native, nativeTracing, nativeMetrics, spans.ToArray(), subject, 3, dead);
         await CheckRelayer(spans.ToArray(), points.ToArray(), sampling == Recorded, metrics, stream, subject, 2, dead);
         await Assert.That(spans.All(span => Equals(span.GetTagItem("messaging.client.id"), "billing-api"))).IsTrue();
+        var server = new Uri(broker.Options().Url);
+        await Assert.That(spans.All(span => Equals(span.GetTagItem("server.address"), server.Host) && Equals(span.GetTagItem("server.port"), server.Port))).IsTrue();
+        await Assert.That(points.All(point => Equals(point.Tags["server.address"], server.Host) && Equals(point.Tags["server.port"], server.Port))).IsTrue();
     }
 
     private static void Isolate(MessageTracing tracing, ActivitySamplingResult? sampling)
