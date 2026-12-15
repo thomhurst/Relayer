@@ -165,6 +165,8 @@ public class MessageLookupTests
     [Test]
     [Arguments("--prefix", "--sent-history")]
     [Arguments("--schema", "--prefix")]
+    [Arguments("--provider", "--sent-history")]
+    [Arguments("--prefix", "--provider")]
     public async Task Lookup_command_reports_option_followed_by_another_flag(string option, string nextFlag)
     {
         using var output = new StringWriter();
@@ -176,5 +178,49 @@ public class MessageLookupTests
         await Assert.That(result).IsEqualTo(1);
         await Assert.That(error.ToString().TrimEnd()).IsEqualTo($"Incomplete lookup option: {option}.");
         await Assert.That(output.ToString()).IsEmpty();
+    }
+
+    [Test]
+    [Arguments(null, "RELAYER_POSTGRES_CONNECTION_STRING")]
+    [Arguments("postgres", "RELAYER_POSTGRES_CONNECTION_STRING")]
+    [Arguments("sqlserver", "RELAYER_SQLSERVER_CONNECTION_STRING")]
+    [Arguments("mysql", "RELAYER_MYSQL_CONNECTION_STRING")]
+    public async Task Lookup_command_names_the_missing_connection_variable(string? provider, string variable)
+    {
+        var requested = new List<string>();
+        string[] selection = provider is null ? [] : ["--provider", provider];
+        var error = await FailLookupAsync([.. selection, "--id", Guid.NewGuid().ToString()], requested);
+
+        await Assert.That(error).IsEqualTo($"Set {variable} to the target database connection string.");
+        await Assert.That(requested.Single()).IsEqualTo(variable);
+    }
+
+    [Test]
+    [Arguments("sqlserver", "--sent-history", null, "--sent-history is not supported with --provider sqlserver.")]
+    [Arguments("mysql", "--sent-history", null, "--sent-history is not supported with --provider mysql.")]
+    [Arguments("mysql", "--schema", "app", "--schema is not supported with --provider mysql.")]
+    [Arguments("oracle", "--prefix", "app_", "Unknown provider: oracle. Supported --provider values: postgres, sqlserver, mysql.")]
+    public async Task Lookup_command_rejects_unsupported_choices(string provider, string option, string? value, string expected)
+    {
+        string[] unsupported = value is null ? [option] : [option, value];
+        var requested = new List<string>();
+        var error = await FailLookupAsync(["--provider", provider, "--id", Guid.NewGuid().ToString(), .. unsupported], requested);
+
+        await Assert.That(error).StartsWith(expected);
+        await Assert.That(requested).IsEmpty();
+    }
+
+    private static async Task<string> FailLookupAsync(string[] options, List<string> requestedVariables)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await RelayerCommand.RunAsync(["message", "locate", .. options], output, error, name =>
+        {
+            requestedVariables.Add(name);
+            return null;
+        });
+        await Assert.That(exit).IsEqualTo(1);
+        await Assert.That(output.ToString()).IsEmpty();
+        return error.ToString().TrimEnd();
     }
 }

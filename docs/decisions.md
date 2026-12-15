@@ -966,6 +966,14 @@ Lookup reports sent metadata through the existing read-only snapshot only when e
 enabled lookups validate its presence with an actionable schema-deployment error. See
 [sent-history configuration and limits](../website/docs/reference/postgres-maintenance.md#sent-message-history).
 
+**SQL Server and MySQL lookup (#2238).** MySQL lookup reads one native read-only consistent snapshot, like PostgreSQL.
+SQL Server uses a snapshot transaction when the database allows snapshot isolation. Relayer does not require that
+setting. Otherwise the lookup reads the outbox, then the dead table, and holds a key-range lock on an absent dead ID
+while it reads the outbox again. No move can then hide the message between reads. The range lock is not on the outbox,
+because it would also cover the next row, which an ordered worker can lock for a whole native send. Workers lock their
+lease for that time too, so this path reads lane details uncommitted and skips uncommitted inbox receipts. Only a lookup
+of the message being sent waits for the send. Neither store keeps sent history.
+
 **Consequences.** Recovery remains at-least-once; crashes between native acceptance and completion replay the
 stored identity. A lease-row connection failure cannot retract an in-flight native request. Large backlogs drain
 across multiple bounded passes, and native calls can delay cleanup. Poison handling and retry backoff remain

@@ -327,7 +327,7 @@ const status = [
   ['Ordered PostgreSQL dispatch and lane leases', 'Implemented with consumer insert sequences', true],
   ['PostgreSQL poison-row limits, key parking and dead-letter management', 'Implemented', true],
   ['PostgreSQL outbox recovery and retention cleanup', 'Implemented', true],
-  ['PostgreSQL message lookup API, CLI and bounded sent history', 'Implemented', true],
+  ['Message lookup API and CLI for PostgreSQL, SQL Server and MySQL', 'Implemented; bounded sent history on PostgreSQL only', true],
   ['PostgreSQL CDC outbox dispatch', 'Preview: Implemented; SQL Server CDC planned', true],
   ['Native scoped tenant store selection', 'Implemented with authorized durable binding and preview PostgreSQL catalog dispatch', true],
   ['Send and delivery tracing, settlement, metrics and logs', 'Implemented', true],

@@ -18,5 +18,6 @@
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
     <ProjectReference Include="../../src/Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
+    <ProjectReference Include="../../src/Relayer.Cli/Relayer.Cli.csproj" />
   </ItemGroup>
 </Project>

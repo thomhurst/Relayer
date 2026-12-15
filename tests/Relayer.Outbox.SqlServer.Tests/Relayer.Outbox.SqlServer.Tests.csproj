@@ -23,5 +23,6 @@
     <ProjectReference Include="../../src/Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Sagas.SqlServer.EntityFrameworkCore/Relayer.Sagas.SqlServer.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
+    <ProjectReference Include="../../src/Relayer.Cli/Relayer.Cli.csproj" />
   </ItemGroup>
 </Project>
