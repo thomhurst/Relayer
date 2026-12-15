@@ -34,7 +34,23 @@ public class SqlServerConsumerBenchmarks
         _connection = Environment.GetEnvironmentVariable("RELAYER_SQLSERVER_BENCHMARK_CONNECTION")
             ?? throw new InvalidOperationException("Set RELAYER_SQLSERVER_BENCHMARK_CONNECTION to an isolated SQL Server database.");
         _table = $"[dbo].[{_options.TablePrefix}inbox]";
-        _insert = $"INSERT INTO {_table} (consumer, message_id) SELECT @consumer, @id WHERE NOT EXISTS (SELECT 1 FROM {_table} WITH (UPDLOCK, HOLDLOCK) WHERE consumer = @consumer AND message_id = @id); SELECT @@ROWCOUNT";
+        _insert = $"""
+            SET XACT_ABORT OFF;
+            DECLARE @inserted int;
+            BEGIN TRY
+                INSERT INTO {_table} (consumer, message_id) SELECT @consumer, @id
+                WHERE NOT EXISTS (SELECT 1 FROM {_table} WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE consumer = @consumer AND message_id = @id);
+                SET @inserted = @@ROWCOUNT;
+            END TRY
+            BEGIN CATCH
+                IF ERROR_NUMBER() <> 2627
+                BEGIN;
+                    THROW;
+                END;
+                SET @inserted = 0;
+            END CATCH;
+            SELECT @inserted
+            """;
         _id = Guid.CreateVersion7().ToString("D");
         var services = new ServiceCollection();
         services.AddRelayerSqlServerOutbox(_options);

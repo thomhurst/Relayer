@@ -15,16 +15,40 @@ internal sealed class SqlServerInbox
     internal SqlServerInbox(SqlServerOutboxOptions options)
     {
         var table = SqlServerOutboxSchema.InboxTable(options);
-        // Native serializable key-range locking waits for an overlapping owner before checking its committed key.
-        // UPDLOCK prevents two absent-key readers from taking shared ranges and then deadlocking on insert.
-        var condition = $"WHERE NOT EXISTS (SELECT 1 FROM {table} WITH (UPDLOCK, HOLDLOCK) WHERE consumer = @consumer AND message_id = CONVERT(uniqueidentifier, @id))";
-        // Read @@ROWCOUNT, because NOCOUNT suppresses affected-row tokens.
-        _insert = $"INSERT INTO {table} (consumer, message_id) SELECT @consumer, CONVERT(uniqueidentifier, @id) {condition}; SELECT @@ROWCOUNT";
+        _insert = InsertSql(table, "", "", "");
         // The row's own timestamp identifies the attempt without another column. Up to 1.7 random seconds
         // keep it distinct from a competing delivery that reads the same clock tick.
         _insertWithMarker = "DECLARE @processed_at datetimeoffset(7) = DATEADD(nanosecond, 100 * CAST(CRYPT_GEN_RANDOM(3) AS int), SYSUTCDATETIME()); " +
-            $"INSERT INTO {table} (consumer, message_id, processed_at) SELECT @consumer, CONVERT(uniqueidentifier, @id), @processed_at {condition}; SELECT @@ROWCOUNT, @processed_at";
+            InsertSql(table, ", processed_at", ", @processed_at", ", @processed_at");
         _verify = $"SELECT COUNT(*) FROM {table} WITH (READCOMMITTEDLOCK) WHERE consumer = @consumer AND message_id = CONVERT(uniqueidentifier, @id) AND processed_at = @processed_at";
+    }
+
+    // Only the primary key coordinates deliveries, so different messages never wait for each other.
+    // The check waits for an open delivery of the same message and skips a committed one without raising an error.
+    // READCOMMITTEDLOCK stops Serializable from locking a key range and Snapshot from missing a newer commit.
+    // FORCESEEK keeps the check off the rows of other open deliveries.
+    // Deliveries that both find no row race to the insert. The loser waits there, then catches error 2627 (duplicate key).
+    // XACT_ABORT would doom the transaction on that error. The setting reverts when this batch ends.
+    // The count comes from @@ROWCOUNT, because NOCOUNT suppresses affected-row tokens.
+    private static string InsertSql(string table, string columns, string values, string results)
+    {
+        return $"""
+            SET XACT_ABORT OFF;
+            DECLARE @inserted int;
+            BEGIN TRY
+                INSERT INTO {table} (consumer, message_id{columns}) SELECT @consumer, CONVERT(uniqueidentifier, @id){values}
+                WHERE NOT EXISTS (SELECT 1 FROM {table} WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE consumer = @consumer AND message_id = CONVERT(uniqueidentifier, @id));
+                SET @inserted = @@ROWCOUNT;
+            END TRY
+            BEGIN CATCH
+                IF ERROR_NUMBER() <> 2627
+                BEGIN;
+                    THROW;
+                END;
+                SET @inserted = 0;
+            END CATCH;
+            SELECT @inserted{results}
+            """;
     }
 
     internal static void ValidateConsumer(string consumer)
