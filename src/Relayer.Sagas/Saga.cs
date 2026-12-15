@@ -3,7 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Relayer.Sagas;
 
 /// <summary>Runs an explicit typed transition with application- or integration-provided persistence.</summary>
-/// <remarks>Persistence must share the consumer inbox/outbox boundary. Use an EF Core integration for PostgreSQL or SQL Server.</remarks>
+/// <remarks>Persistence must share the consumer inbox/outbox boundary. Use an EF Core integration for PostgreSQL, SQL Server or MySQL.</remarks>
 public abstract class Saga<TState, TMessage> : IHandler<TMessage>, ISagaHandler
     where TState : SagaData
 {

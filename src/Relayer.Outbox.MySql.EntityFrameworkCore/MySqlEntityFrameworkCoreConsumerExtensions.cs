@@ -25,9 +25,8 @@ public static class MySqlEntityFrameworkCoreConsumerExtensions
         IsolationLevel? isolationLevel = null) where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(builder);
-        _ = MySqlInbox.EncodeConsumer(consumer);
-        return builder.Use(services => ConsumerComposition.Create<TContext>(services, consumer, inbox,
-            new MySqlOutboxConfiguration(options ?? new()), options is not null, requireOutbox: false, isolationLevel));
+        ValidateConsumer(consumer);
+        return builder.Use(services => Create<TContext>(services, consumer, inbox, options, isolationLevel: isolationLevel));
     }
 
     /// <summary>Attaches the MySQL transaction and optional inbox boundary to a fluent consumer declaration. Register first.</summary>
@@ -36,7 +35,20 @@ public static class MySqlEntityFrameworkCoreConsumerExtensions
         IsolationLevel? isolationLevel = null) where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(builder);
-        _ = MySqlInbox.EncodeConsumer(consumer);
+        ValidateConsumer(consumer);
         return builder.ConfigurePipeline(pipeline => pipeline.MySqlEntityFrameworkCore<TContext>(consumer, inbox, options, isolationLevel));
+    }
+
+    internal static void ValidateConsumer(string consumer)
+    {
+        _ = MySqlInbox.EncodeConsumer(consumer);
+    }
+
+    internal static IConsumeMiddleware Create<TContext>(IServiceProvider services, string consumer,
+        bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null, bool requireOutbox = false,
+        IsolationLevel? isolationLevel = null) where TContext : DbContext
+    {
+        return ConsumerComposition.Create<TContext>(services, consumer, inbox,
+            new MySqlOutboxConfiguration(options ?? new()), options is not null, requireOutbox, isolationLevel);
     }
 }

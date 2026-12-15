@@ -124,7 +124,7 @@ With `AddRelayerTenancy`, a single-message `EntityFrameworkCore<TContext>` consu
 its PostgreSQL DbContext in the delivery scope after the application authorizes the incoming tenant.
 This setup requires no fallback tenant at startup. Follow the
 [tenant-store consumer setup](tenant-stores.md#consumer-and-dispatch-boundary) to configure the scoped
-factory. `Saga<TContext, TState>` (or `SqlServerSaga`) still resolves a DbContext at startup to validate its state model,
+factory. `Saga<TContext, TState>` (or `SqlServerSaga` or `MySqlSaga`) still resolves a DbContext at startup to validate its state model,
 so its factory must work without a tenant in scope.
 
 ### Individual registrations
@@ -470,7 +470,7 @@ The MySQL integration differs from PostgreSQL in these ways:
   raw SQL succeeds and stores nothing. Roll back and retry the complete unit, as
   [Retrying execution strategies](#retrying-execution-strategies) shows.
 - Message consumers register the [EF Core consumer inbox](ef-core-inbox.md#mysql) with `MySqlEntityFrameworkCore`.
-  Sagas do not support MySQL.
+  [Sagas](../guides/sagas.md#mysql) use `MySqlSaga`.
 
 ### MySQL migration
 

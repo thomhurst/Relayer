@@ -247,8 +247,8 @@ the failure policy. If it sent none, Relayer does not detect the deadlock
 its work.
 
 The boundary supports single-message ADO.NET/Dapper handlers, with optional unordered commit
-dispatch. For EF Core handlers, use the [EF Core consumer inbox](ef-core-inbox.md#mysql). Saga persistence and
-batch consumers are not supported. [Maintenance](#recovery-poison-rows-and-retention) deletes old inbox rows. With `inbox: false` it still owns the atomic business/outbox
+dispatch. For EF Core handlers, use the [EF Core consumer inbox](ef-core-inbox.md#mysql). [Saga persistence](../guides/sagas.md#mysql)
+also needs EF Core. Batch consumers are not supported. [Maintenance](#recovery-poison-rows-and-retention) deletes old inbox rows. With `inbox: false` it still owns the atomic business/outbox
 transaction, but every redelivery runs the handler.
 
 ## Commit-triggered unordered dispatch

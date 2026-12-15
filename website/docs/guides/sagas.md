@@ -1,6 +1,6 @@
 ---
 title: Saga state transitions
-description: "Explicit PostgreSQL or SQL Server process state using the EF Core consumer inbox and outbox."
+description: "Explicit PostgreSQL, SQL Server or MySQL process state using the EF Core consumer inbox and outbox."
 ---
 
 :::warning Preview
@@ -9,9 +9,10 @@ Sagas is preview and outside the first stable release compatibility promise. Usi
 
 
 `Relayer.Sagas` supplies typed process execution. Install `Relayer.Sagas.EntityFrameworkCore` for
-PostgreSQL or `Relayer.Sagas.SqlServer.EntityFrameworkCore` for SQL Server to persist explicit process
+PostgreSQL, `Relayer.Sagas.SqlServer.EntityFrameworkCore` for SQL Server or
+`Relayer.Sagas.MySql.EntityFrameworkCore` for MySQL to persist explicit process
 managers inside the existing [EF Core consumer transaction](../reference/ef-core-inbox.md). The examples
-use PostgreSQL; [SQL Server](#sql-server) lists the differences. A process is an ordinary state
+use PostgreSQL; [SQL Server](#sql-server) and [MySQL](#mysql) list the differences. A process is an ordinary state
 class and a generated `IHandler<T>` dispatcher. There is no scanning, independent transaction,
 lock provider, second inbox or second outbox.
 
@@ -130,7 +131,6 @@ services.AddRelayer(relayer =>
 The `Relayer.Sagas.EntityFrameworkCore` package is PostgreSQL-only and transitively references
 `Relayer.Outbox.PostgreSql.EntityFrameworkCore`, which owns the outbox registration extensions.
 Import their namespace, `Relayer.Outbox.EntityFrameworkCore`, for outbox registration.
-MySQL saga persistence is not implemented.
 
 `Saga<TContext,TState>` is the first middleware, replaces the ordinary `EntityFrameworkCore<TContext>` declaration, and
 validates the state key, native row version and selected outbox at composition. Use one state type
@@ -207,6 +207,97 @@ model, not the deployed table. One application can reference both saga packages.
 
 [Durable process timeouts](saga-timeouts.md#registration-and-delivery) need the SQL Server maintenance worker. The [trimming and Native AOT restriction](../reference/sqlserver-store.md) of the SQL Server packages applies.
 
+## MySQL
+
+Install `Relayer.Sagas.MySql.EntityFrameworkCore` and an
+[EF Core provider that uses MySqlConnector](../reference/ef-core-outbox.md#mysql). Handlers derive from the same
+`EntityFrameworkCoreSaga` class, so the process code above does not change. Four things differ from PostgreSQL:
+
+| | PostgreSQL | MySQL |
+| --- | --- | --- |
+| State base class | `EntityFrameworkCoreSagaData` | `MySqlSagaData` |
+| `Version` | `uint`, mapped to `xmin` | `long`, which each saga save increases by one |
+| Model configuration | `IsRowVersion()` | `IsConcurrencyToken()` |
+| Consumer registration | `Saga<TContext, TState>` | `MySqlSaga<TContext, TState>` |
+
+MySQL does not generate row versions, so use `IsConcurrencyToken()`:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Relayer.Sagas.EntityFrameworkCore;
+
+#pragma warning disable RLYEXP001
+public sealed class OrderState : MySqlSagaData
+{
+    public int ItemsReceived { get; set; }
+}
+
+public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) : DbContext(options)
+{
+    public DbSet<OrderState> Orders => Set<OrderState>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        var state = modelBuilder.Entity<OrderState>();
+        state.HasKey(s => s.Id);
+        state.Property(s => s.Id).ValueGeneratedNever();
+        state.Property(s => s.Version).IsConcurrencyToken();
+    }
+}
+#pragma warning restore RLYEXP001
+```
+
+An EF Core migration creates `Version` as a `bigint` column. The saga increases it also when the handler only sends
+messages. When you change the row in any other way, such as with a manual SQL statement, increase `Version` in the same
+update. Otherwise a saga that runs at the same time can overwrite your change.
+
+Create the [MySQL schema](../reference/mysql-store.md#deployment-and-registration) for the inbox and outbox tables,
+then register:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using MySqlConnector;
+using Relayer;
+using Relayer.Kafka;
+using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Sagas.EntityFrameworkCore;
+
+// The EF Core provider requires Allow User Variables on a data source.
+await using var dataSource = new MySqlDataSource(
+    "Server=localhost;Database=orders;User ID=app;Password=...;Allow User Variables=true");
+var serverVersion = new MySqlServerVersion(new Version(8, 4, 0));
+
+services.AddDbContext<OrdersDbContext>(options =>
+    options.UseMySql(dataSource, serverVersion, native => native.EnableRetryOnFailure()));
+services.AddRelayer(relayer =>
+{
+    relayer.AddMessageTypesFromThisAssembly();
+    relayer.UseMySqlOutbox<OrdersDbContext>(dataSource);
+    relayer.Kafka("events", kafka =>
+    {
+        kafka.Options.Configure(o => o.BootstrapServers.Add("localhost:9092"));
+        kafka.Send<OrderReady>("orders.ready");
+        kafka.Consume("orders.item-received", consumer =>
+        {
+            consumer.Options.Group = "order-process";
+#pragma warning disable RLYEXP001
+            consumer.MySqlSaga<OrdersDbContext, OrderState>("orders.process");
+#pragma warning restore RLYEXP001
+            consumer.Handler<OrderProcess>();
+        });
+    });
+});
+```
+
+`MySqlSaga` replaces the `MySqlEntityFrameworkCore<TContext>` declaration. It fails at startup when the context does
+not use MySqlConnector and the MySQL outbox, when `Id` is not the only key with `ValueGeneratedNever()`, or when
+`Version` is not a concurrency token or uses `IsRowVersion()`. These checks read the EF Core model, not the deployed
+table. One application can reference the saga packages of several databases.
+
+`UseMySqlOutbox` also registers the worker that [durable process timeouts](saga-timeouts.md#registration-and-delivery)
+need. Do not catch a deadlock in a transition; the [MySQL consumer rules](../reference/ef-core-inbox.md#mysql) explain why.
+
 ## Concurrency and retries
 
 Configure the existing `FailurePipeline` with a bounded retry policy. Both
@@ -224,7 +315,7 @@ runtime and generated dispatch support Native AOT without reflection or runtime 
 The EF integration inherits EF Core's own trimming and Native AOT restrictions; the runtime does
 not make the provider AOT-compatible. EF applications need their provider's supported compiled
 model and precompiled-query setup. Native AOT smoke coverage exercises typed execution separately
-from EF persistence; PostgreSQL and SQL Server integration tests cover the transaction and concurrency behavior.
+from EF persistence; PostgreSQL, SQL Server and MySQL integration tests cover the transaction and concurrency behavior.
 
 Use the existing [process diagram API](saga-diagrams.md) for declarations and export. Diagram
 `SagaState` metadata and persisted `SagaData` are separate: diagrams do not generate or enforce

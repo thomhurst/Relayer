@@ -6,6 +6,7 @@
     <Project Path="src/Relayer/Relayer.csproj" />
     <Project Path="src/Relayer.Sagas.EntityFrameworkCore.Relational/Relayer.Sagas.EntityFrameworkCore.Relational.csproj" />
     <Project Path="src/Relayer.Sagas.EntityFrameworkCore/Relayer.Sagas.EntityFrameworkCore.csproj" />
+    <Project Path="src/Relayer.Sagas.MySql.EntityFrameworkCore/Relayer.Sagas.MySql.EntityFrameworkCore.csproj" />
     <Project Path="src/Relayer.Sagas.SqlServer.EntityFrameworkCore/Relayer.Sagas.SqlServer.EntityFrameworkCore.csproj" />
     <Project Path="src/Relayer.Serialization.MessagePack/Relayer.Serialization.MessagePack.csproj" />
     <Project Path="src/Relayer.Serialization.Protobuf/Relayer.Serialization.Protobuf.csproj" />

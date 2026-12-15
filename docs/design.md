@@ -743,6 +743,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.Sagas.EntityFrameworkCore.Relational` | Provider-neutral EF Core saga base and state model checks (D104) | `Relayer.Sagas`, `Microsoft.EntityFrameworkCore.Relational` |
 | `Relayer.Sagas.EntityFrameworkCore` | PostgreSQL saga state and registration | Provider-neutral saga package and PostgreSQL EF Core outbox package |
 | `Relayer.Sagas.SqlServer.EntityFrameworkCore` | SQL Server saga state and registration (D104) | Provider-neutral saga package and SQL Server EF Core outbox package |
+| `Relayer.Sagas.MySql.EntityFrameworkCore` | MySQL saga state and registration (D111) | Provider-neutral saga package and MySQL EF Core outbox package |
 | `Relayer.Outbox.EntityFrameworkCore` | Provider-neutral EF Core transaction coordination | `Microsoft.EntityFrameworkCore.Relational` |
 | `Relayer.Outbox.PostgreSql.EntityFrameworkCore` | PostgreSQL EF Core outbox/inbox registrations and native operations | EF coordination and PostgreSQL outbox packages |
 | `Relayer.Outbox.SqlServer.EntityFrameworkCore` | SQL Server EF Core outbox/inbox registrations and native operations (D100, D103) | EF coordination and SQL Server outbox packages |

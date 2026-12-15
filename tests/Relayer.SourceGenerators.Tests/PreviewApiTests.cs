@@ -10,6 +10,7 @@ public class PreviewApiTests
     [Arguments("Relayer.Sagas.EntityFrameworkCore.EntityFrameworkCoreSagaData", "RLYEXP001")]
     [Arguments("Relayer.Sagas.EntityFrameworkCore.EntityFrameworkCoreSaga<,,>", "RLYEXP001")]
     [Arguments("Relayer.Sagas.EntityFrameworkCore.SqlServerSagaData", "RLYEXP001")]
+    [Arguments("Relayer.Sagas.EntityFrameworkCore.MySqlSagaData", "RLYEXP001")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalOptions", "RLYEXP002")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalConsumerOptions", "RLYEXP002")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalCompletion", "RLYEXP002")]
@@ -85,7 +86,7 @@ public class PreviewApiTests
     }
 
     [Test]
-    public async Task PostgreSql_and_SqlServer_sagas_register_in_one_application_without_ambiguous_calls()
+    public async Task Sagas_of_every_provider_register_in_one_application_without_ambiguous_calls()
     {
         var compilation = Compile("""
             #pragma warning disable RLYEXP001, IL2026, IL3050
@@ -95,13 +96,15 @@ public class PreviewApiTests
             public sealed class Database : Microsoft.EntityFrameworkCore.DbContext { }
             public sealed class PostgreSqlState : EntityFrameworkCoreSagaData { }
             public sealed class SqlServerState : SqlServerSagaData { }
+            public sealed class MySqlState : MySqlSagaData { }
 
             static class Consumer
             {
-                static void Register(IConsumerBuilder postgreSql, IConsumerBuilder sqlServer)
+                static void Register(IConsumerBuilder postgreSql, IConsumerBuilder sqlServer, IConsumerBuilder mySql)
                 {
                     postgreSql.Saga<Database, PostgreSqlState>("orders");
                     sqlServer.SqlServerSaga<Database, SqlServerState>("orders");
+                    mySql.MySqlSaga<Database, MySqlState>("orders");
                 }
             }
             """);

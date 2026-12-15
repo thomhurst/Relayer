@@ -14,6 +14,7 @@
     <ProjectReference Include="../../src/Relayer.CodeFixes/Relayer.CodeFixes.csproj" />
     <ProjectReference Include="../../src/Relayer/Relayer.csproj" />
     <ProjectReference Include="../../src/Relayer.Sagas.EntityFrameworkCore/Relayer.Sagas.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="../../src/Relayer.Sagas.MySql.EntityFrameworkCore/Relayer.Sagas.MySql.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Sagas.SqlServer.EntityFrameworkCore/Relayer.Sagas.SqlServer.EntityFrameworkCore.csproj" />
   </ItemGroup>
   <ItemGroup>
