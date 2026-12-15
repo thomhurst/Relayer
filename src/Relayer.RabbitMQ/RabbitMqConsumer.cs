@@ -22,8 +22,8 @@ internal sealed partial class RabbitMqConsumer
     private IChannel? _channel;
     private IConnection? _connection;
     private ShutdownEventArgs? _connectionShutdown;
-    private AsyncEventingBasicConsumer? _native;
-    private string? _tag;
+    private NativeConsumer? _native;
+    private bool _subscribed;
     private int _running;
     private int _stopping;
     private Exception? _failure;
@@ -32,7 +32,7 @@ internal sealed partial class RabbitMqConsumer
     private static readonly TimeSpan s_failureBackoff = TimeSpan.FromSeconds(1);
     private readonly ILogger? _logger;
     private int _callbacks;
-    private TaskCompletionSource _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _draining;
     private TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -64,10 +64,18 @@ internal sealed partial class RabbitMqConsumer
         _active = new long[declaration.Concurrency];
     }
 
-    internal static void Validate(ConsumerDefinition<RabbitMqConsumerOptions> consumer)
+    internal static void Validate(ConsumerDefinition<RabbitMqConsumerOptions> consumer, IEnumerable<RabbitMqQueue>? queues = null)
     {
         ArgumentNullException.ThrowIfNull(consumer.Options.ChannelOptions);
         ArgumentNullException.ThrowIfNull(consumer.Failure);
+
+        consumer.Options.CircuitBreaker?.Validate();
+
+        if (consumer.Options.CircuitBreaker is not null &&
+            queues?.Any(queue => queue.AutoDelete == true && string.Equals(queue.Name, consumer.Source, StringComparison.Ordinal)) == true)
+        {
+            throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': remove CircuitBreaker or declare the queue with AutoDelete = false. The circuit breaker pauses by cancelling the consumer, and the broker deletes an auto-delete queue and its messages when its last consumer is cancelled.");
+        }
 
         if (consumer.BatchSize != 1)
         {
@@ -113,7 +121,7 @@ internal sealed partial class RabbitMqConsumer
         _failure = null;
         _processingFailure = null;
         Volatile.Write(ref _stopping, 0);
-        _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _draining, 0);
         _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var channel = await connection.CreateChannelAsync(_options.ChannelOptions, token).ConfigureAwait(false);
@@ -123,15 +131,18 @@ internal sealed partial class RabbitMqConsumer
 
         try
         {
-            await channel.BasicQosAsync(0, _options.PrefetchCount, false, token).ConfigureAwait(false);
-            var native = new NativeConsumer(this, channel);
-            native.ReceivedAsync += ProcessAsync;
-            native.UnregisteredAsync += CancelledAsync;
             channel.CallbackExceptionAsync += CallbackFailedAsync;
             _channel = channel;
-            _native = native;
-            _tag = await channel.BasicConsumeAsync(Declaration.Source, false, "relayer-" + Guid.NewGuid().ToString("N"), false, _options.Exclusive,
-                _options.Arguments, native, token).ConfigureAwait(false);
+
+            if (_circuit is null)
+            {
+                await SubscribeAsync(channel, token).ConfigureAwait(false);
+            }
+            else
+            {
+                await StartCircuitAsync(connection, channel, token).ConfigureAwait(false);
+            }
+
             Volatile.Write(ref _running, 1);
         }
         catch
@@ -140,7 +151,50 @@ internal sealed partial class RabbitMqConsumer
             _connection = null;
             _channel = null;
             _native = null;
+            _subscribed = false;
             await channel.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task SubscribeAsync(IChannel channel, CancellationToken token)
+    {
+        // A probe needs one message. A larger prefetch would return the rest to the queue after each failed probe.
+        var probing = _circuit is { State: not 0 };
+        await channel.BasicQosAsync(0, probing ? (ushort)1 : _options.PrefetchCount, false, token).ConfigureAwait(false);
+        var native = new NativeConsumer(this, channel);
+        native.ReceivedAsync += ProcessAsync;
+        native.UnregisteredAsync += CancelledAsync;
+        _probing = probing;
+        _native = native;
+
+        try
+        {
+            await channel.BasicConsumeAsync(Declaration.Source, false, native.Tag, false, _options.Exclusive,
+                _options.Arguments, native, token).ConfigureAwait(false);
+            _subscribed = true;
+        }
+        catch
+        {
+            native.Abandon();
+            throw;
+        }
+    }
+
+    // Never waits for handlers: the broker confirms the cancel on the connection's receive loop.
+    private async Task CancelAsync(IChannel channel, NativeConsumer native, CancellationToken token)
+    {
+        _subscribed = false;
+        native.Cancelling = true;
+
+        try
+        {
+            await channel.BasicCancelAsync(native.Tag, false, token).ConfigureAwait(false);
+            native.Cancelled.TrySetResult();
+        }
+        catch
+        {
+            native.Abandon();
             throw;
         }
     }
@@ -205,14 +259,11 @@ internal sealed partial class RabbitMqConsumer
 
     private Task CancelledAsync(object sender, ConsumerEventArgs args)
     {
-        if (Volatile.Read(ref _stopping) != 0)
-        {
-            _cancelled.TrySetResult();
+        var native = (NativeConsumer)sender;
 
-            if (Volatile.Read(ref _callbacks) == 0)
-            {
-                _drained.TrySetResult();
-            }
+        if (native.Cancelling)
+        {
+            native.Unregistered.TrySetResult();
         }
 
         return Task.CompletedTask;
@@ -222,6 +273,46 @@ internal sealed partial class RabbitMqConsumer
     // broker basic.cancel is terminal; a delayed shutdown notification must not fault a recovered consumer.
     private sealed class NativeConsumer(RabbitMqConsumer owner, IChannel channel) : AsyncEventingBasicConsumer(channel)
     {
+        private volatile bool _cancelling;
+
+        // Unique per subscription, and kept by native recovery.
+        internal string Tag
+        {
+            get;
+        } = "relayer-" + Guid.NewGuid().ToString("N");
+
+        internal bool Cancelling
+        {
+            get
+            {
+                return _cancelling;
+            }
+            set
+            {
+                _cancelling = value;
+            }
+        }
+
+        // The broker sends nothing more to this subscription, so returned messages cannot come straight back to it.
+        internal TaskCompletionSource Cancelled
+        {
+            get;
+        } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // The native dispatcher has handed over every delivery that arrived before the cancel.
+        internal TaskCompletionSource Unregistered
+        {
+            get;
+        } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // The native channel or connection ended the subscription without confirming a cancel.
+        internal void Abandon()
+        {
+            Cancelling = true;
+            Cancelled.TrySetResult();
+            Unregistered.TrySetResult();
+        }
+
         public override Task HandleBasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
         {
             var error = new InvalidOperationException($"RabbitMQ broker cancelled consumer '{owner.Declaration.Source}'. Recreate the host after restoring its queue.");
@@ -298,6 +389,13 @@ internal sealed partial class RabbitMqConsumer
 
                 return;
             }
+            // A circuit pipeline returns a decision only for a delivery that it did not admit.
+            if (_circuit is not null && disposition.Kind == DispositionKind.Redeliver)
+            {
+                await WaitForCancelAsync(delivery).WaitAsync(_abort.Token).ConfigureAwait(false);
+                await delivery.Endpoint.Settlement.SettleAsync(delivery, disposition, _abort.Token).ConfigureAwait(false);
+                return;
+            }
             // The normal pipeline settles while its process activity is still alive. Fixture/custom
             // callbacks may instead return a disposition; honor it once, after durable completion.
             if (disposition.Kind != DispositionKind.SettledByHandler)
@@ -318,7 +416,7 @@ internal sealed partial class RabbitMqConsumer
                 Volatile.Write(ref _active[slot], 0);
             }
 
-            if (Interlocked.Decrement(ref _callbacks) == 0 && _cancelled.Task.IsCompleted)
+            if (Interlocked.Decrement(ref _callbacks) == 0 && Volatile.Read(ref _draining) != 0)
             {
                 _drained.TrySetResult();
             }
@@ -327,7 +425,8 @@ internal sealed partial class RabbitMqConsumer
 
     internal (bool IsIdle, DateTimeOffset LastProgressAt)? GetHealthState()
     {
-        if (!TrackHealth || Volatile.Read(ref _running) == 0 || _channel?.IsOpen != true || _native?.IsRunning != true)
+        // A circuit stops the native consumer on purpose. Report the paused consumer as idle.
+        if (!TrackHealth || Volatile.Read(ref _running) == 0 || _channel?.IsOpen != true || _circuit is null && _native?.IsRunning != true)
         {
             return null;
         }
@@ -367,18 +466,35 @@ internal sealed partial class RabbitMqConsumer
             return;
         }
 
-        Volatile.Write(ref _stopping, 1);
+        Interlocked.Exchange(ref _stopping, 1);
         using var registration = token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _abort);
 
         try
         {
-            if (channel.IsOpen && _tag is not null && _native?.IsRunning == true)
+            await StopCircuitAsync(token).ConfigureAwait(false);
+
+            if (channel.IsOpen && _native is { } native)
             {
-                await channel.BasicCancelAsync(_tag, false, token).ConfigureAwait(false);
-                // Cancel-ok is dispatched after queued deliveries. With parallel dispatch, also
-                // wait for our still-active callbacks before closing their settlement channel.
-                await _cancelled.Task.WaitAsync(token).ConfigureAwait(false);
-                await _drained.Task.WaitAsync(token).ConfigureAwait(false);
+                if (_subscribed && native.IsRunning)
+                {
+                    await CancelAsync(channel, native, token).ConfigureAwait(false);
+                }
+
+                // Also drains a subscription that an open circuit already cancelled.
+                if (native.Cancelling)
+                {
+                    // Cancel-ok is dispatched after queued deliveries. With parallel dispatch, also
+                    // wait for our still-active callbacks before closing their settlement channel.
+                    await native.Unregistered.Task.WaitAsync(token).ConfigureAwait(false);
+                    Interlocked.Exchange(ref _draining, 1);
+
+                    if (Volatile.Read(ref _callbacks) == 0)
+                    {
+                        _drained.TrySetResult();
+                    }
+
+                    await _drained.Task.WaitAsync(token).ConfigureAwait(false);
+                }
             }
 
             if (channel.IsOpen)
@@ -393,13 +509,18 @@ internal sealed partial class RabbitMqConsumer
             if (_connection is { } connection)
             {
                 connection.ConnectionShutdownAsync -= ConnectionShutdownAsync;
+
+                if (_circuit is not null && _automaticRecovery)
+                {
+                    connection.RecoverySucceededAsync -= RecoveredAsync;
+                }
             }
 
             _connection = null;
             await channel.DisposeAsync().ConfigureAwait(false);
             _channel = null;
             _native = null;
-            _tag = null;
+            _subscribed = false;
             _completion.TrySetResult();
         }
     }
@@ -409,6 +530,7 @@ internal sealed partial class RabbitMqConsumer
 
     internal void DisposeCancellation()
     {
+        _circuit?.Dispose();
         _abort.Dispose();
     }
 }

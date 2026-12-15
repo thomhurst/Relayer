@@ -235,6 +235,10 @@ against the equivalent raw callback. The upstream [8.0 consumer API proposal](ht
 registered pipeline using `MemoryDiagnoser`. Both fixed and high-cardinality routing keys use equivalent native JSON/ack work. Warm pipeline, body binding and optional health
 tracking add no per-message objects of their own.
 
+### Consumer failure circuit
+
+Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The native consumer is cancelled, so messages stay in the queue instead of going to the dead-letter destination, and one message tests recovery after the break. See [consumer circuit breaking](../guides/failure-handling.md#rabbitmq) for configuration, recovery and the quorum queue delivery limit.
+
 ### Start consumers later
 
 Consumers subscribe with the host by default. Set `AutoStartConsumers = false` to bring the host up first and start them yourself through the transport's keyed `IConsumerControl`:
@@ -267,7 +271,7 @@ Connectivity reads the existing native connection's `IsOpen` state. It never con
 consumes, settles or declares probe messages. Closed/recovering connections report unhealthy. Liveness is
 unavailable before startup, during native recovery and after shutdown; idle receivers explicitly report healthy.
 Active receivers report the oldest callback's activation time across concurrent workers, so newer completions
-cannot hide a stalled older callback. `ConsumerStallTimeout` determines when that snapshot becomes unhealthy.
+cannot hide a stalled older callback. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle. `ConsumerStallTimeout` determines when that snapshot becomes unhealthy.
 Health tracking is enabled only by this optional registration. The same registration works in test hosts
 that call `AddRelayerHarness()`.
 

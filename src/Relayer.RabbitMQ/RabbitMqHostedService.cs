@@ -120,8 +120,15 @@ internal sealed class RabbitMqConsumerControl(IServiceProvider provider, string 
             {
                 var consumer = (ConsumerDefinition<RabbitMqConsumerOptions>)declaration;
                 var composer = new RabbitMqReceiveComposer(provider, name, consumer, _transport.Options);
-                receivers.Add(new(consumer, consumer.Options, composer.ProcessAsync,
-                    provider.GetRequiredService<MessageTracing>(), provider.GetService<TimeProvider>(), _transport.Options.ConnectionFactory, provider.GetService<ILogger<RabbitMqConsumer>>()));
+                var receiver = new RabbitMqConsumer(consumer, consumer.Options, composer.ProcessAsync,
+                    provider.GetRequiredService<MessageTracing>(), provider.GetService<TimeProvider>(), _transport.Options.ConnectionFactory, provider.GetService<ILogger<RabbitMqConsumer>>());
+
+                if (consumer.Options.CircuitBreaker is { } circuit)
+                {
+                    receiver.ConfigureCircuit(circuit, composer.Pipeline, composer.Telemetry);
+                }
+
+                receivers.Add(receiver);
             }
 
             _transport.Consumers.AddRange(receivers);
@@ -175,7 +182,18 @@ internal sealed class RabbitMqReceiveComposer
         _name = name;
         _consumer = consumer;
         _options = options;
-        _receive = Compose();
+        (Pipeline, Telemetry) = Compose();
+        _receive = new(Pipeline, new("cloudEvents:"), consumer.Concurrency, preserveSettledFailures: true);
+    }
+
+    internal ConsumePipeline Pipeline
+    {
+        get;
+    }
+
+    internal EndpointTelemetry Telemetry
+    {
+        get;
     }
 
     internal ValueTask<Disposition> ProcessAsync(RabbitMqDelivery delivery, CancellationToken token)
@@ -183,7 +201,7 @@ internal sealed class RabbitMqReceiveComposer
         return _receive.ProcessAsync(delivery, token);
     }
 
-    private ReceivePipeline<RabbitMqDelivery, RabbitMqMessageBinding> Compose()
+    private (ConsumePipeline Pipeline, EndpointTelemetry Telemetry) Compose()
     {
         var endpoint = new MessagingEndpoint
         {
@@ -225,7 +243,7 @@ internal sealed class RabbitMqReceiveComposer
             }
         }
 
-        return new(pipeline.Build(_consumer.Concurrency), new("cloudEvents:"), _consumer.Concurrency, preserveSettledFailures: true);
+        return (pipeline.Build(_consumer.Concurrency), telemetry);
     }
 
     internal static OutgoingMessage Copy(MessageContext context)

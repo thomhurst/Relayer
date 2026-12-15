@@ -38,14 +38,15 @@ public static class RabbitMqBuilderExtensions
         builder.Services.AddSingleton<ITransport>(provider =>
         {
             var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
+            var options = provider.GetRequiredService<IOptionsMonitor<RabbitMqTransportOptions>>().Get(name);
 
             foreach (var declaration in definition.Consumers)
             {
-                RabbitMqConsumer.Validate((ConsumerDefinition<RabbitMqConsumerOptions>)declaration);
+                RabbitMqConsumer.Validate((ConsumerDefinition<RabbitMqConsumerOptions>)declaration, options.Queues);
             }
 
             return new RabbitMqNativeTransport(name,
-                provider.GetRequiredService<IOptionsMonitor<RabbitMqTransportOptions>>().Get(name),
+                options,
                 definition.Routes.Select(route => route.Destination).Concat(definition.Consumers.SelectMany(declaration =>
                     new[] { declaration.Source, declaration.Failure.DeadLetterEndpoint ?? ":" + declaration.Source + ".dead-letter" })), provider.GetRequiredService<MessageTracing>(), provider.GetRequiredService<RelayerInstrumentation>());
         });
@@ -73,6 +74,14 @@ public sealed class RabbitMqConsumerOptions
 
     /// <summary>Native exclusive-consumer flag.</summary>
     public bool Exclusive
+    {
+        get; set;
+    }
+
+    /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
+    /// <remarks>Opening cancels the native consumer, so the queue keeps its messages. After the break, one message tests recovery.
+    /// Only failures classified as retryable count. Startup rejects a queue declared with AutoDelete, because the broker deletes it on cancel.</remarks>
+    public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;
     }

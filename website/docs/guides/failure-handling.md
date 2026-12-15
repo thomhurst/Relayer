@@ -130,7 +130,7 @@ For fallback dead-letter and scheduled redelivery copies, Relayer rounds `CopyTi
 whole millisecond when programming the system timer. For example, 1.9 ms programs a 2 ms timeout.
 Actual timing depends on system timer resolution. Cancellation of the receive still cancels the copy.
 
-PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus and Amazon SQS, where pause/resume executors are implemented.
+PostgreSQL local endpoints use their fenced outbox row recovery policy (`PostgreSqlOutboxOptions`). They reject a separate `Failures` policy at startup; per-consumer `Classify` is supported. Circuit breaking remains a native adapter option on Kafka, Azure Service Bus, Amazon SQS and RabbitMQ queues, where pause/resume executors are implemented.
 
 Each delay entry permits one more attempt. Explicitly empty retry and redelivery lists mean immediate dead-lettering. Jitter shortens each delay by up to 20%, which keeps configured delays within capability limits.
 
@@ -181,7 +181,7 @@ When composing the lower-level `ConsumePipelineBuilder` with an explicit `Consum
 
 ## Consumer circuit breaking
 
-For Kafka, Service Bus and Amazon SQS, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
+For Kafka, Service Bus, Amazon SQS and RabbitMQ, the default system timer uses whole milliseconds. Relayer rounds fractional milliseconds up for both `SamplingDuration` and `BreakDuration`. Custom time providers receive the exact configured durations.
 
 Kafka consumers can opt into failure-rate protection with `consumer.Options.CircuitBreaker`. It is disabled by default. The policy counts one logical delivery after its in-process retries, using fixed sampling windows. Only exceptions classified as `FailureAction.Retry` count as circuit failures. Permanent (`DeadLetter`) and intentional (`Discard`) outcomes follow the classifier immediately and count as successful circuit outcomes, so a permanent poison record cannot trap recovery in a loop. Once the minimum throughput and failure ratio are reached, the circuit opens. The threshold-crossing failed delivery is held in its key lane without a dead-letter copy and is never marked processed, so no offset commit passes it. Deliveries while open do not enter handlers and are held the same way. Their partitions fill and Dekaf's native backpressure pauses them.
 
@@ -201,7 +201,7 @@ After the break duration, one held delivery probes recovery. A failed probe open
 
 Kafka consumers with [exactly-once processing](../transports/kafka.md#kafka-to-kafka-exactly-once) cannot use a circuit breaker, because each transaction commit waits for in-flight records; startup rejects the combination. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/kafka.md#batch-handlers).
 
-The endpoint's `relayer.circuit.state` metric records actual transitions: 0 closed, 1 open, 2 half-open. The RabbitMQ integration remains [planned](https://github.com/thomhurst/Relayer/issues/2194).
+The endpoint's `relayer.circuit.state` metric records actual transitions: 0 closed, 1 open, 2 half-open.
 
 ### Service Bus
 
@@ -267,6 +267,41 @@ Every receive counts as a delivery attempt, so check these settings before you e
 - **`maxReceiveCount` in the queue's redrive policy.** Opening the circuit uses one receive of each message that it returns, and each failed probe uses one receive of one message. SQS can still move a message to the redrive policy's dead-letter queue during a long outage. On a FIFO queue with a single message group, every probe receives the same message. Set `maxReceiveCount` and `BreakDuration` for the longest outage you expect.
 - **`RedeliveryDelays`.** A returned message has also used one of these redeliveries, so a failure after recovery can reach the dead-letter queue sooner.
 - **Visibility timeout.** SQS can hand a message to a long poll just as the consumer cancels it. That message becomes visible again after the visibility timeout.
+
+### RabbitMQ
+
+RabbitMQ queue consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+
+```csharp
+rabbit.Consume("orders", consumer =>
+{
+    consumer.Options.CircuitBreaker = new ConsumerCircuitOptions
+    {
+        FailureRatio = 0.5,
+        MinimumThroughput = 10,
+        SamplingDuration = TimeSpan.FromSeconds(30),
+        BreakDuration = TimeSpan.FromSeconds(5),
+    };
+    consumer.Handler<OrderHandler>();
+});
+```
+
+As on Kafka, the circuit counts one delivery after its in-process retries, and only exceptions classified as `FailureAction.Retry` count as failures. Permanent failures still go to the dead-letter destination.
+
+Opening the circuit cancels the native consumer with `basic.cancel`. The pause does not wait for running handlers, and messages that they complete are acknowledged as usual. The message that opened the circuit, other retryable failures and prefetched messages that had not started go back to the queue without a dead-letter copy. Other consumers of the queue can receive them.
+
+After `BreakDuration`, Relayer subscribes again with a prefetch of one and lets one message test recovery. Success restores the configured `PrefetchCount` and resumes the consumer. Failure opens the circuit for another `BreakDuration`, and so does a handler that requests `ISettlementFeature.Retry(TimeSpan.Zero)`.
+
+- **Stop and restart.** Stopping the host drains running handlers and does not subscribe again. A consumer that you restart through [`IConsumerControl`](../transports/rabbitmq.md#start-consumers-later) while its circuit is open stays paused until the break ends.
+- **Connection loss.** Automatic recovery does not restart a paused consumer. If the break ends during an outage, the consumer resumes once the connection recovers.
+- **Health.** A paused consumer with an open channel reports healthy. `relayer.circuit.state` records each change.
+- **Control failures.** If the consumer cannot be paused or resumed while the connection is open, for example because the queue was deleted, the failure is logged and stops the host.
+
+Check these broker settings before you enable the circuit:
+
+- **Quorum queues count returned messages.** Opening the circuit returns each prefetched message once, and each failed probe returns one message. Recovery can return one more message, when the broker assigns it to the probe subscription just before that subscription is replaced. RabbitMQ 4 drops or dead-letters a message that exceeds the queue's `x-delivery-limit`, which is 20 by default. Set the limit and `BreakDuration` for the longest outage you expect. A quorum queue can also deliver returned messages in a different order.
+- **Queues that depend on a consumer.** The broker deletes an auto-delete queue when its last consumer is cancelled, so startup rejects a circuit breaker on a queue that the transport declares with `AutoDelete = true`. Relayer cannot check a queue that it does not declare. Set `x-expires`, if you use it, to longer than `BreakDuration`.
+- **`Exclusive` consumers.** Another application can take the queue during the pause. The consumer then cannot resume, and the host stops.
 
 ## Error history
 

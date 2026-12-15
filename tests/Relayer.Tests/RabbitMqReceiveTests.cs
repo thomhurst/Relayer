@@ -861,8 +861,9 @@ public class RabbitMqReceiveTests
         await host.StopAsync(token);
     }
 
-    internal static IHost Host(ConnectionFactory factory, RabbitMqReceiveControl control, bool declareDeadLetter = true, RabbitMqClock? clock = null, int concurrency = 1, bool autoStart = true, bool secondConsumer = false, bool thirdConsumer = false,
-        Action<ConsumePipelineBuilder>? configureOrdersPipeline = null, FailureOptions? ordersFailure = null, bool useHarness = false)
+    internal static IHost Host(ConnectionFactory factory, RabbitMqReceiveControl control, bool declareDeadLetter = true, TimeProvider? clock = null, int concurrency = 1, bool autoStart = true, bool secondConsumer = false, bool thirdConsumer = false,
+        Action<ConsumePipelineBuilder>? configureOrdersPipeline = null, FailureOptions? ordersFailure = null, bool useHarness = false,
+        ConsumerCircuitOptions? ordersCircuit = null, ushort? ordersPrefetch = null, bool ordersQuorum = false)
     {
         return new HostBuilder().ConfigureServices(services =>
                 {
@@ -870,7 +871,7 @@ public class RabbitMqReceiveTests
 
                     if (clock is not null)
                     {
-                        services.AddSingleton<TimeProvider>(clock);
+                        services.AddSingleton(clock);
                     }
 
                     services.AddRelayerRabbitMqHealthProviders("rabbit");
@@ -886,7 +887,10 @@ public class RabbitMqReceiveTests
                             {
                                 options.ConnectionFactory = factory;
                                 options.AutoStartConsumers = autoStart;
-                                options.Queues.Add(new("orders"));
+                                options.Queues.Add(new("orders")
+                                {
+                                    Arguments = ordersQuorum ? new Dictionary<string, object?> { ["x-queue-type"] = "quorum" } : null
+                                });
 
                                 if (declareDeadLetter)
                                 {
@@ -915,7 +919,8 @@ public class RabbitMqReceiveTests
                             {
                                 consumer.Concurrency(concurrency);
                                 consumer.Options.ChannelOptions = new(false, false, consumerDispatchConcurrency: (ushort)concurrency);
-                                consumer.Options.PrefetchCount = (ushort)concurrency;
+                                consumer.Options.PrefetchCount = ordersPrefetch ?? (ushort)concurrency;
+                                consumer.Options.CircuitBreaker = ordersCircuit;
                                 consumer.Handler<RabbitMqReceiveHandler>();
 
                                 if (ordersFailure is not null)
