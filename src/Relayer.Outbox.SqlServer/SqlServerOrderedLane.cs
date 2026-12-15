@@ -48,7 +48,7 @@ internal sealed class SqlServerOrderedLane : IDisposable
         _claim = Create($"UPDATE {table} SET claim_token = @token, claim_expires_at = DATEADD(millisecond, @duration, SYSUTCDATETIME()) WHERE id = @id AND status = 'pending' AND (deliver_at IS NULL OR deliver_at <= SYSUTCDATETIME()) AND (claim_expires_at IS NULL OR claim_expires_at <= SYSUTCDATETIME()); SELECT CAST(@@ROWCOUNT AS bit)");
         _claim.Parameters.Add("@duration", SqlDbType.Int).Value = checked((int)Math.Ceiling(duration.TotalMilliseconds));
         _complete = Create($"DELETE FROM {table} WHERE {fenced}; SELECT CAST(@@ROWCOUNT AS bit)");
-        _fail = Create($"UPDATE {table} SET attempts = attempts + 1, last_error = @error, status = CASE WHEN attempts + 1 >= @maxAttempts THEN 'parked' ELSE 'pending' END, claim_token = NULL, claim_expires_at = NULL WHERE {fenced}; SELECT CAST(@@ROWCOUNT AS bit)");
+        _fail = Create(SqlServerDispatchSql.Failure(table, SqlServerOutboxSchema.DeadTable(options), fenced));
         _fail.Parameters.Add("@error", SqlDbType.NVarChar, -1);
         _fail.Parameters.Add("@maxAttempts", SqlDbType.Int).Value = maxAttempts;
         _retry = Create(SqlServerDispatchSql.Retry(table, fenced, "SYSUTCDATETIME()"));

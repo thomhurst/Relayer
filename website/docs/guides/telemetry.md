@@ -361,7 +361,7 @@ The PostgreSQL, MySQL and SQL Server transaction integrations and dispatch worke
   rows. A row parked on an ordered lane stays in the table and is not subtracted. Ordered
   deletions, and PostgreSQL and SQL Server recovery deletions, count only after their
   transaction commits. MySQL recovery counts each row as its fenced deletion completes.
-  A PostgreSQL dead-letter redrive adds back the unordered rows it restores, and a purge
+  A PostgreSQL or SQL Server dead-letter redrive adds back the unordered rows it restores, and a purge
   subtracts the parked ordered rows it deletes.
 - `relayer.outbox.dispatch_lag`: seconds from the row's enqueue timestamp to the start
   of each native dispatch attempt. Recovery uses the original durable timestamp. Failed
