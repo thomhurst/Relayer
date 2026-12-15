@@ -12,7 +12,7 @@ namespace Relayer.Outbox.PostgreSql;
 public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, IDisposable, IAsyncDisposable
 {
     private readonly List<BufferedOutboxMessage> _rows = [];
-    private readonly PostgreSqlOutboxBatch _batch = new();
+    private readonly PostgreSqlOutboxBatchPool _batches;
     private readonly string _insertSql;
     private readonly int _lanes;
     private readonly RelayerInstrumentation? _instrumentation;
@@ -35,7 +35,8 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
 
     internal PostgreSqlOutbox(IOptionsSnapshot<PostgreSqlOutboxOptions> options,
         IEnumerable<PostgreSqlSchedulingRegistration> workers, RelayerInstrumentation? instrumentation = null,
-        PostgreSqlDirectDispatcher? dispatcher = null, PostgreSqlLocalStore[]? localStores = null)
+        PostgreSqlDirectDispatcher? dispatcher = null, PostgreSqlLocalStore[]? localStores = null,
+        PostgreSqlOutboxBatchPool? batches = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         var value = options.Value;
@@ -52,9 +53,8 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
         _instrumentation = instrumentation;
         _dispatcher = dispatcher;
         dispatcher?.ValidateStore(value.Schema, value.TablePrefix);
-        _insertSql = PostgreSqlOutboxBatch.CreateInsertSql(
-            PostgreSqlOutboxSchema.QuoteIdentifier(value.Schema ?? "public") + "." +
-            PostgreSqlOutboxSchema.QuoteIdentifier(value.TablePrefix + "outbox"));
+        _batches = batches ?? new();
+        _insertSql = _batches.GetInsertSql(value.Schema, value.TablePrefix);
     }
 
     /// <inheritdoc />
@@ -202,14 +202,21 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
             return null;
         }
 
-        _batch.Prepare(transaction, _insertSql);
+        var batch = _batches.Rent();
+        batch.Prepare(transaction, _insertSql);
 
         for (var i = 0; i < _count; i++)
         {
-            _batch.Add(_rows[i]);
+            batch.Add(_rows[i]);
         }
 
-        return _batch;
+        return batch;
+    }
+
+    /// <summary>Shares a prepared batch again. Call it only after the batch has executed without an error.</summary>
+    internal void Release(PostgreSqlOutboxBatch batch)
+    {
+        _batches.Return(batch);
     }
 
     internal OutboxCommitObservation? ObserveCommit()
@@ -273,7 +280,6 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
         finally
         {
             _disposed = true;
-            _batch.Dispose();
         }
     }
 
@@ -295,7 +301,6 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
         finally
         {
             _disposed = true;
-            _batch.Dispose();
         }
     }
 }

@@ -57,8 +57,9 @@ public static class PostgreSqlOutboxRegistration
 
             return new(snapshot, provider.GetServices<PostgreSqlSchedulingRegistration>(), provider.GetService<RelayerInstrumentation>(),
                 dispatchStoreName is null ? null : provider.GetRequiredKeyedService<PostgreSqlDirectDispatcher>(dispatchStoreName),
-                provider.GetService<PostgreSqlLocalStore[]>());
+                provider.GetService<PostgreSqlLocalStore[]>(), provider.GetRequiredService<PostgreSqlOutboxBatchPool>());
         });
+        services.TryAddSingleton(static _ => new PostgreSqlOutboxBatchPool());
         services.TryAddSingleton(new PostgreSqlOutboxWriterRegistration(dispatchStoreName));
         services.TryAddScoped<IOutboxEnlistment>(static provider => provider.GetRequiredService<PostgreSqlOutbox>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<PostgreSqlOutboxOptions>, Validator>());

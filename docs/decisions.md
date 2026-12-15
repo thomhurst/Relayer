@@ -1645,7 +1645,8 @@ outcomes and exceptions dispose the transaction and roll back before normal fail
 unordered direct dispatch. Native implicit commits, DDL and nontransactional business tables remain
 unsupported, as in D48. EF Core, saga persistence, ordered workers and inbox retention remain
 separate work. Existing scoped enlistment/transaction allocations remain visible in comparisons;
-no inbox buffers are allocated on the enqueue-only path. See the
+no inbox buffers are allocated on the enqueue-only path, and the insert batch and its SQL are created only
+when a transaction commits outgoing messages (#2235). See the
 [MySQL guide](../website/docs/reference/mysql-store.md#atomic-consumer-inbox).
 
 ## D59. SQL Server consumers reuse the ADO.NET outbox transaction
@@ -2469,9 +2470,15 @@ PostgreSQL discards a transaction after any failed statement. `COMMIT` then perf
 - **Discarded commits.** Both consumers call Npgsql's `SaveAsync` after the handler. PostgreSQL rejects `SAVEPOINT` in a discarded transaction with `25P02`, so the delivery fails and follows the failure policy. Npgsql sends the savepoint together with `COMMIT`, so it adds no round trip. The ADO.NET consumer skips it when it writes outgoing messages, because that insert fails in the same way.
 - **Tenants.** The schema and prefix come from the outbox options of the delivery scope. With tenancy, composition checks only that the outbox is registered, because a tenant exists only during a delivery.
 
+**Allocations (#2235).** A delivery used to build the outgoing insert command and its SQL even when the handler sent nothing. That was about 5 KB of the 6 KB that Relayer added to each message. A singleton now keeps the SQL and a bounded pool of these commands. A scope rents a command only to commit outgoing messages, and returns it only after a successful insert. About 0.9 KB per message remains:
+
+- **Options.** `IOptionsSnapshot` creates its cache and the options for every scope. Keep it, because applications select a tenant's store with a scoped registration and new scopes read reloaded settings.
+- **Scope.** Dependency injection tracks the scoped services of a delivery.
+- **Transaction objects.** The outbox, its transaction and its command connection stay new for every delivery. A handler can keep a reference to them. A pooled object cannot tell an old reference from the current one, so an old handler could write into another delivery's transaction. The buffered messages belong to the outbox for the same reason.
+
 **Alternatives rejected.** A query before every commit adds a round trip. Tracking failed commands in the connection wrapper misses errors raised while reading results, and cannot tell when a handler has recovered with its own savepoint.
 
-**Consequences.** Conflicts and unknown commit outcomes go to the failure policy, as in D58. A caller that begins and commits its own outbox transaction keeps Npgsql's commit behavior. Batch consumers and sagas are not supported. Each delivery allocates the scoped outbox, its transaction and its command connection, as in D58. Handlers can keep a reference to the transaction, so pooling it needs a guard against use in a later delivery; [#2235](https://github.com/thomhurst/Relayer/issues/2235) tracks reducing these allocations. See the [PostgreSQL guide](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox).
+**Consequences.** Conflicts and unknown commit outcomes go to the failure policy, as in D58. A caller that begins and commits its own outbox transaction keeps Npgsql's commit behavior. Batch consumers and sagas are not supported. See the [PostgreSQL guide](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox).
 
 ## D107. The Pub/Sub circuit stops the subscriber and probes with a new one
 
