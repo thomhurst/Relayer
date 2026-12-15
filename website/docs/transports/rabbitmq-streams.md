@@ -215,6 +215,12 @@ A name-only declaration (`options.SuperStreams.Add(new("events"))`) checks for n
 
 The transport passes the [conformance suite](conformance.md) on a real broker for both streams and super streams, including reconnection, sends during an outage and graceful shutdown.
 
+:::warning Closing a connection can corrupt shared buffers
+
+In `RabbitMQ.Stream.Client` 1.13.0 and 1.14.0, closing a connection rarely returns one buffer to `ArrayPool<byte>.Shared` twice. Two later users of that pool, in any library in the process, can then overwrite each other's data. Relayer stops a consumer whose chunk fails its checksum, but it cannot detect a message that was corrupted before it was sent. Track the fix in [client issue #514](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/514).
+
+:::
+
 ## Telemetry
 
 Relayer records send, process and `store_offset` spans. Process spans carry `relayer.rabbitmq.stream.offset`. The native client's own meter reports connections, chunks and bytes; see [native client telemetry](../guides/telemetry.md).
