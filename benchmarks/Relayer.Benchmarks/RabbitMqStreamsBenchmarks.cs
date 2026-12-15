@@ -303,7 +303,7 @@ public class RabbitMqStreamsReceiveBenchmarks
                 System = "rabbitmq",
                 Destination = _stream
             });
-        await consumer.StartAsync(_system, new(false, [_stream]), default);
+        await consumer.StartAsync(_system, new(false, [_stream]), [], default);
         await completed.Task;
         await consumer.StopAsync(default);
 

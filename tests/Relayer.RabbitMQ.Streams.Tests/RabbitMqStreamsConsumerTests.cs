@@ -365,6 +365,7 @@ public class RabbitMqStreamsConsumerTests
     [Arguments(3, "ConsumerCredits")]
     [Arguments(4, "keep the supplied stream")]
     [Arguments(5, "return a configuration")]
+    [Arguments(6, "OffsetTypeLast")]
     public async Task Native_configuration_that_would_break_delivery_fails_start(int scenario, string expected)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -390,6 +391,9 @@ public class RabbitMqStreamsConsumerTests
                     break;
                 case 4:
                     return new ConsumerConfig(config.StreamSystem, "another");
+                case 6:
+                    config.OffsetSpec = new OffsetTypeLast();
+                    break;
                 default:
                     return null!;
             }

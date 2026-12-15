@@ -2321,6 +2321,7 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 - Store the offset of the last completed message through `StreamSystem.StoreOffset`, periodically and after the drain. The protocol does not acknowledge the request, so read the final offset back.
 - Stop the consumer and fail the host when a message cannot be settled, as Kafka does. A later offset would otherwise cover the failed message.
 - Reject a `Concurrency` that the native client cannot honor. Do not add a limiter.
+- Reject `OffsetTypeLast`. When a connection drops before the first message, the adapter must resume at the original boundary. For `OffsetTypeNext` that boundary is the start time, which assumes that the host and broker clocks agree. `OffsetTypeLast` also covers a chunk older than the start, and the broker does not report which one it selected. `StreamStats.CommittedChunkId` cannot replace it, because it also counts the chunks in which the broker stores consumer offsets.
 - Reject single active consumers until #2187 fences buffered messages.
 - Copy the message body into a pooled buffer for each send. Reuse it only after a confirmation.
 

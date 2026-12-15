@@ -107,6 +107,10 @@ consumer.Options.ConfigureConsumer = config =>
 
 `OffsetSpec` applies only until the reference has a stored offset. Leave `MessageHandler`, `SubscriptionListener` and `ConsumerUpdateListener` unset; Relayer rejects them at startup.
 
+Startup also rejects `OffsetTypeLast`. The broker does not report which messages it selects, so a reconnection before the first one arrives could skip them. Use `OffsetTypeTimestamp` to start with recent messages.
+
+With `OffsetTypeNext`, a reconnection before the first message resumes from the time the consumer started. Keep the host and broker clocks synchronized, or messages published just after the start can be skipped.
+
 In a handler, `context.RabbitMQStreams()` returns the native message with its stream, offset and timestamp. It is valid until the handler completes.
 
 ### Stored offsets

@@ -217,6 +217,12 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
             {
                 throw Invalid("cannot use ConsumerFlowStrategy.ConsumerCredits; Relayer does not request credits manually");
             }
+
+            // The broker does not report which chunk 'last' selected, so a reconnection before the first message could skip it.
+            if (config.OffsetSpec is OffsetTypeLast)
+            {
+                throw Invalid("cannot use OffsetTypeLast, because a reconnection before the first message could skip messages; use OffsetTypeNext, OffsetTypeTimestamp, OffsetTypeOffset or OffsetTypeFirst");
+            }
         }
 
         config.Reference = _reference;
@@ -256,7 +262,7 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
         {
             context.OffsetSpec = new OffsetTypeOffset((ulong)next);
         }
-        else if (partition.Subscribed && context.OffsetSpec is OffsetTypeNext or OffsetTypeLast)
+        else if (partition.Subscribed && context.OffsetSpec is OffsetTypeNext)
         {
             // Nothing arrived before the connection dropped. Resolving the tail again would skip messages published since.
             context.OffsetSpec = new OffsetTypeTimestamp(_startedAt);
