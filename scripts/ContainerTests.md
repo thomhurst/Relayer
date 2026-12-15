@@ -41,12 +41,23 @@ Docker can select and reserve published ports there. Existing reservations are
 preserved. A fresh runner's previous outbound range starts at 32768, so its earlier
 outbound sockets do not occupy the new low portion either.
 
-This mitigates [moby/moby#54079](https://github.com/moby/moby/issues/54079), where
-Docker can exhaust ten bind attempts on occupied outbound ports. It covers
-Testcontainers' automatically published resource-reaper port as well as broker
-ports. The resource reaper stays enabled; tests retain dynamic Docker port
-reservation, parallel execution and all broker assertions. It does not promise
-that an explicitly bound host listener or actual port exhaustion cannot fail.
+Docker v29.10.2 skips reserved ports when it assigns one automatically, so only
+publications that request 20000–29999 get that protection. Automatic ports start at
+30000 and can meet outbound sockets ([#2197](https://github.com/thomhurst/Relayer/issues/2197)).
+
+Aspire chooses host ports for the order recovery test, which connects without
+Aspire's proxy. It checks that a port is free and releases it until the service
+starts. Its default range, 10000–32767, assumes outbound ports start at 32768, so
+the range set above let an outbound socket take Kafka's port
+([#2196](https://github.com/thomhurst/Relayer/issues/2196)). CI's test step sets
+`ASPIRE_PROXYLESS_ENDPOINT_PORT_RANGE` to 10000–19999, below every port that Docker
+or the kernel assigns. Keep the two ranges apart when changing either one.
+
+The reservation mitigates [moby/moby#54079](https://github.com/moby/moby/issues/54079),
+where Docker can exhaust ten bind attempts on occupied outbound ports. The resource
+reaper stays enabled; tests retain dynamic Docker port reservation, parallel
+execution and all broker assertions. It does not promise that an explicitly bound
+host listener or actual port exhaustion cannot fail.
 
 Preparation failures and container startup failures remain test failures. There
 is no automatic retry. Hosted failure logs do not identify their conflicting
