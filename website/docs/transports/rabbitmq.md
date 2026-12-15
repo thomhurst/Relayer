@@ -256,6 +256,94 @@ await consumers.StartAsync(cancellationToken);
 
 The host still applies topology, validates and composes every consumer, and opens the connection and publisher channels at startup, so sending works while the consumers are stopped and messages wait on their queues. `StartAsync` issues the native `basic.consume` and fails until the host signals `ApplicationStarted` and after the host stops. `StopAsync` sends `basic.cancel` and drains in-flight callbacks like host shutdown, so the same control pauses and resumes consumption; both calls do nothing when the consumers are already in that state. Host shutdown stops consumers that the control started, even when its token has expired. If startup is cancelled while rolling back a partially started group, Relayer closes the affected consumer channels. RabbitMQ requeues any unacknowledged deliveries, and acknowledgements interrupted by that channel close do not fault the host. While stopped, consumer [health](#health) reports them as unavailable.
 
+## Inspect and redrive dead letters
+
+Each named RabbitMQ transport registers a keyed `IDeadLetterManager`. Use it to list the dead-letter queues of the configured consumers, look at their messages, send messages back for another try, or delete them.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using RabbitMQ.Client;
+using Relayer;
+
+// After the host starts.
+var manager = host.Services.GetRequiredKeyedService<IDeadLetterManager>("orders");
+var sources = manager.List();
+var page = await manager.PeekAsync("orders.dead-letter", maxMessages: 20, cancellationToken: token);
+
+var redriven = await manager.RedriveAsync("orders.dead-letter",
+    message => message.MessageId == selectedMessageId,
+    maxMessages: 20, cancellationToken: token);
+var removed = await manager.PurgeAsync("orders.dead-letter", maxMessages: 20, cancellationToken: token);
+```
+
+The source ID is the name of the dead-letter queue. Each call uses its own channels on the transport's connection, so start the host first. The limit is 1 to 100 messages, and 20 by default. Every call starts at the head of the queue.
+
+`MessageId` is the native `message-id` property when the sender set it, and otherwise the CloudEvents ID of the Relayer message. `Features.GetRequired<BasicGetResult>()` exposes the native properties and headers, including the [failure headers](../guides/failure-handling.md). Do not settle messages through native objects.
+
+To serve these operations over HTTP, pass the transport name to [`MapRelayerDeadLetters`](service-bus.md#optional-http-management).
+
+### Which queues are listed
+
+`List` returns a queue only when Relayer knows its name:
+
+| `DeadLetterEndpoint` | Listed queue |
+| --- | --- |
+| Not set | `<source>.dead-letter` |
+| `orders.errors` or `:orders.errors` | `orders.errors` |
+| `errors:orders` (exchange and routing key) | The queue of each entry in `options.Bindings` with exactly that exchange and routing key |
+
+An exchange without such an entry is not listed. AMQP cannot read bindings from the broker, and `Validate` reports every declared binding as unresolved. Outside `Provision` and `None`, use the `:queue-name` form instead.
+
+Two consumers with different source queues cannot share a dead-letter queue, because Relayer cannot tell where to redrive a message. Resolving the manager then fails.
+
+### Peek takes and returns messages
+
+AMQP 0-9-1 cannot read a queue without taking the messages. Peek holds the messages unacknowledged and then returns them with `basic.nack`. This has visible effects:
+
+- Other consumers cannot receive the messages during the peek.
+- The messages are marked `Redelivered`.
+- There is no position to continue from. `NextCursor` is always null, and a cursor that you pass in is rejected. To see more messages, raise `maxMessages`.
+
+:::warning Quorum queues can delete peeked messages
+
+Before RabbitMQ 4.3, every peek counts toward a quorum queue's `x-delivery-limit`. The limit is 20 by default in RabbitMQ 4. A message over the limit is deleted, or dead-lettered if the queue has a dead-letter exchange. A filtered redrive counts in the same way for the messages that it does not select.
+
+RabbitMQ 4.3 and later do not count these returns. They still count a message when the connection fails during the call.
+
+Turn the limit off for quorum dead-letter queues:
+
+```csharp
+options.Queues.Add(new("orders.dead-letter")
+{
+    Arguments = new Dictionary<string, object?>
+    {
+        ["x-queue-type"] = "quorum",
+        ["x-delivery-limit"] = -1,
+    },
+});
+```
+
+Classic queues have no delivery limit.
+
+:::
+
+### Redrive and purge
+
+Redrive takes one batch of at most `maxMessages` messages and passes each one to the filter once. It publishes each selected message to the consumer's source queue and waits for the broker's confirm. Only then does it acknowledge the dead copy. Messages that the filter does not select return to the queue. A filter cannot reach messages behind the first 100, so redrive or purge the earlier ones first.
+
+The copy keeps the body, the native properties, the headers and the creation trace context, with these exceptions:
+
+- `CC` and `BCC` headers are removed. They would route the message to other queues too.
+- `x-delivery-count` and `x-acquired-count` are removed. They describe the dead-letter queue.
+
+A failed or unroutable publish, an exception in the filter, or a cancellation ends the call with that exception. The current message and the remaining messages stay in the dead-letter queue. Messages that were already redriven are not rolled back. RabbitMQ rejects a message whose `user-id` property names another user, so such a message cannot be redriven by this connection.
+
+Redrive is at-least-once. If the connection fails after a confirm and before the acknowledgement, the message is in both queues. Keep handlers idempotent. Fix the cause of the failure first: a message that fails again goes back to the dead-letter queue.
+
+Purge permanently deletes at most `maxMessages` messages from the head of the queue. To empty a whole queue, use RabbitMQ's own `queue.purge`, for example through the management UI.
+
+If the connection closes during a call, the call fails. The broker returns every message that it had not settled.
+
 ## Health
 
 Reference `Relayer.RabbitMQ.HealthChecks` alongside `Relayer.HealthChecks` and register before host startup:

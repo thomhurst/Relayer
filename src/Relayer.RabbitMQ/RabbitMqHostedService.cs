@@ -218,7 +218,7 @@ internal sealed class RabbitMqReceiveComposer
             RedeliveryDelays = policy.RedeliveryDelays,
             Jitter = policy.Jitter,
             CopyTimeout = policy.CopyTimeout,
-            DeadLetterEndpoint = policy.DeadLetterEndpoint ?? ":" + _consumer.Source + ".dead-letter",
+            DeadLetterEndpoint = policy.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(_consumer.Source),
         }, Copy);
         var tracing = _provider.GetRequiredService<MessageTracing>();
         var settlement = new RabbitMqSettlement(tracing, endpoint);

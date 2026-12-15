@@ -314,7 +314,7 @@ If peek, redrive or purge fails, the manager returns the original error even if 
 
 ### Optional HTTP management
 
-Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by Service Bus, Kafka, or a [PostgreSQL, SQL Server or MySQL outbox](#outbox-dead-letters-over-http). Map the registered name of the transport or outbox store and apply the application's authorization policy to the returned group:
+Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by Service Bus, Kafka, RabbitMQ, or a [PostgreSQL, SQL Server or MySQL outbox](#outbox-dead-letters-over-http). Map the registered name of the transport or outbox store and apply the application's authorization policy to the returned group:
 
 ```csharp
 using Relayer.AspNetCore;
@@ -354,6 +354,8 @@ Content-Type: application/json
 The non-empty `messageIds` array accepts up to 100 IDs and matches them exactly (case-sensitive). Omit `messageIds` to redrive all messages encountered in that scan. Both redrive and purge return `400` with a JSON error for `"messageIds": null` before calling the manager. The scan examines at most `maxMessages` deliveries, not that many matches; unmatched messages remain in the DLQ. Purge permanently removes up to the bound and does not accept filters. Concurrent operations may see different messages. Redrive remains at-least-once, can partially succeed before failure or cancellation, and topic redrive can fan out to every subscription as described above. Inspect the source before retrying a failed maintenance request.
 
 These endpoints use source-generated JSON and support Native AOT without adding ASP.NET dependencies to core. For Kafka, pass the Kafka transport's name to `MapRelayerDeadLetters` and use a configured dead-letter topic, such as `orders.dead-letter`, as `source`. The same routes, request limits and application-owned authorization apply; maintenance retains the [Kafka manager's broker-specific semantics](kafka.md#inspect-and-redrive-dead-letters). Kafka redrive advances its dedicated group's offsets without deleting originals; an unmatched record pauses its partition for that call. Purge deletes partition prefixes for all consumer groups, rather than selected records. HTTP inspection exposes only message IDs and body bytes: it cannot distinguish a Kafka tombstone from an empty body or expose `KafkaDeadLetterFeature.Record`. Use the manager directly when inspection needs that native metadata; redrive still preserves tombstones.
+
+For RabbitMQ, pass the RabbitMQ transport's name and use the dead-letter queue, such as `orders.dead-letter`, as `source`. `nextCursor` is always null, and a request with a `cursor` returns `400`. A peek takes the messages and returns them, which can count toward a quorum queue's delivery limit. Read [the RabbitMQ rules](rabbitmq.md#inspect-and-redrive-dead-letters) before you poll `GET /messages`.
 
 #### Outbox dead letters over HTTP
 

@@ -2549,3 +2549,21 @@ MySqlConnector 3.0.0 has no public transaction state. It discards the server's i
 **Alternatives rejected.** A savepoint at the start of the transaction needs its own round trip when the inbox is off. Tracking failed commands misses errors raised while reading results, and commands that do not pass through Relayer.
 
 **Consequences.** A unit that stores no messages still has the defect, except after a failed `SaveChanges` on a context with the outbox. The same check there needs one more round trip per transaction, which is a performance trade-off for the maintainer; #2253 tracks it. The check cannot detect a deadlock in a session with `autocommit=0`, because MySQL then starts a new transaction implicitly.
+
+## D112. RabbitMQ dead-letter management holds one unacknowledged batch
+
+Implements `IDeadLetterManager` for RabbitMQ (#2261).
+
+**Context.** AMQP 0-9-1 can only read a queue by taking its messages. RabbitMQ.Client 7.3.0 provides `BasicGetAsync`, `BasicAckAsync`, `BasicNackAsync`, `QueuePurgeAsync` and confirmed publishing, but nothing that peeks or moves selected messages. The broker's shovel plugin moves a whole queue and is not part of the client.
+
+**Decision.** Each operation gets at most the requested number of messages without automatic acknowledgement, on its own channel of the transport's connection. It settles what it handled and returns the rest.
+
+- **Peek.** Peek returns every message. There is no position to continue from, so it returns no cursor and rejects one.
+- **Return.** Messages are returned with an explicit `basic.nack`. Closing the channel returns them too, but RabbitMQ 4.3 and later count only that toward a quorum queue's delivery limit. The client ignores the AMQP shorthand of delivery tag 0 when automatic recovery is on, so the nack names the highest unsettled tag.
+- **Redrive.** The complete batch is received before the first publish, so a message that fails again at once is not examined twice. A separate channel publishes with the transport's confirmed channel options, because a failed publish can close its channel.
+- **Headers.** Redrive removes `CC` and `BCC`. The broker confirms a message when any of its queues exists, so a kept `CC` header could confirm a message that never reached a deleted source queue. It also removes the broker's delivery counts.
+- **Recovery.** A recovered channel ignores acknowledgements for old deliveries without an error. The operation fails when its channel closes, instead of publishing the rest of the batch as duplicates.
+- **Purge.** `QueuePurgeAsync` empties the whole queue, but the contract promises a bounded batch. Purge gets and acknowledges messages.
+- **Sources.** A source is a queue. The default exchange names it in the routing key. For a named exchange, only a declared binding with the same exchange and routing key does. Other endpoints are not listed, and the error for an unknown source says how to configure them. As on Kafka, two source queues cannot share a dead-letter queue.
+
+**Consequences.** A peek hides messages from other consumers for a moment and sets their `Redelivered` flag. Before RabbitMQ 4.3 it counts toward a quorum queue's delivery limit, after which the broker deletes the message. Relayer cannot read the limit through AMQP, so the guide tells users to turn it off for dead-letter queues. Normal message handling does not change.
