@@ -412,6 +412,42 @@ public class BatchPipelineTests
     }
 
     [Test]
+    public async Task Feature_changes_by_one_batch_do_not_reach_the_next_batch()
+    {
+        await using var provider = Provider(size: 2);
+        var control = provider.GetRequiredService<Control>();
+        var pipeline = new ReceivePipeline<Incoming, Binding>(Consumer(provider), new HeaderNames(), contextPoolCapacity: 2);
+        control.Invoke = (batch, _) =>
+        {
+            batch.Items[0].Context.Features.Set(new NativeMessage<Incoming>(new("replaced")));
+            batch.Items[0].Context.Features.Set(control);
+            batch.Items[1].Context.Features.Clear();
+            return new(BatchResult.Success);
+        };
+        await pipeline.ProcessBatchAsync(Input(2), new Disposition[2]);
+
+        var native = new List<string>();
+        var leaked = false;
+        control.Invoke = (batch, _) =>
+        {
+            foreach (var item in batch.Items)
+            {
+                native.Add(item.Context.Features.GetRequired<NativeMessage<Incoming>>().Message.Id);
+                leaked |= item.Context.Features.Get<Control>() is not null;
+                item.Context.Features.GetRequired<ISettlementFeature>().Retry(TimeSpan.Zero);
+            }
+
+            return new(BatchResult.Success);
+        };
+        var output = new Disposition[2];
+        await pipeline.ProcessBatchAsync(new Incoming[] { new("a"), new("b") }, output);
+
+        await Assert.That(native.SequenceEqual(["a", "b"])).IsTrue();
+        await Assert.That(leaked).IsFalse();
+        await Assert.That(output.All(item => item.Kind == DispositionKind.Redeliver)).IsTrue();
+    }
+
+    [Test]
     public async Task Body_read_failure_during_batch_setup_releases_every_rented_state_before_reuse()
     {
         await using var provider = Provider(size: 3);

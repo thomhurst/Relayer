@@ -20,7 +20,6 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     private bool _ran;
     private readonly PartitionRecordProcessor<byte[], byte[]> _process;
     private readonly PartitionBatchProcessor<byte[], byte[]> _processBatch;
-    private readonly SlotPool<BatchBuffer>? _batches;
     private readonly PartitionedProcessingOptions _options;
     private readonly PartitionedProcessingControl _control = new();
     private readonly PartitionedProcessingMonitor? _monitor;
@@ -49,7 +48,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     } = null!;
 
     // Set instead of Receive for a batch handler. Each native batch becomes one call.
-    internal Func<ReadOnlyMemory<KafkaDelivery>, Memory<Disposition>, CancellationToken, ValueTask>? ReceiveBatch
+    internal Func<KafkaBatch, CancellationToken, ValueTask>? ReceiveBatch
     {
         get; set;
     }
@@ -92,17 +91,6 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         WorkerHealth = health;
         _process = ProcessAsync;
         _processBatch = ProcessBatchAsync;
-
-        if (batchSize > 1)
-        {
-            // Dekaf runs at most this many handlers at once, so a buffer is always available.
-            _batches = new(concurrency, concurrency);
-
-            for (var i = 0; i < concurrency; i++)
-            {
-                _batches.TryReturn(new(batchSize));
-            }
-        }
 
         _monitor = health is null ? null : new PartitionedProcessingMonitor();
         _concurrency = concurrency;
@@ -292,44 +280,11 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     }
 
     // Dekaf marks every record in the batch processed when this returns, so each one needs a durable outcome first.
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ProcessBatchAsync(PartitionBatchProcessorContext<byte[], byte[]> context,
+    internal ValueTask ProcessBatchAsync(PartitionBatchProcessorContext<byte[], byte[]> context,
         IReadOnlyList<ConsumeResult<byte[], byte[]>> records, CancellationToken cancellationToken)
     {
-        var count = records.Count;
-        var batch = _batches!.TryRent() ?? new(_options.MaxHandlerBatchSize);
-
-        try
-        {
-            // A native batch never spans partitions.
-            var partitionId = GetPartitionId(records[0].Partition);
-
-            for (var i = 0; i < count; i++)
-            {
-                batch.Deliveries[i] = new(records[i], partitionId);
-            }
-
-            await ReceiveBatch!(batch.Deliveries.AsMemory(0, count), batch.Dispositions.AsMemory(0, count), cancellationToken)
-                .ConfigureAwait(false);
-
-            for (var i = 0; i < count; i++)
-            {
-                EnsureComplete(batch.Dispositions[i]);
-            }
-        }
-        finally
-        {
-            Array.Clear(batch.Deliveries, 0, count);
-            Array.Clear(batch.Dispositions, 0, count);
-            _batches.TryReturn(batch);
-        }
-    }
-
-    private sealed class BatchBuffer(int size)
-    {
-        internal readonly KafkaDelivery[] Deliveries = new KafkaDelivery[size];
-        internal readonly Disposition[] Dispositions = new Disposition[size];
+        // A native batch never spans partitions.
+        return ReceiveBatch!(new(records, GetPartitionId(records[0].Partition)), cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -339,7 +294,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         EnsureComplete(await pending.ConfigureAwait(false));
     }
 
-    private static void EnsureComplete(Disposition disposition)
+    internal static void EnsureComplete(in Disposition disposition)
     {
         if (disposition.Kind is not (DispositionKind.Complete or DispositionKind.SettledByHandler))
         {
@@ -426,6 +381,22 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         _circuit?.Dispose();
         await _native.DisposeAsync().ConfigureAwait(false);
         _stop.Dispose();
+    }
+}
+
+// Borrows Dekaf's batch, so no record is copied before the pipeline binds it.
+internal readonly struct KafkaBatch(IReadOnlyList<ConsumeResult<byte[], byte[]>> records, string partitionId) : IIncomingBatch<KafkaDelivery>
+{
+    public int Count => records.Count;
+
+    public KafkaDelivery Get(int index)
+    {
+        return new(records[index], partitionId);
+    }
+
+    public void Settle(int index, in Disposition disposition)
+    {
+        KafkaConsumer.EnsureComplete(in disposition);
     }
 }
 

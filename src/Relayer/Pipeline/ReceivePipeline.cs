@@ -20,7 +20,6 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
     private readonly HeaderNames _names;
     private readonly SlotPool<State> _states;
     private readonly SlotPool<BatchState>? _batches;
-    private int _batchCursor;
     private readonly bool _preserveSettledFailures;
 
     /// <summary>Adapts a consumer with its transport's CloudEvents header binding.</summary>
@@ -37,22 +36,27 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
         ArgumentOutOfRangeException.ThrowIfLessThan(contextPoolCapacity, 1);
         _consumer = consumer;
         _names = names;
-        _states = new(contextPoolCapacity, contextPoolCapacity);
-
-        for (var i = 0; i < contextPoolCapacity; i++)
-        {
-            _states.TryReturn(new State(consumer, names, preserveSettledFailures, i), i);
-        }
 
         if (consumer.BatchExecution is { } batch)
         {
+            // Each pooled batch owns its states, so this pool only serves the single-delivery calls that a batch consumer rejects.
+            _states = new(1, 1);
             var capacity = Math.Max(1, contextPoolCapacity / batch.Size);
             _batches = new(capacity, capacity);
 
             for (var i = 0; i < capacity; i++)
             {
-                _batches.TryReturn(new BatchState(batch.Size), i);
+                _batches.TryReturn(new BatchState(this, batch.Size), i);
             }
+
+            return;
+        }
+
+        _states = new(contextPoolCapacity, contextPoolCapacity);
+
+        for (var i = 0; i < contextPoolCapacity; i++)
+        {
+            _states.TryReturn(new State(consumer, names, preserveSettledFailures, i), i);
         }
     }
 
@@ -103,7 +107,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
         if (_consumer.IsBatch)
         {
-            await ProcessHandlerBatchAsync(messages, dispositions, cancellationToken).ConfigureAwait(false);
+            await ProcessHandlerBatchAsync(new MemoryBatch(messages, dispositions), cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -116,77 +120,96 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask ProcessHandlerBatchAsync(ReadOnlyMemory<TIncoming> messages, Memory<Disposition> dispositions,
-        CancellationToken cancellationToken)
+    internal async ValueTask ProcessHandlerBatchAsync<TBatch>(TBatch messages, CancellationToken cancellationToken)
+        where TBatch : struct, IIncomingBatch<TIncoming>
     {
         var maximum = _consumer.BatchExecution!.Size;
+        var count = messages.Count;
 
-        if (messages.Length > maximum)
+        if (count > maximum)
         {
             throw new ArgumentOutOfRangeException(nameof(messages), "Batch exceeds the configured maximum size.");
         }
 
-        if (messages.IsEmpty)
+        if (count == 0)
         {
             return;
         }
 
-        var batch = _batches!.TryRent() ?? new BatchState(maximum);
-        var count = 0;
+        var batch = _batches!.TryRent() ?? new BatchState(this, maximum);
 
         try
         {
-            for (; count < messages.Length; count++)
+            for (var i = 0; i < count; i++)
             {
-                var state = Rent();
-                batch.States[count] = state;
-                state.Initialize(messages.Span[count]);
-                var context = _consumer.RentContext(state, cancellationToken);
-                batch.Contexts[count] = context;
-                context.Features.Set(state.Native);
+                var state = batch.States[i];
+                state.Initialize(messages.Get(i));
+                batch.Contexts[i].Initialize(state, cancellationToken);
             }
 
             await _consumer.ProcessBatchAsync(batch.Contexts.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
 
             for (var i = 0; i < count; i++)
             {
-                var native = batch.States[i]!.Native.Disposition;
-                dispositions.Span[i] = native.Kind == DispositionKind.SettledByHandler
-                    ? native : batch.Contexts[i].FailureDisposition ?? native;
+                var native = batch.States[i].Native.Disposition;
+                messages.Settle(i, native.Kind == DispositionKind.SettledByHandler
+                    ? native : batch.Contexts[i].FailureDisposition ?? native);
             }
         }
         finally
         {
             // Include the slot whose native binding or context initialization threw.
-            for (var i = 0; i < messages.Length; i++)
+            for (var i = 0; i < count; i++)
             {
-                batch.Contexts[i]?.Dispose();
-                batch.Contexts[i] = null!;
-
-                if (batch.States[i] is not { } state)
-                {
-                    continue;
-                }
-
-                state.Clear();
-                Return(state);
-                batch.States[i] = null;
+                batch.Contexts[i].Reset();
+                batch.States[i].Clear();
             }
 
             _batches.TryReturn(batch);
         }
     }
 
-    private sealed class BatchState(int size)
+    private readonly struct MemoryBatch(ReadOnlyMemory<TIncoming> messages, Memory<Disposition> dispositions) : IIncomingBatch<TIncoming>
     {
-        internal readonly DefaultMessageContext[] Contexts = new DefaultMessageContext[size];
-        internal readonly State?[] States = new State[size];
+        public int Count => messages.Length;
+
+        public TIncoming Get(int index)
+        {
+            return messages.Span[index];
+        }
+
+        public void Settle(int index, in Disposition disposition)
+        {
+            dispositions.Span[index] = disposition;
+        }
+    }
+
+    // Owns its contexts and states for its lifetime. A batch then rents one object instead of two per delivery.
+    private sealed class BatchState
+    {
+        internal readonly DefaultMessageContext[] Contexts;
+        internal readonly State[] States;
+
+        internal BatchState(ReceivePipeline<TIncoming, TBinding> owner, int size)
+        {
+            Contexts = new DefaultMessageContext[size];
+            States = new State[size];
+
+            for (var i = 0; i < size; i++)
+            {
+                var state = new State(owner._consumer, owner._names, owner._preserveSettledFailures);
+                // Reset, unlike Dispose, never returns it to the consumer's pool.
+                var context = owner._consumer.RentContext();
+                context.PinFeatures(state.Native);
+                States[i] = state;
+                Contexts[i] = context;
+            }
+        }
     }
 
     private State Rent()
     {
-        return (_consumer.IsBatch ? _states.TryRent(ref _batchCursor) : _states.TryRent())
-                    ?? new State(_consumer, _names, _preserveSettledFailures);
+        return _states.TryRent() ?? new State(_consumer, _names, _preserveSettledFailures);
     }
 
     private void Return(State state)
@@ -410,7 +433,6 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
         {
             get;
         }
-        private MessageHeaders<TIncoming, TBinding> _headers;
         private WireString _id;
         private string? _messageId;
         private MessageType? _messageType;
@@ -433,14 +455,13 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             ? Disposition.SettledByHandler
             : Native.Disposition;
 
-        internal void Initialize(TIncoming message, bool captureBodyFailure = false)
+        internal void Initialize(in TIncoming message, bool captureBodyFailure = false)
         {
-            Native.Message = message;
-            _headers = new(message, _names);
+            Native.Borrowed = message;
 
             try
             {
-                _body = TBinding.GetBody(message);
+                _body = TBinding.GetBody<TBinding>(in message);
             }
             catch (UnsupportedNativeBodyException error) when (captureBodyFailure)
             {
@@ -476,11 +497,10 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
         {
             if (_consumer.Raw is not { } raw)
             {
-                return _headers.TryGetValue(_names.Type, out type);
+                return TryGetValue(_names.Type, out type);
             }
 
-            var mapped = raw.Resolve(this);
-            type = mapped.IsEmpty ? default : _headers.GetMessageType(MessageEnvelopeMode.Raw, mapped);
+            type = raw.Resolve(this);
             return !type.IsEmpty;
         }
 
@@ -573,7 +593,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
         internal override ReadOnlySequence<byte> Body => _body;
 
-        internal override bool IsTombstone => TBinding.IsTombstone(Native.Message);
+        internal override bool IsTombstone => TBinding.IsTombstone<TBinding>(in Native.Borrowed);
 
         internal override WireString? TombstoneKey => TBinding.GetTombstoneKey(Native.Message);
 
@@ -593,13 +613,12 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
         public override bool TryGetValue(string name, out WireString value)
         {
-            return _headers.TryGetValue(name, out value);
+            return TBinding.TryGetHeader<TBinding>(in Native.Borrowed, name, out value);
         }
 
         internal void Clear()
         {
             Native.Clear();
-            _headers = default;
             _id = default;
             _messageId = null;
             _messageType = null;
@@ -609,6 +628,20 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             _bodyFailure = null;
         }
     }
+}
+
+// A native batch read in place. Transports that already hold the whole batch avoid copying it and its dispositions into buffers.
+internal interface IIncomingBatch<TIncoming>
+{
+    int Count
+    {
+        get;
+    }
+
+    TIncoming Get(int index);
+
+    // Called once per delivery, in order, after the whole batch has a durable outcome.
+    void Settle(int index, in Disposition disposition);
 }
 
 // Opt-in transport signal: the native disposition would otherwise be cleared before the failure escapes.

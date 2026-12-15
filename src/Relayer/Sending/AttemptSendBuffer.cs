@@ -59,6 +59,15 @@ internal sealed class AttemptSendBuffer(Pipeline.ConsumePipeline? owner = null)
 
     internal void Clear()
     {
+        // Most deliveries send nothing, so keep the common case small enough to inline.
+        if (_count != 0)
+        {
+            ClearEntries();
+        }
+    }
+
+    private void ClearEntries()
+    {
         Segment? segment = _entries;
         int remaining = _count;
         int offset = 0;

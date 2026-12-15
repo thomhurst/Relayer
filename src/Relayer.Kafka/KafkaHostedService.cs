@@ -227,7 +227,7 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             {
                 composed = pipeline.BuildBatch(handlers.Descriptors.Single(consumer.Selects), consumer);
                 receiver.ReceiveBatch = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(composed, new(),
-                    checked(consumer.BatchSize * consumer.Concurrency)).ProcessBatchAsync;
+                    checked(consumer.BatchSize * consumer.Concurrency)).ProcessHandlerBatchAsync;
             }
             else
             {

@@ -193,7 +193,7 @@ public sealed partial class ConsumePipeline
         return context;
     }
 
-    private DefaultMessageContext RentContext()
+    internal DefaultMessageContext RentContext()
     {
         return (IsBatch ? _contexts.TryRent(ref _batchCursor) : _contexts.TryRent()) ?? new DefaultMessageContext(this);
     }
