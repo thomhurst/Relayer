@@ -365,8 +365,8 @@ The SQL Server integration differs from PostgreSQL in these ways:
   an explicit transaction then requires a rollback of the complete transaction.
 - `SqlBulkCopy` has its own [30-second timeout](sqlserver-store.md#adonet-and-dapper-transactions). The EF Core command
   timeout does not change it.
-- The [EF Core consumer inbox](ef-core-inbox.md) and [sagas](../guides/sagas.md) do not support SQL Server. For
-  consumer deduplication, use the [ADO.NET consumer inbox](sqlserver-store.md#atomic-consumer-inbox).
+- Message consumers register the [EF Core consumer inbox](ef-core-inbox.md#sql-server) with
+  `SqlServerEntityFrameworkCore`. [Sagas](../guides/sagas.md) do not support SQL Server.
 
 ### SQL Server migration
 

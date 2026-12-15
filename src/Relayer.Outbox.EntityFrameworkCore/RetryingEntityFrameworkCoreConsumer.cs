@@ -206,7 +206,7 @@ internal sealed class RetryingEntityFrameworkCoreConsumer<TContext>(EntityFramew
                 }
 
                 committed = await verification.Configuration.InboxCommitVerifiedAsync(db.Database.GetDbConnection(),
-                    consumer, verification.MessageId, verification.TransactionId, cancellation).ConfigureAwait(false);
+                    consumer, verification.MessageId, verification.Marker, cancellation).ConfigureAwait(false);
                 // Inbox rows commit only on the completion path.
                 if (committed && context.Settlement.Request is null)
                 {
@@ -254,4 +254,4 @@ internal sealed class EntityFrameworkCoreConsumeOperation
     }
 }
 
-internal readonly record struct InboxCommitVerification(OutboxConfiguration Configuration, Guid MessageId, ulong TransactionId);
+internal readonly record struct InboxCommitVerification(OutboxConfiguration Configuration, Guid MessageId, ulong Marker);

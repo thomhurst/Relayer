@@ -166,6 +166,8 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         return options.FindExtension<PostgreSqlOutboxConfiguration>();
     }
 
+    internal override string RegistrationMethod => nameof(EntityFrameworkCoreOutboxExtensions.AddRelayerOutbox);
+
     internal override string SchedulingError => "Scheduled EF Core outbox sends require a matching due-row dispatch worker for the selected DbContext database, schema, table prefix and ordered lane count. Register matching maintenance or ordered dispatch for that store.";
 
     internal override (bool Unordered, bool Ordered) GetScheduling(DbConnection writer)
@@ -207,10 +209,10 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal override async ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
-        DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken)
+    internal override async ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
+        DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken)
     {
-        var sql = captureTransactionId ? _inboxInsertWithTransactionIdSql : InboxInsertSql;
+        var sql = captureMarker ? _inboxInsertWithTransactionIdSql : InboxInsertSql;
         var command = (NpgsqlCommand?)commands.TryRent() ?? CreateInboxCommand(consumer);
 
         try
@@ -221,7 +223,7 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
             command.Transaction = (NpgsqlTransaction)transaction;
             ((NpgsqlParameter<Guid>)command.Parameters[1]).TypedValue = id;
 
-            if (!captureTransactionId)
+            if (!captureMarker)
             {
                 return (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0, 0);
             }
@@ -254,13 +256,13 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
-        ulong transactionId, CancellationToken cancellationToken)
+        ulong marker, CancellationToken cancellationToken)
     {
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new NpgsqlCommand(_verifyInboxCommitSql, (NpgsqlConnection)connection);
         command.Parameters.Add(new NpgsqlParameter<string>("consumer", consumer));
         command.Parameters.Add(new NpgsqlParameter<Guid>("id", id));
-        command.Parameters.Add(new NpgsqlParameter<ulong>("transaction_id", NpgsqlDbType.Xid8) { TypedValue = transactionId });
+        command.Parameters.Add(new NpgsqlParameter<ulong>("transaction_id", NpgsqlDbType.Xid8) { TypedValue = marker });
         return (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
 }

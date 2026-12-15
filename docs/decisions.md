@@ -110,6 +110,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D97](#d97-retries-stop-at-the-failure-counter-limit) | Retries stop at the failure counter limit | Accepted |
 | [D99](#d99-kafka-batch-handlers-take-the-batches-dekaf-has-ready) | Kafka batch handlers take the batches Dekaf has ready | Accepted |
 | [D100](#d100-sql-server-ef-core-reuses-the-sql-server-write-path) | SQL Server EF Core reuses the SQL Server write path | Accepted |
+| [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 
 ---
 
@@ -1654,7 +1655,7 @@ failure handling receives native failures after transaction disposal. Retry/dead
 otherwise request immutable completion before committing, as in D36. Count duplicates only after commit.
 
 **Consequences.** The opt-in inbox supports ADO.NET/Dapper single-message consumers with the existing
-SQL Server outbox registration, schema/options and direct dispatcher. EF Core, sagas, batch consumers,
+SQL Server outbox registration, schema/options and direct dispatcher. EF Core (added by D103), sagas, batch consumers,
 provider retry strategies and inbox retention workers remain separate work. The connection string fixes
 the database per pipeline; outbox options fix the schema/prefix at composition. A mismatching reloaded
 scope fails before opening a transaction; restart the pipeline to select a new schema/prefix. D46's trimming/AOT restriction
@@ -2337,7 +2338,7 @@ Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayer
 
 Scheduled sends fail at enqueue, as they do in the SQL Server ADO.NET outbox. D46's trimming and Native AOT restriction applies.
 
-**Consequences.** PostgreSQL call sites do not change. Saga persistence and the EF Core consumer inbox remain PostgreSQL-only. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
+**Consequences.** PostgreSQL call sites do not change. Saga persistence remains PostgreSQL-only; D103 adds the EF Core consumer inbox. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
 
 ## D102. The SQS circuit stops polling and returns messages at once
 
@@ -2356,3 +2357,17 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to SQS queues (#2204).
 **Consequences.** A failed delete does not count as a circuit failure and does not reopen the circuit after a successful probe. SQS can hand a message to a poll that is being cancelled; the message reappears after its visibility timeout. Consumers without a circuit breaker make the same native calls as before.
 
 **Alternative rejected.** Hiding returned messages until the break ends would avoid cancelling polls, but it also hides them from healthy consumers of the queue.
+
+## D103. SQL Server EF Core consumers reuse the shared consumer transaction
+
+**Context.** #2217 asks for the EF Core consumer inbox on SQL Server. D76 keeps transaction ownership, settlement and execution-strategy replay in the neutral package. D59 already has a SQL Server inbox insert. EF Core's `SqlServerRetryingExecutionStrategy` retries transient errors, but the application must tell it whether an attempt with a lost commit response was committed. PostgreSQL answers that with the row's transaction ID. SQL Server does not expose the transaction that wrote a row.
+
+**Decision.** `SqlServerEntityFrameworkCore<TContext>` composes the shared consumer transaction. The name follows D100, so it does not conflict with the PostgreSQL method. The ADO.NET and EF Core consumers share one inbox insert.
+
+- **Commit verification.** With a retrying strategy, the insert writes an explicit `processed_at`: the server time plus a random offset of up to 1.7 seconds in 100 ns steps. Verification looks for that exact value on a new connection. The offset keeps a competing delivery that reads the same clock tick from matching. Verification reads with `READCOMMITTEDLOCK`, so it waits for a commit that is still in progress.
+- **Isolation.** The default is an explicit Read Committed, as in D59. SqlClient keeps the last isolation level on a pooled connection, so an unspecified level could inherit another consumer's level.
+- **Conflict replay.** An explicit isolation level without a retrying strategy retries errors 1205 and 3960, with D51's budget. An application's retrying strategy stays authoritative.
+
+**Alternatives rejected.** A new inbox column for an attempt ID needs a schema upgrade on deployed databases. `CURRENT_TRANSACTION_ID()` is not stored with the row, and reading the transaction log needs elevated permissions.
+
+**Consequences.** The schema does not change. `processed_at` can be up to 1.7 seconds in the future, which does not affect retention. The shared insert keeps D59's key-range locks, so different messages can wait for each other; #2224 tracks that.

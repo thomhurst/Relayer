@@ -12,7 +12,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
     OutboxConfiguration configuration, RelayerInstrumentation instrumentation, IsolationLevel? isolationLevel = null,
     bool scopedValidation = false, bool explicitOptions = false, bool requireOutbox = false) : IConsumeTransactionMiddleware, IConsumeInbox where TContext : DbContext
 {
-    private readonly IsolationLevel _isolationLevel = isolationLevel ?? IsolationLevel.Unspecified;
+    private readonly IsolationLevel _isolationLevel = isolationLevel ?? configuration.DefaultIsolationLevel;
 
     // Delivery scopes can replace the configuration. Only the consumer owns reusable commands.
     private readonly SlotPool<DbCommand>? _inboxCommands = inbox || scopedValidation ? new() : null;
@@ -73,7 +73,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
 
                 if (operation is not null)
                 {
-                    verification = new(current, messageId, insert.TransactionId);
+                    verification = new(current, messageId, insert.Marker);
                 }
             }
 

@@ -1,6 +1,5 @@
 using System.Data;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Relayer.Pipeline;
 using Relayer.Transports;
 
@@ -43,25 +42,7 @@ public static class EntityFrameworkCoreConsumerExtensions
         bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null, bool requireOutbox = false,
         IsolationLevel? isolationLevel = null) where TContext : DbContext
     {
-        var instrumentation = services.GetRequiredService<RelayerInstrumentation>();
-        // A tenant exists only in a delivery scope. Native AddDbContext factories may reject an unset
-        // tenant, so do not invoke them during composition. Fixed-store consumers retain early validation.
-        if (services.GetService<TenantContext>() is not null)
-        {
-            var fallback = new PostgreSqlOutboxConfiguration(options ?? new());
-            var scoped = new EntityFrameworkCoreConsumer<TContext>(consumer, inbox, false, fallback,
-                instrumentation, isolationLevel, scopedValidation: true, explicitOptions: options is not null,
-                requireOutbox: requireOutbox);
-            return new RetryingEntityFrameworkCoreConsumer<TContext>(scoped, consumer, conflictRetries: isolationLevel is not null);
-        }
-
-        var context = services.GetRequiredService<TContext>();
-        var settings = OutboxConfiguration.ValidateConsumer(context, inbox, new PostgreSqlOutboxConfiguration(options ?? new()), options is not null, requireOutbox);
-        var boundary = new EntityFrameworkCoreConsumer<TContext>(consumer, settings.Inbox, settings.Outbox,
-            settings.Configuration, instrumentation, isolationLevel);
-        var nativeRetries = context.Database.CreateExecutionStrategy().RetriesOnFailure;
-        return nativeRetries || isolationLevel is not null
-            ? new RetryingEntityFrameworkCoreConsumer<TContext>(boundary, consumer, conflictRetries: !nativeRetries)
-            : boundary;
+        return ConsumerComposition.Create<TContext>(services, consumer, inbox,
+            new PostgreSqlOutboxConfiguration(options ?? new()), options is not null, requireOutbox, isolationLevel);
     }
 }

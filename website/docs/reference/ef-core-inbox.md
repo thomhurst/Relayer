@@ -1,6 +1,6 @@
 ---
 title: EF Core consumer inbox
-description: "Deduplicate deliveries and commit handler changes and outgoing messages in one PostgreSQL transaction."
+description: "Deduplicate deliveries and commit handler changes and outgoing messages in one PostgreSQL or SQL Server transaction."
 ---
 
 `Relayer.Outbox.PostgreSql.EntityFrameworkCore` supplies a database boundary for single-message consumers using
@@ -8,6 +8,9 @@ the Npgsql EF Core provider. Each handling attempt owns one transaction. An inbo
 `(consumer, message_id)` before the handler runs. The insert, saved business changes and any outgoing
 outbox rows commit together after the handler and all inner middleware finish. Native settlement
 still runs through the consume pipeline after commit and asynchronous scope disposal.
+
+`Relayer.Outbox.SqlServer.EntityFrameworkCore` supplies the same boundary for the SQL Server provider. The examples
+on this page use PostgreSQL. See [SQL Server](#sql-server) for the registration and the differences.
 
 Create the [PostgreSQL schema](postgres-schema.md) first. Register an ordinary scoped DbContext and
 the [EF Core outbox](ef-core-outbox.md), using the same scoped provider as the handler's `ISender`.
@@ -95,11 +98,61 @@ The default provider strategy classifies both conflict codes as transient. Relay
 second retry budget around it. With neither an explicit isolation level nor a retrying strategy,
 the original transaction path and normal consumer failure policy are unchanged.
 
+## SQL Server
+
+Create the [SQL Server schema](sqlserver-store.md), register the context with `UseSqlServer`, and call
+`SqlServerEntityFrameworkCore<TContext>` instead of `EntityFrameworkCore<TContext>`:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Relayer;
+using Relayer.Kafka;
+using Relayer.Outbox.EntityFrameworkCore;
+
+services.AddDbContext<OrdersDbContext>(options =>
+    options.UseSqlServer(connectionString, native => native.EnableRetryOnFailure()));
+services.AddRelayer(relayer =>
+{
+    relayer.AddMessageTypesFromThisAssembly();
+    relayer.UseSqlServerOutbox<OrdersDbContext>(connectionString);
+    relayer.Kafka("events", kafka =>
+    {
+        kafka.Options.Configure(o => o.BootstrapServers.Add("localhost:9092"));
+        kafka.Consume("orders", consumer =>
+        {
+            consumer.Options.Group = "billing";
+            consumer.SqlServerEntityFrameworkCore<OrdersDbContext>("orders.billing");
+            consumer.Handler<OrderPlacedHandler>();
+        });
+    });
+});
+```
+
+The inbox is automatic when the context has the [SQL Server outbox](ef-core-outbox.md#sql-server). Without an outbox,
+pass `inbox: true`. The handler, redelivery, failure and retry rules on this page apply, with these differences:
+
+- The consumer name has at most 256 UTF-16 code units and no trailing space. It is case-sensitive.
+- The transaction uses Read Committed unless you pass `isolationLevel`. SqlClient keeps the last isolation level on a
+  pooled connection, so Relayer sets the level for every delivery.
+- With an explicit isolation level and no retrying execution strategy, Relayer retries deadlocks (error 1205) and
+  snapshot update conflicts (error 3960) up to three times per handling attempt. `Snapshot` requires
+  `ALLOW_SNAPSHOT_ISOLATION` on the database.
+- A concurrent duplicate waits for the first delivery and then skips the handler. It does not raise a conflict at any
+  isolation level.
+- With `EnableRetryOnFailure`, Relayer verifies an unknown commit by the timestamp of this attempt's inbox row. For
+  these consumers, `processed_at` can be up to 1.7 seconds later than the server time, which keeps the value distinct
+  for each attempt.
+- The inbox insert locks a range of keys until the transaction ends. Deliveries of different messages can wait for
+  each other, mostly while the inbox table is small ([#2224](https://github.com/thomhurst/Relayer/issues/2224)).
+- [SQL Server maintenance](sqlserver-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
+- [Sagas](../guides/sagas.md) require PostgreSQL. The [trimming and Native AOT restriction](sqlserver-store.md) of the
+  SQL Server packages applies.
+
 ## Redelivery and failure
 
 The original message ID must be a non-empty UUIDv7. Invalid identities enter normal consume failure
-handling before invoking the handler or writing to the database. PostgreSQL's unique constraint
-coordinates concurrent instances: a second insert waits for the first transaction. If the first
+handling before invoking the handler or writing to the database. The database (a unique constraint on
+PostgreSQL, key-range locks on SQL Server) coordinates concurrent instances: a second insert waits for the first transaction. If the first
 commits, the duplicate skips the handler and completes normally. If it rolls back, the waiting
 delivery inserts its own inbox row and runs the handler.
 

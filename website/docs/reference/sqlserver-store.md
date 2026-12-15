@@ -171,11 +171,15 @@ handling and settlement. Cancellation during an inbox lock wait can surface SqlC
 before the failure leaves the boundary. Completion is requested before commit when none is pending; scope disposal
 cannot change an already durable outcome.
 
+The key-range lock also covers absent keys up to the next existing key. Deliveries of different messages can therefore
+wait for each other, mostly while the inbox table is small ([#2224](https://github.com/thomhurst/Relayer/issues/2224)).
+
 Do not commit, roll back, dispose or replace the consumer transaction inside the handler. Commit and
 rollback calls are rejected, while premature disposal rolls back and causes handling to fail. Business
 commands must use the borrowed connection, and must not issue SQL transaction-control commands or
 close its native connection. Nested boundaries and ambient transactions are unsupported. This integration
-supports ADO.NET/Dapper only. It does not support EF Core consumers, saga persistence or batch consumers. There is no
+supports ADO.NET/Dapper only. For EF Core, use the [EF Core consumer inbox](ef-core-inbox.md#sql-server). Saga
+persistence and batch consumers are not supported. There is no
 provider retry strategy or automatic conflict replay: existing failure handling receives native failures.
 The connection string selects one fixed database per pipeline; outbox options select its deployed schema and prefix at composition.
 Changing schema or prefix requires rebuilding the pipeline; a mismatching scope fails before opening its transaction. Native AOT/trimming restrictions above apply to this boundary too.

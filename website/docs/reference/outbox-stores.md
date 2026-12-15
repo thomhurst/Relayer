@@ -24,7 +24,7 @@ through the EF Core consumer boundary, separately from the read/claim store cont
 | Database | EF Core outbox | EF Core inbox boundary | ADO.NET/Dapper outbox | ADO.NET/Dapper inbox boundary |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | Implemented | Implemented | Implemented | Planned |
-| SQL Server | Implemented | Planned | Implemented | Implemented |
+| SQL Server | Implemented | Implemented | Implemented | Implemented |
 | MySQL | Planned | Planned | Implemented | Implemented |
 
 PostgreSQL EF integration uses `Relayer.Outbox.PostgreSql.EntityFrameworkCore` and the native Npgsql EF
