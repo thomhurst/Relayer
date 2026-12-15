@@ -24,6 +24,8 @@ The mechanics this loop defers to:
 
 Lock owner variable: `RELAYER_AGENT_LOCK_OWNER_ID` (read by `scripts/AgentLocks.ps1` after `-OwnerId`, before `CODEX_THREAD_ID` and `CLAUDE_CODE_SESSION_ID`).
 
+`scripts/Start-IssuePrLoop.ps1` renews the lock it assigned while its agent runs, so a long unit keeps that lock. It does not renew locks the agent acquires itself, such as a companion issue or a PR: renew those when the unit approaches the two-hour TTL.
+
 ## Issue queue
 
 - Priority labels are `P0` (critical), `P1` (high), `P2` (medium), and `P3` (low); read them for the `priority:*` tiers in [pick-an-issue.md](pick-an-issue.md). An issue without one comes after `P3`, which is how `scripts/Start-IssuePrLoop.ps1` sorts it.

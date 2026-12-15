@@ -462,4 +462,49 @@ try {
 }
 finally { Remove-Item -LiteralPath $fixture -Recurse -Force; $script:lastPrs = @() }
 
+# A unit that outlives the lock lifetime keeps its item while the driver renews the lock.
+# The fixture is a lock service with a simulated clock. Its state is the names of files
+# that are only ever created, so no process reads a partial write.
+& {
+    $state = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))
+    $agentLocks = Join-Path $state 'locks.ps1'
+    $ownerVariable = 'LOOP_TEST_AGENT_LOCK_OWNER_ID'
+    $renewal = $null
+    Set-Content -LiteralPath $agentLocks @'
+param([ValidateSet('acquire', 'renew')]$Verb, $LockName, $OwnerId = $env:LOOP_TEST_AGENT_LOCK_OWNER_ID, [switch]$HeldOnly)
+function Get-Latest($Prefix) { (Get-ChildItem $PSScriptRoot -Filter "$Prefix-*" | ForEach-Object { [int]($_.Name -split '-')[1] } | Measure-Object -Maximum).Maximum }
+$now = Get-Latest 'now'
+$until = Get-Latest 'until'
+$mine = Test-Path (Join-Path $PSScriptRoot "until-$until-$OwnerId")
+if ($Verb -eq 'acquire' -and $until -gt $now) { exit 3 }
+if ($Verb -eq 'renew' -and -not ($HeldOnly -and $mine -and $until -gt $now)) { [Console]::Error.WriteLine('LOST'); exit 4 }
+New-Item (Join-Path $PSScriptRoot "until-$($now + 7200)-$OwnerId") -Force | Out-Null
+'@
+    . ([scriptblock]::Create($ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Invoke-Locks' }, $false).Extent.Text))
+    function Get-Deferrals { @{} }
+    function Get-Candidates { New-Candidate 'stranded' 70 4 'same' $false '' 'issue-70-long-unit' }
+    try {
+        New-Item (Join-Path $state 'now-0') | Out-Null
+        [Environment]::SetEnvironmentVariable($ownerVariable, 'first')
+        Assert-Equal (Select-Item).Number 70 'The first driver must claim the item'
+        $renewal = Start-LockRenewal 'issue-70' 0.1
+        [Environment]::SetEnvironmentVariable($ownerVariable, 'second')
+        foreach ($now in 5000, 10000, 15000) {
+            New-Item (Join-Path $state "now-$now") | Out-Null
+            $renewed = Join-Path $state "until-$($now + 7200)-first"
+            if (-not [Threading.SpinWait]::SpinUntil({ Test-Path $renewed }, 60000)) { throw "The driver did not renew its lock at $now s" }
+        }
+        Assert-Equal (Select-Item) $null 'A second survey must not claim a unit that outlived the lock lifetime'
+        Remove-Job $renewal -Force
+        $renewal = $null
+        New-Item (Join-Path $state 'now-30000') | Out-Null
+        Assert-Equal (Select-Item).Number 70 'The lock must expire once its driver stops renewing it'
+    }
+    finally {
+        if ($renewal) { Remove-Job $renewal -Force }
+        [Environment]::SetEnvironmentVariable($ownerVariable, $null)
+        Remove-Item -LiteralPath $state -Recurse -Force
+    }
+}
+
 Write-Host 'Issue/PR loop deferral and routing tests passed.'
