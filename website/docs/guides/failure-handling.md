@@ -235,7 +235,7 @@ If a native circuit stop or recovery start fails, consumption stops and the fail
 
 ### Amazon SQS
 
-SQS consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+SQS consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/amazon-sqs.md#batch-handlers):
 
 ```csharp
 sqs.Consume("orders", consumer =>

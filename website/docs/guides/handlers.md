@@ -55,7 +55,8 @@ Consumer registrations freeze when the consumer callback returns; global registr
 ## Batch handlers
 
 Use `IBatchHandler<TMessage>` to handle several messages in one call. Among the built-in
-transports, [Kafka](../transports/kafka.md#batch-handlers) and the
+transports, [Kafka](../transports/kafka.md#batch-handlers),
+[Amazon SQS standard queues](../transports/amazon-sqs.md#batch-handlers) and the
 [in-memory transport](../transports/in-memory.md#batch-handlers) support it, so you can
 [test a batch handler](testing.md#test-a-batch-handler) without a broker. The others dispatch one
 message per handler call, including when the broker client fetches deliveries

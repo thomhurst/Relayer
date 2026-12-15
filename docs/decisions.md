@@ -121,6 +121,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D110](#d110-mysql-outbox-writes-require-a-live-transaction) | MySQL outbox writes require a live transaction | Accepted |
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
+| [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
 
 ---
@@ -2581,6 +2582,23 @@ Implements `IDeadLetterManager` for RabbitMQ (#2261).
 - **Sources.** A source is a queue. The default exchange names it in the routing key. For a named exchange, only a declared binding with the same exchange and routing key does. Other endpoints are not listed, and the error for an unknown source says how to configure them. As on Kafka, two source queues cannot share a dead-letter queue.
 
 **Consequences.** A peek hides messages from other consumers for a moment and sets their `Redelivered` flag. Before RabbitMQ 4.3 it counts toward a quorum queue's delivery limit, after which the broker deletes the message. Relayer cannot read the limit through AMQP, so the guide tells users to turn it off for dead-letter queues. Normal message handling does not change.
+
+## D113. SQS batch handlers take the messages of one native receive
+
+Extends [D67](#d67-sqs-visibility-retries-retain-native-receive-semantics) to `IBatchHandler<TMessage>` (#2257).
+
+**Context.** `ReceiveMessage` returns up to ten messages, and `DeleteMessageBatch` deletes up to ten with a result for each entry. `WaitTimeSeconds` ends when the first message is available, so SQS has no wait for a fuller batch. AWSSDK.SQS 4 supplies the requests, not a consumer.
+
+**Decision.** Pass the messages of one native receive to the core batch pipeline (D28), without a second batching loop.
+
+- `Batch(maxSize, TimeSpan.Zero)` sets `MaxNumberOfMessages`. Startup rejects sizes above ten, a different native value and any other wait, as Kafka does (D99).
+- FIFO queues are rejected. They receive one message at a time, so that SQS keeps the order of each group (D67).
+- A circuit breaker is rejected, because the core circuit admits and holds single deliveries.
+- The pipeline settles a batch in order after every message has a durable outcome. Completed messages wait for the last settlement, which sends one `DeleteMessageBatch` inside the process span. A visibility change that fails does not stop that delete. Each error names its own message, because the pipeline attributes a settlement error to the message that it settled last.
+
+**Consequences.** The visibility timeout must cover the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, returns the whole batch. Single-message consumers keep the D67 path.
+
+**Alternative rejected.** `BatchReceiveExecutor` could fill a batch from several receives to honor a positive wait. The visibility timeout of the first messages would then run while later receives wait.
 
 ## D114. SQS dead-letter management hides one bounded batch
 

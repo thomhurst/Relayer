@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Amazon.SQS;
+using Amazon.SQS.Model;
 using Relayer.Transports;
 
 namespace Relayer.AmazonSqs;
@@ -54,6 +55,54 @@ internal sealed class SqsSettlement(MessageTracing tracing, MessagingEndpoint en
         }
 
         return SettleSingleAsync(delivery, disposition, token);
+    }
+
+    // The settlement callback of a batch handler's pipeline.
+    internal ValueTask SettleBatchItemAsync(MessageContext context)
+    {
+        var native = context.Features.GetRequired<NativeMessage<SqsDelivery>>();
+        return native.Message.HandlerBatch!.SettleAsync(this, native.Message, native.Disposition, context.CancellationToken);
+    }
+
+    // One native request has one span and one duration. The batch keeps each entry's error.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask DeleteBatchAsync(SqsHandlerBatch batch, IAmazonSQS client, DeleteMessageBatchRequest request, CancellationToken token)
+    {
+        using var activity = _delete.Start(new()
+        {
+            BatchCount = request.Entries.Count
+        });
+        activity?.SetTag("aws.sqs.queue.url", request.QueueUrl);
+        var started = DeleteMetrics is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
+        DeleteMessageBatchResponse? deleted = null;
+        Exception? failure = null;
+
+        try
+        {
+            deleted = await client.DeleteMessageBatchAsync(request, token).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            failure = error;
+        }
+
+        TimeSpan? duration = started == 0 ? null : Stopwatch.GetElapsedTime(started);
+        var failed = batch.ReadDeleteResults(deleted, failure);
+        activity?.SetTag("aws.request_id", deleted?.ResponseMetadata?.RequestId ?? (failure as AmazonSQSException)?.RequestId);
+
+        if (failed)
+        {
+            MessageOperationTracing.Fail(activity, (failure as AmazonSQSException)?.ErrorCode ?? "_OTHER");
+        }
+
+        if (duration is { } elapsed)
+        {
+            DeleteMetrics!.RecordDuration(elapsed, failed);
+        }
+
+        // An aborted drain is not a settlement failure.
+        token.ThrowIfCancellationRequested();
     }
 
     [RuntimeAsyncMethodGeneration(false)]

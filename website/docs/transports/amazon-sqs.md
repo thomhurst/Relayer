@@ -74,7 +74,7 @@ relayer.AmazonSqs("orders", sqs =>
 });
 ```
 
-Each worker owns one reusable native `ReceiveMessageRequest` and retains pooled UTF-8 body storage at its high-water mark. Native request configuration runs once per worker. Standard queues accept `MaxNumberOfMessages` from 1–10 (default 1); FIFO queues require 1. `QueueUrl`, all message/system attributes and a long poll of 1–20 seconds are required; invalid customization fails before receives start. A fixed `ReceiveRequestAttemptId` is rejected because it would replay old requests. `Concurrency` sets the worker count. Handlers remain single-message and execute serially within each worker. Batch handlers are not supported.
+Each worker owns one reusable native `ReceiveMessageRequest` and retains pooled UTF-8 body storage at its high-water mark. Native request configuration runs once per worker. Standard queues accept `MaxNumberOfMessages` from 1–10 (default 1); FIFO queues require 1. `QueueUrl`, all message/system attributes and a long poll of 1–20 seconds are required; invalid customization fails before receives start. A fixed `ReceiveRequestAttemptId` is rejected because it would replay old requests. `Concurrency` sets the worker count. An `IHandler<TMessage>` receives one message at a time and executes serially within each worker, also when the worker receives several messages at once. To handle those messages in one call, use a [batch handler](#batch-handlers).
 
 For a standard queue configured to receive multiple messages, the worker retains each borrowed delivery independently and waits until its handler and durable work finish before adding its receipt to native `DeleteMessageBatch`. It deletes completed receipts together after processing the returned batch. Each pipeline stays active until its own delete entry succeeds. A partial batch failure or missing result fails that delivery; successful entries complete normally. The SDK owns request retries; failed entries remain subject to native visibility and redelivery. Handler or failure-copy errors never enter the delete batch. Graceful shutdown drains every returned message and its deletion; an aborted drain leaves unprocessed deliveries undeleted. Set visibility to cover the entire batch, including serial handler work, retries and the final delete request. Holding up to ten delivery contexts per worker increases bounded startup storage; it adds no per-message adapter allocations.
 
@@ -93,6 +93,40 @@ For configured delays above 43,199 seconds, including exactly twelve hours, regi
 SQS visibility changes cannot update attributes. The binding combines `ApproximateReceiveCount - 1` with any redelivery count on a previous durable copy, so retry policies terminate without a process-local retry cache. Previously stored history is preserved; the eventual copy adds the current delivery's in-process failure history. Errors from earlier visibility deliveries cannot be reconstructed from SQS (contributor decision D67).
 
 SQS redrive cannot attach application failure metadata. `Failure.DeadLetterEndpoint` is required and must name a separately declared queue of the same standard/FIFO kind. The existing failure pipeline sends a copy with original identity, body, attributes, trace context and group key, then deletes the source only after that send succeeds. Copy or settlement failures leave the source available for native redelivery; duplicates are possible. Reserve room within SQS's ten-attribute limit for up to four failure attributes, and within the destination's native message-size limit for error history. These limits apply to externally produced messages too. Error history is bounded and shortened to the declared destination size budget as described in [failure handling](../guides/failure-handling.md). Native attribute type bytes and properties applied by native callbacks still count toward SQS’s size limit. If the copy still cannot fit, Relayer retains the original and logs the failure; it preserves application attributes and the body. Configure native `RedrivePolicy` as the broker safety net for messages that cannot be copied; native redrive preserves the original attributes but cannot add failure metadata. Direct failure copies preserve native binary and typed attributes through a native callback. For scheduled redelivery, Relayer rejects copies that require a native callback and leaves the original available for redelivery. FIFO copies preserve the native deduplication identity when the source or destination envelope identity is missing, cannot be used as a native SQS deduplication token (1–128 ASCII alphanumeric or punctuation characters, without spaces), or is a native typed attribute rather than an exact `String` attribute. The copy preserves the original attributes, including a valid destination identity attribute when the source binding has no usable identity. That attribute cannot replace the native fallback. This fallback also requires a non-persistable native callback. Standard fair-queue copies preserve native `MessageGroupId` through the same non-persistable callback without requesting portable ordering. Text-only copies with both identities and no standard-queue group remain persistable.
+
+### Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call, for example to write them to a database together:
+
+```csharp
+sqs.Consume("audit", consumer =>
+{
+    consumer.Batch(10, TimeSpan.Zero); // Up to 10 messages, without waiting for more.
+    consumer.Options.ConfigureReceive = request => request.VisibilityTimeout = 120;
+    consumer.Failures(new FailureOptions { DeadLetterEndpoint = "audit-errors" });
+    consumer.Handler<AuditHandler>();
+});
+```
+
+A batch holds the messages of one native receive. `Batch` sets `MaxNumberOfMessages`, so the size is 2 to 10, and `Concurrency` sets how many batches run at once. SQS returns the messages that are ready and can return fewer than the maximum. `WaitTimeSeconds` only waits for the first message, not for a full batch, so the wait must be `TimeSpan.Zero`.
+
+**The visibility timeout must cover the whole batch:** the handler call, its in-process retries and their delays, dead-letter copies and the final delete. Relayer does not extend it. If it expires first, SQS delivers the messages again.
+
+Failures are handled per message. Items marked with `item.Fail(error)`, unreadable bodies and unknown message types are retried or copied to the dead-letter queue, and the other messages succeed. After every message has an outcome, one `DeleteMessageBatch` request deletes the completed ones, including those copied to the dead-letter queue. A message with a configured `RedeliveryDelays` entry stays in the queue and returns after its delay. SQS delivers a message again when its delete entry fails. If a dead-letter copy cannot be written, or the host's stop deadline passes, nothing is deleted and SQS delivers the whole batch again. Handlers must therefore tolerate repeats of messages that had already succeeded.
+
+When the host stops, the consumer stops polling and finishes the batch that it has received.
+
+Startup rejects combinations that batches do not support:
+
+- FIFO queues, which receive one message at a time so that SQS keeps the order of each message group
+- a size above 10, a wait other than `TimeSpan.Zero`, or a different `MaxNumberOfMessages` in `ConfigureReceive`
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+
+Each batch has one `process` span, which contains one `delete` span with `messaging.batch.message_count`. Dead-lettered messages are counted; the per-message process metrics are not recorded.
 
 ### Consumer failure circuit
 
@@ -269,6 +303,8 @@ dotnet run -c Release --project benchmarks/Relayer.Benchmarks -- --filter "*SqsS
 ```
 
 Native request, entry and attribute containers are pooled per concurrent operation. SQS requires a text body, so decoding serialized UTF-8 bytes allocates a native-body string on each send. Nonempty UTF-8 header values and group keys also allocate strings. Under the approved native-boundary allocation policy (D52), these required `SendMessageRequest.MessageBody`, `MessageAttributeValue.StringValue`, and `MessageGroupId` strings count as native-client cost when the equivalent raw-client preparation allocates at least as much. All other pipeline allocations remain subject to the zero-allocation requirement. The `DefaultJson` category compares `ISender.SendAsync` with raw SDK sending, including the same default JSON serialization and fresh CloudEvents metadata on both paths. `Single` and `Batch` retain the pre-serialized comparison. Benchmark coverage alone does not establish the 5% throughput budget.
+
+`SqsBatchHandlerBenchmarks` compares a [batch handler](#batch-handlers) with a raw client that receives, deserializes, handles and deletes the same batch of ten. Both use cached responses, so the results show Relayer's cost per message without network time. Run it with `--filter "*SqsBatchHandlerBenchmarks*"`.
 
 `SqsBindingBenchmarks` isolates these conversions without network, SDK response, or serializer allocations. It writes the default binary-mode envelope with changing IDs/timestamps and a 256-byte body on each invocation, for both standard messages and FIFO messages with a UTF-8 group key. Run it with `--filter "*SqsBindingBenchmarks*"` to pin Relayer's additional allocation cost against equivalent raw-client preparation, independently of native request overhead. The earlier default-envelope probe reported 856 B/message on each path (0 additional B); that historical report is not a measurement of every payload or configuration.
 

@@ -328,11 +328,12 @@ public sealed class SqsBatchReceiveTests
                     });
     }
 
-    internal static Message Message(string body)
+    internal static Message Message(string body, string? id = null)
     {
         return new()
         {
             Body = body,
+            MessageId = id,
             ReceiptHandle = body,
             Attributes = [],
             MessageAttributes = []
