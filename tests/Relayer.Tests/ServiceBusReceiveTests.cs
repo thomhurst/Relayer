@@ -217,13 +217,14 @@ public sealed class ServiceBusReceiveTests
     }
 
     [Test]
-    [Arguments("complete")]
-    [Arguments("abandon")]
-    [Arguments("defer")]
-    [Arguments("dead_letter")]
-    public async Task Manual_settlement_runs_once_and_has_native_settlement_span(string operation)
+    [Arguments("complete", "billing-api")]
+    [Arguments("abandon", "billing-api")]
+    [Arguments("defer", "billing-api")]
+    [Arguments("dead_letter", "billing-api")]
+    [Arguments("complete", null)]
+    public async Task Manual_settlement_runs_once_and_has_native_settlement_span(string operation, string? clientId)
     {
-        var client = new NativeClient();
+        var client = new NativeClient { ClientId = clientId };
         await using var provider = Provider(client);
         var tracing = provider.GetRequiredService<MessageTracing>();
         var spans = new ConcurrentQueue<Activity>();
@@ -263,6 +264,8 @@ public sealed class ServiceBusReceiveTests
         var settle = spans.Single(span => Equals(span.GetTagItem("messaging.operation.type"), "settle"));
         await Assert.That(settle.DisplayName).IsEqualTo(operation + " orders");
         await Assert.That(settle.ParentSpanId).IsEqualTo(process.SpanId);
+        await Assert.That(settle.GetTagItem("messaging.client.id")).IsEqualTo(clientId);
+        await Assert.That(process.GetTagItem("messaging.client.id")).IsEqualTo(clientId);
         await Assert.That(settle.GetTagItem("messaging.servicebus.disposition_status")).IsNotNull();
         await Assert.That(process.GetTagItem("messaging.servicebus.message.delivery_count")).IsEqualTo(1);
         await Assert.That(process.GetTagItem("messaging.servicebus.message.enqueued_time")).IsNotNull();
@@ -736,6 +739,10 @@ public sealed class ServiceBusReceiveTests
         internal Func<NativeProcessor, Task>? OnStart;
 
         public override string FullyQualifiedNamespace => "test.servicebus.windows.net";
+
+        internal string? ClientId;
+
+        public override string Identifier => ClientId!;
 
         public override ServiceBusSender CreateSender(string queueOrTopicName)
         {

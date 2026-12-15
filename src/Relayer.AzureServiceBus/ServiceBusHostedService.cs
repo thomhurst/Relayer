@@ -55,6 +55,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                     System = "servicebus",
                     Destination = consumer.Source,
                     Subscription = consumer.Options.Subscription,
+                    ClientId = _transport.Client.Identifier,
                     ServerAddress = _transport.Client.FullyQualifiedNamespace,
                 };
                 var settlement = new ServiceBusSettlement(tracing, endpoint);

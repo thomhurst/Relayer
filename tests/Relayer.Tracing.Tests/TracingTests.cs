@@ -87,9 +87,28 @@ public class TracingTests
         await Assert.That(capture.SampleTags["messaging.operation.type"]).IsEqualTo(operation.ToString().ToLowerInvariant());
         await Assert.That(capture.SampleTags["messaging.destination.partition.id"]).IsEqualTo("3");
         await Assert.That(capture.SampleTags["server.port"]).IsEqualTo(9092);
+        await Assert.That(capture.SampleTags["messaging.client.id"]).IsEqualTo("client");
         await Assert.That(activity.GetTagItem("messaging.message.id")).IsEqualTo("id");
         await Assert.That(activity.GetTagItem("cloudevents.event_type")).IsEqualTo("orders;v=1");
         await Assert.That(activity.GetTagItem("messaging.batch.message_count")).IsNull();
+    }
+
+    [Test]
+    [Arguments(null)]
+    [Arguments("")]
+    [Arguments(" ")]
+    public async Task Client_id_is_omitted_when_the_native_client_has_none(string? clientId)
+    {
+        using var capture = new Capture();
+        var endpoint = new MessageOperationTracing(capture.Tracing, new()
+        {
+            System = "rabbitmq",
+            Destination = "orders",
+            ClientId = clientId,
+        }, MessagingOperation.Process);
+        using var activity = endpoint.Start();
+        await Assert.That(activity!.TagObjects.Any(tag => tag.Key == "messaging.client.id")).IsFalse();
+        await Assert.That(capture.SampleTags.ContainsKey("messaging.client.id")).IsFalse();
     }
 
     [Test]

@@ -62,19 +62,18 @@ public class KafkaDeliveryHeaderBenchmarks
 
         _record = records.Current;
         _tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
-        _adapter = new(() => _consumer, static (delivery, _) =>
+        _adapter = new(() => _consumer, _tracing, _topic, null, KafkaProcessing.Defaults(1), 1)
         {
-            if (delivery.PartitionId != "0" || !KafkaMessageBinding.TryGetHeader(delivery, "ce_id", out var id) || id.IsEmpty)
+            Receive = static (delivery, _) =>
             {
-                throw new InvalidOperationException("Missing partition or message ID.");
-            }
+                if (delivery.PartitionId != "0" || !KafkaMessageBinding.TryGetHeader(delivery, "ce_id", out var id) || id.IsEmpty)
+                {
+                    throw new InvalidOperationException("Missing partition or message ID.");
+                }
 
-            return new(Disposition.Complete);
-        }, _tracing, new()
-        {
-            System = "kafka",
-            Destination = _topic
-        }, KafkaProcessing.Defaults(1), 1);
+                return new(Disposition.Complete);
+            }
+        };
 
         if (NativeSingleLookup() != 1 || NativeEnvelopeLookups() != 2 || SharedNativeSnapshot() != 2 || RelayerEnvelopeLookups() != 2)
         {

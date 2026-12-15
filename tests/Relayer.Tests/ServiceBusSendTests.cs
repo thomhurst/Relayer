@@ -490,7 +490,9 @@ public class ServiceBusSendTests
     }
 
     [Test]
-    public async Task Mixed_destination_batches_trace_each_native_group_and_preserve_creation_context()
+    [Arguments("billing-api")]
+    [Arguments(null)]
+    public async Task Mixed_destination_batches_trace_each_native_group_and_preserve_creation_context(string? clientId)
     {
         var services = new ServiceCollection();
         services.AddRelayer(_ =>
@@ -506,7 +508,7 @@ public class ServiceBusSendTests
             ActivityStopped = spans.Add,
         };
         ActivitySource.AddActivityListener(listener);
-        var client = new NativeClient();
+        var client = new NativeClient { ClientId = clientId };
         await using var transport = new ServiceBusSendTransport("bus", client, false, Options(client),
             ["orders", "events"], TopologyMode.None, tracing: tracing);
         const string Parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
@@ -516,6 +518,7 @@ public class ServiceBusSendTests
         await Assert.That(spans.Count).IsEqualTo(2);
         await Assert.That(spans.Select(span => span.DisplayName).SequenceEqual(new[] { "send orders", "send events" })).IsTrue();
         await Assert.That(spans.All(span => Equals(span.GetTagItem("messaging.system"), "servicebus"))).IsTrue();
+        await Assert.That(spans.All(span => Equals(span.GetTagItem("messaging.client.id"), clientId))).IsTrue();
         await Assert.That(client.Senders.All(sender => Equals(sender.Sent.Single().ApplicationProperties["traceparent"], Parent))).IsTrue();
     }
 
@@ -949,6 +952,10 @@ public class ServiceBusSendTests
         internal Exception? BatchFailure;
 
         public override string FullyQualifiedNamespace => "test.servicebus.windows.net";
+
+        internal string? ClientId;
+
+        public override string Identifier => ClientId!;
 
         public override ServiceBusSender CreateSender(string queueOrTopicName)
         {

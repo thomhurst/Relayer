@@ -311,17 +311,15 @@ public class KafkaPartitionedTests(KafkaHeaderSnapshotBroker broker)
         using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
         var handled = 0;
         var parents = new ConcurrentQueue<Activity?>();
-        await using var adapter = new KafkaConsumer(() => Native(topic.Name), (_, _) =>
+        await using var adapter = new KafkaConsumer(() => Native(topic.Name), tracing, topic.Name, topic.Name, KafkaProcessing.Defaults(1), 1)
         {
-            parents.Enqueue(Activity.Current);
-            Interlocked.Increment(ref handled);
-            return new(Disposition.Complete);
-        }, tracing, new()
-        {
-            System = "kafka",
-            Destination = topic.Name,
-            ConsumerGroup = topic.Name
-        }, KafkaProcessing.Defaults(1), 1);
+            Receive = (_, _) =>
+            {
+                parents.Enqueue(Activity.Current);
+                Interlocked.Increment(ref handled);
+                return new(Disposition.Complete);
+            }
+        };
         await adapter.StartAsync(token);
 
         while (Volatile.Read(ref handled) < 3)
@@ -342,13 +340,10 @@ public class KafkaPartitionedTests(KafkaHeaderSnapshotBroker broker)
         PartitionedProcessingOptions? options = null)
     {
         var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
-        return new(() => native, receive, tracing, new()
+        return new(() => native, tracing, topic, topic, options ?? KafkaProcessing.Defaults(concurrency), concurrency)
         {
-            System = "kafka",
-            Destination = topic,
-            ConsumerGroup = topic
-        },
-            options ?? KafkaProcessing.Defaults(concurrency), concurrency);
+            Receive = receive
+        };
     }
 
     private IKafkaConsumer<byte[], byte[]> Native(string topic)

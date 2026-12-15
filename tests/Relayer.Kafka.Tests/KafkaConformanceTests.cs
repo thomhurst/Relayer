@@ -182,13 +182,11 @@ internal sealed class KafkaFixture : ITransportConformanceFixture<KafkaDelivery>
             .WithLoggerFactory(_logs)
             .WithAutoOffsetReset(AutoOffsetReset.Earliest).WithOffsetCommitMode(OffsetCommitMode.Manual)
             .WithAutoOffsetStore(false).SubscribeTo(Destination);
-        _transport.Consumers.Add(new(() => NativeLifecycleProxy.Wrap(native.Build(), _consumerLifetime = new()), receive, _tracing,
-            new()
-            {
-                System = "kafka",
-                Destination = Destination,
-                ConsumerGroup = Destination
-            }, processing, 1));
+        _transport.Consumers.Add(new(() => NativeLifecycleProxy.Wrap(native.Build(), _consumerLifetime = new()), _tracing,
+            Destination, Destination, processing, 1)
+        {
+            Receive = receive
+        });
     }
 
     // Dekaf's partitioned runtime commits completed offsets, outside processing spans.

@@ -594,7 +594,7 @@ The attributes that samplers need are set when the span starts: `messaging.syste
 | `messaging.message.id` | Single-message spans | `ce_id` |
 | `messaging.message.conversation_id` | Single-message spans | The correlation ID |
 | `messaging.batch.message_count` | Batch spans only | Number of messages; never set on single-message spans |
-| `messaging.client.id` | All spans | The native client's ID, when it has one |
+| `messaging.client.id` | All spans | The ID the native client reports, read once when the endpoint is composed. RabbitMQ: `ConnectionFactory.ClientProvidedName`. Azure Service Bus: `ServiceBusClient.Identifier`. NATS JetStream: `NatsOpts.Name`. Kafka: the consumer's client ID on process and commit spans; Dekaf 1.35.0 does not expose a built producer's ID, so create and send spans omit it ([Dekaf #5161](https://github.com/thomhurst/Dekaf/issues/5161)). The Google Pub/Sub clients expose no ID, and the AWS SDK only has `ClientAppId`, an application label for the user agent, so Pub/Sub, SQS and SNS spans omit it. Never invented |
 | `messaging.message.body.size` | Single-message spans, opt-in | Serialized body size |
 | `server.address`, `server.port` | All spans and metrics | Broker endpoint, when known |
 | `error.type` | Failed spans and metrics only | The exception's full type name, a native error code, or `_OTHER` |

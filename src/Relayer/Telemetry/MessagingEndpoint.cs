@@ -51,7 +51,7 @@ public sealed class MessagingEndpoint
         get; init;
     }
 
-    /// <summary>The native client identifier.</summary>
+    /// <summary>The identifier the native client reports. Leave unset when it has none; blank values are omitted from spans.</summary>
     public string? ClientId
     {
         get; init;

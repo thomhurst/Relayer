@@ -305,9 +305,12 @@ public class KafkaReceiveTests
         await Assert.That(processes.All(span => span.GetTagItem("messaging.kafka.offset") is long)).IsTrue();
         var commits = spans.Where(span => span.Source.Name == "Relayer" && span.DisplayName == "commit " + source).ToArray();
         await Assert.That(commits.Length).IsGreaterThan(0);
+        await Assert.That(processes.Concat(commits).All(span => Equals(span.GetTagItem("messaging.client.id"), "billing-consumer"))).IsTrue();
         await Assert.That(commits.All(span => span.GetTagItem("messaging.batch.message_count") is int &&
             processes.All(process => process.SpanId != span.ParentSpanId))).IsTrue();
         var copySends = spans.Where(span => span.Source.Name == "Relayer" && span.DisplayName == "send " + source + ".dead-letter").ToArray();
+        // Dekaf does not expose a built producer's client ID, so a send must not carry the consumer's.
+        await Assert.That(copySends.All(copy => copy.GetTagItem("messaging.client.id") is null)).IsTrue();
         await Assert.That(copySends.All(copy => spans.Any(span => span.Source.Name == "Dekaf" && span.ParentSpanId == copy.SpanId))).IsTrue();
     }
 
@@ -790,7 +793,7 @@ public class KafkaReceiveTests
                 kafka.Options.Configure(options =>
                 {
                     options.BootstrapServers.Add(bootstrap);
-                    options.ConfigureConsumer = native => native.WithAutoOffsetReset(AutoOffsetReset.Earliest)
+                    options.ConfigureConsumer = native => native.WithClientId("billing-consumer").WithAutoOffsetReset(AutoOffsetReset.Earliest)
                         .WithOffsetCommitMode(OffsetCommitMode.Auto).WithAutoOffsetStore(); // Relayer must override both.
 
                     if (configureProducer)

@@ -73,7 +73,8 @@ public sealed class MessageOperationTracing
             tags.Add("messaging.destination.anonymous", true);
         }
 
-        Add(tags, "messaging.client.id", endpoint.ClientId);
+        // Native clients report an unset name as null or an empty string.
+        Add(tags, "messaging.client.id", string.IsNullOrWhiteSpace(endpoint.ClientId) ? null : endpoint.ClientId);
         Add(tags, "server.address", endpoint.ServerAddress);
 
         if (endpoint.ServerPort is { } port)

@@ -35,14 +35,15 @@ internal sealed class RabbitMqSendEndpoint
             Destination = name,
             OperationName = "send",
             ServerAddress = factory.HostName,
-            ServerPort = factory.Port == -1 ? (factory.Ssl.Enabled ? 5671 : 5672) : factory.Port,
+            ServerPort = factory.Endpoint.Port,
         });
         MessagingEndpoint tracingEndpoint = new()
         {
             System = "rabbitmq",
             Destination = name,
+            ClientId = factory.ClientProvidedName,
             ServerAddress = factory.HostName,
-            ServerPort = factory.Port == -1 ? (factory.Ssl.Enabled ? 5671 : 5672) : factory.Port,
+            ServerPort = factory.Endpoint.Port,
             Attributes = routingKey.Length == 0 ? default : new KeyValuePair<string, object?>[] { new("messaging.rabbitmq.destination.routing_key", routingKey) },
         };
 

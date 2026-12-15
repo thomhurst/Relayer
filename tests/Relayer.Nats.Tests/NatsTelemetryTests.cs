@@ -140,6 +140,7 @@ public sealed class NatsTelemetryTests
         await Assert.That(control.Attempts).IsEqualTo(2);
         await CheckNative(native, nativeTracing, nativeMetrics, spans.ToArray(), subject, 3, dead);
         await CheckRelayer(spans.ToArray(), points.ToArray(), sampling == Recorded, metrics, stream, subject, 2, dead);
+        await Assert.That(spans.All(span => Equals(span.GetTagItem("messaging.client.id"), "billing-api"))).IsTrue();
     }
 
     private static void Isolate(MessageTracing tracing, ActivitySamplingResult? sampling)

@@ -57,7 +57,7 @@ internal sealed partial class RabbitMqConsumer
         _logger = logger;
         _options = options;
         _receive = receive;
-        _endpoint = new(tracing, declaration.Source, factory?.HostName, factory?.Port);
+        _endpoint = new(tracing, declaration.Source, factory);
         _clock = clock ?? TimeProvider.System;
         _automaticRecovery = factory?.AutomaticRecoveryEnabled ?? true;
         _topologyRecovery = factory?.TopologyRecoveryEnabled ?? true;

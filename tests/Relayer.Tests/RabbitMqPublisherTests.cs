@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using Relayer.RabbitMQ;
 using Relayer.Transports;
@@ -45,6 +47,25 @@ public class RabbitMqPublisherTests
         headers["tracestate"] = "new-state";
         await Assert.That(headers["traceparent"]).IsEqualTo("new");
         await Assert.That(headers["tracestate"]).IsEqualTo("new-state");
+    }
+
+    [Test]
+    [Arguments(false, 5672)]
+    [Arguments(true, 5671)]
+    public async Task Receive_spans_resolve_the_native_default_port(bool tls, int port)
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var factory = new ConnectionFactory { HostName = "broker" };
+        factory.Ssl.Enabled = tls;
+        using var process = new RabbitMqReceiveEndpoint(tracing, "orders", factory).Process.Start();
+        await Assert.That(process!.GetTagItem("server.address")).IsEqualTo("broker");
+        await Assert.That(process.GetTagItem("server.port")).IsEqualTo(port);
     }
 
     [Test]

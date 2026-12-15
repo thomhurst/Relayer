@@ -18,7 +18,6 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     private readonly Func<IKafkaConsumer<byte[], byte[]>> _create;
     private IKafkaConsumer<byte[], byte[]> _native;
     private bool _ran;
-    private readonly Func<KafkaDelivery, CancellationToken, ValueTask<Disposition>> _receive;
     private readonly PartitionRecordProcessor<byte[], byte[]> _process;
     private readonly PartitionedProcessingOptions _options;
     private readonly PartitionedProcessingControl _control = new();
@@ -39,15 +38,20 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 
     internal PartitionRecordProcessor<byte[], byte[]> Processor => _process;
 
-    internal string Topic
+    // Set before the first start. The pipeline behind it is composed from Endpoint.
+    internal Func<KafkaDelivery, CancellationToken, ValueTask<Disposition>> Receive
+    {
+        get; set;
+    } = null!;
+
+    internal MessagingEndpoint Endpoint
     {
         get;
     }
 
-    internal string? Group
-    {
-        get;
-    }
+    internal string Topic => Endpoint.Destination;
+
+    internal string? Group => Endpoint.ConsumerGroup;
 
     internal KafkaWorkerHealth? WorkerHealth
     {
@@ -62,20 +66,24 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     // Each start runs a new native consumer: a stopped run discards records it fetched but did not process, so
     // only a fresh member resumes at the committed offset without skipping them.
     internal KafkaConsumer(Func<IKafkaConsumer<byte[], byte[]>> create,
-        Func<KafkaDelivery, CancellationToken, ValueTask<Disposition>> receive, MessageTracing tracing, MessagingEndpoint endpoint,
-        PartitionedProcessingOptions options, int concurrency, KafkaWorkerHealth? health = null)
+        MessageTracing tracing, string topic, string? group, PartitionedProcessingOptions options, int concurrency, KafkaWorkerHealth? health = null)
     {
         _create = create;
-        _receive = receive;
+        _native = create();
+        // Dekaf exposes the client ID only on the built consumer. Every run builds from the same settings.
+        Endpoint = new()
+        {
+            System = "kafka",
+            Destination = topic,
+            ConsumerGroup = group,
+            ClientId = (_native as IConsumerConfigurationInfo)?.ClientId,
+        };
         WorkerHealth = health;
         _process = ProcessAsync;
-        Topic = endpoint.Destination;
-        Group = endpoint.ConsumerGroup;
         _monitor = health is null ? null : new PartitionedProcessingMonitor();
         _concurrency = concurrency;
         _options = _runOptions = KafkaProcessing.Compose(options, concurrency, _control, _monitor,
-            new KafkaCommitObserver(new(tracing, endpoint, MessagingOperation.Settle, "commit")));
-        _native = create();
+            new KafkaCommitObserver(new(tracing, Endpoint, MessagingOperation.Settle, "commit")));
     }
 
     // Exactly-once: each run gets its own transactional producer, which Dekaf's runtime uses to commit the consumed
@@ -243,7 +251,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
             return ProcessWithCircuitAsync(context, delivery, cancellationToken);
         }
 
-        var pending = _receive(delivery, cancellationToken);
+        var pending = Receive(delivery, cancellationToken);
 
         if (!pending.IsCompletedSuccessfully)
         {
@@ -277,7 +285,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         while (true)
         {
             var changed = Volatile.Read(ref _circuitChanged);
-            var disposition = await _receive(delivery, cancellationToken).ConfigureAwait(false);
+            var disposition = await Receive(delivery, cancellationToken).ConfigureAwait(false);
 
             if (disposition.Kind != DispositionKind.Redeliver)
             {
