@@ -12,7 +12,7 @@ public static class DeadLetterEndpointRouteBuilderExtensions
 {
     /// <summary>Maps list, peek, redrive and purge endpoints. Apply application authorization to the returned group.</summary>
     /// <param name="endpoints">The application's route builder.</param>
-    /// <param name="transportName">The keyed IDeadLetterManager registration to use.</param>
+    /// <param name="transportName">The name of the transport or outbox store whose keyed IDeadLetterManager registration to use.</param>
     /// <param name="prefix">The management route prefix.</param>
     /// <returns>A group to which the application can apply its authorization policy.</returns>
     public static RouteGroupBuilder MapRelayerDeadLetters(this IEndpointRouteBuilder endpoints,

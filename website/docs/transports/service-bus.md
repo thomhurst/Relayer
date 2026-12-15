@@ -314,7 +314,7 @@ If peek, redrive or purge fails, the manager returns the original error even if 
 
 ### Optional HTTP management
 
-Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by either Service Bus or Kafka. Map the transport's registered name and apply the application's authorization policy to the returned group:
+Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by Service Bus, Kafka, or a [PostgreSQL, SQL Server or MySQL outbox](#outbox-dead-letters-over-http). Map the registered name of the transport or outbox store and apply the application's authorization policy to the returned group:
 
 ```csharp
 using Relayer.AspNetCore;
@@ -354,6 +354,34 @@ Content-Type: application/json
 The non-empty `messageIds` array accepts up to 100 IDs and matches them exactly (case-sensitive). Omit `messageIds` to redrive all messages encountered in that scan. Both redrive and purge return `400` with a JSON error for `"messageIds": null` before calling the manager. The scan examines at most `maxMessages` deliveries, not that many matches; unmatched messages remain in the DLQ. Purge permanently removes up to the bound and does not accept filters. Concurrent operations may see different messages. Redrive remains at-least-once, can partially succeed before failure or cancellation, and topic redrive can fan out to every subscription as described above. Inspect the source before retrying a failed maintenance request.
 
 These endpoints use source-generated JSON and support Native AOT without adding ASP.NET dependencies to core. For Kafka, pass the Kafka transport's name to `MapRelayerDeadLetters` and use a configured dead-letter topic, such as `orders.dead-letter`, as `source`. The same routes, request limits and application-owned authorization apply; maintenance retains the [Kafka manager's broker-specific semantics](kafka.md#inspect-and-redrive-dead-letters). Kafka redrive advances its dedicated group's offsets without deleting originals; an unmatched record pauses its partition for that call. Purge deletes partition prefixes for all consumer groups, rather than selected records. HTTP inspection exposes only message IDs and body bytes: it cannot distinguish a Kafka tombstone from an empty body or expose `KafkaDeadLetterFeature.Record`. Use the manager directly when inspection needs that native metadata; redrive still preserves tombstones.
+
+#### Outbox dead letters over HTTP
+
+The same endpoints manage the dead rows of a database outbox. Register its manager with `AddRelayerPostgreSqlDeadLetters`, `AddRelayerSqlServerDeadLetters` or `AddRelayerMySqlDeadLetters`, using the same schema and prefix as the workers. Then map the store name and apply an authorization policy:
+
+```csharp
+using Relayer.AspNetCore;
+using Relayer.Outbox.PostgreSql;
+
+builder.Services.AddRelayerPostgreSqlDeadLetters("orders-outbox", dataSource, storeOptions);
+// Register authentication and the "dead-letter-operators" policy as above.
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapRelayerDeadLetters("orders-outbox", "/ops/outbox-dead-letters")
+    .RequireAuthorization("dead-letter-operators");
+```
+
+Use the store name, here `orders-outbox`, as `source`. It is the only source that `GET /` lists. Give the store a different name from your transports: managers are registered by name, and the last registration of a name wins.
+
+`messageId` is the outbox row ID. The response does not include the error, the attempt count or the failure time; read those with `IDeadLetterManager` in code. Redrive makes rows pending again for the existing workers and does not send them itself.
+
+**100-row limit:** one HTTP request reads at most 100 dead rows, while the manager reads up to 1000 in code. Redrive and purge always start at the lowest row ID, and a peek `cursor` does not move that start. A redrive whose `messageIds` are all after the first 100 dead rows therefore returns `{"affectedMessages":0}`. To reach such a row, do one of the following:
+
+- Call `RedriveAsync` in code with `maxMessages: 1000` and a filter. This reaches the first 1000 rows.
+- Redrive the earlier rows first by omitting `messageIds`, or purge them if you no longer need them. Purge deletes them permanently and has no filter, so inspect them first.
+
+See the [PostgreSQL](../reference/postgres-store.md#poison-rows-and-key-release), [SQL Server](../reference/sqlserver-store.md#inspect-redrive-and-purge-dead-rows) and [MySQL](../reference/mysql-store.md#inspect-redrive-and-purge-dead-rows) guides for ordered rows, locking and transactions.
 
 ## Consumer failure circuit
 
