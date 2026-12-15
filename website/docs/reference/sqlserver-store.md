@@ -55,6 +55,15 @@ var sql = SqlServerOutboxSchema.CreateScript(options);
 services.AddRelayerSqlServerOutboxStore("orders", connectionString, options);
 ```
 
+To review the SQL or run it in your own deployment, print the same script with the
+[`dotnet relayer` tool](postgres-schema.md#print-sql):
+
+```shell
+dotnet relayer db script --provider sqlserver --schema messaging --prefix orders_
+```
+
+The default schema is `dbo` and the default prefix is `relayer_`.
+
 Resolve `IOutboxStore` with `GetRequiredKeyedService<IOutboxStore>("orders")` inside a DI scope.
 Store names are explicit and case-sensitive. Each scope gets a separate instance; await each operation
 before starting another on that instance. The native connection string passes through unchanged, including

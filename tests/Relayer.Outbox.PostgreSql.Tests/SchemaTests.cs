@@ -1,7 +1,9 @@
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Outbox.MySql;
 using Relayer.Outbox.PostgreSql;
+using Relayer.Outbox.SqlServer;
 using Relayer.Tool;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -60,15 +62,87 @@ public class SchemaTests
     }
 
     [Test]
-    [Arguments("sqlserver")]
-    [Arguments("mysql")]
-    public async Task Unsupported_providers_emit_no_SQL(string provider)
+    public async Task Cli_prints_each_provider_script_with_default_options()
+    {
+        (string Provider, string Script)[] cases =
+        [
+            ("postgres", PostgreSqlOutboxSchema.CreateScript()),
+            ("sqlserver", SqlServerOutboxSchema.CreateScript()),
+            ("mysql", MySqlOutboxSchema.CreateScript())
+        ];
+
+        foreach (var (provider, script) in cases)
+        {
+            await AssertScriptAsync(["db", "script", "--provider", provider], script);
+        }
+    }
+
+    [Test]
+    public async Task Cli_applies_the_schema_and_prefix_to_the_SQL_Server_script()
+    {
+        var options = new SqlServerOutboxOptions { Schema = "a]';--", TablePrefix = "orders_" };
+
+        await AssertScriptAsync(
+            ["db", "script", "--provider", "sqlserver", "--schema", options.Schema, "--prefix", options.TablePrefix],
+            SqlServerOutboxSchema.CreateScript(options));
+    }
+
+    [Test]
+    public async Task Cli_applies_the_prefix_to_the_MySQL_script()
+    {
+        var options = new MySqlOutboxOptions { TablePrefix = "orders`_" };
+
+        await AssertScriptAsync(
+            ["db", "script", "--provider", "mysql", "--prefix", options.TablePrefix],
+            MySqlOutboxSchema.CreateScript(options));
+    }
+
+    [Test]
+    [Arguments("messaging")]
+    [Arguments("")]
+    public async Task Cli_rejects_a_schema_for_MySQL(string schema)
+    {
+        await AssertFailureAsync(["db", "script", "--provider", "mysql", "--schema", schema],
+            "--schema is not supported with --provider mysql.");
+    }
+
+    [Test]
+    [Arguments("postgres", 64)]
+    [Arguments("sqlserver", 129)]
+    [Arguments("mysql", 53)]
+    public async Task Cli_rejects_identifiers_that_are_too_long_for_the_provider(string provider, int prefixLength)
+    {
+        await AssertFailureAsync(["db", "script", "--provider", provider, "--prefix", new string('x', prefixLength)],
+            "identifiers");
+    }
+
+    [Test]
+    [Arguments("sqlite")]
+    [Arguments("Postgres")]
+    public async Task Cli_lists_the_supported_providers_for_an_unknown_provider(string provider)
+    {
+        await AssertFailureAsync(["db", "script", "--provider", provider],
+            $"Unknown provider: {provider}. Supported --provider values: postgres, sqlserver, mysql.");
+    }
+
+    [Test]
+    public async Task Cli_lists_the_supported_providers_when_none_is_given()
+    {
+        await AssertFailureAsync(["db", "script"],
+            "Missing --provider. Supported --provider values: postgres, sqlserver, mysql.");
+    }
+
+    [Test]
+    public async Task Cli_help_lists_every_schema_provider()
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        await Assert.That(RelayerCommand.Run(["db", "script", "--provider", provider], output, error)).IsEqualTo(1);
-        await Assert.That(output.ToString()).IsEqualTo("");
-        await Assert.That(error.ToString()).Contains("Only --provider postgres");
+
+        await Assert.That(RelayerCommand.Run(["--help"], output, error)).IsEqualTo(0);
+        await Assert.That(output.ToString()).Contains("db script --provider postgres [--schema public] [--prefix relayer_]");
+        await Assert.That(output.ToString()).Contains("db script --provider sqlserver [--schema dbo] [--prefix relayer_]");
+        await Assert.That(output.ToString()).Contains("db script --provider mysql [--prefix relayer_]");
+        await Assert.That(error.ToString()).IsEqualTo("");
     }
 
     [Test]
@@ -99,5 +173,25 @@ public class SchemaTests
             await Assert.That(RelayerCommand.Run(args, output, error)).IsEqualTo(1);
             await Assert.That(output.ToString()).IsEqualTo("");
         }
+    }
+
+    private static async Task AssertScriptAsync(string[] args, string script)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        await Assert.That(RelayerCommand.Run(args, output, error)).IsEqualTo(0);
+        await Assert.That(output.ToString()).IsEqualTo(script);
+        await Assert.That(error.ToString()).IsEqualTo("");
+    }
+
+    private static async Task AssertFailureAsync(string[] args, string message)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        await Assert.That(RelayerCommand.Run(args, output, error)).IsEqualTo(1);
+        await Assert.That(output.ToString()).IsEqualTo("");
+        await Assert.That(error.ToString()).Contains(message);
     }
 }

@@ -11,6 +11,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Relayer.Outbox.PostgreSql/Relayer.Outbox.PostgreSql.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.SqlServer/Relayer.Outbox.SqlServer.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
     <ProjectReference Include="../Relayer.AzureServiceBus/Relayer.AzureServiceBus.csproj" />
     <ProjectReference Include="../Relayer.AmazonSqs/Relayer.AmazonSqs.csproj" />
     <InternalsVisibleTo Include="Relayer.Outbox.PostgreSql.Tests" />

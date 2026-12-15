@@ -750,7 +750,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.HealthChecks` | Connectivity, consumer liveness and outbox backlog health integration | `Microsoft.Extensions.Diagnostics.HealthChecks` |
 | `Relayer.Kafka.HealthChecks`, `.AzureServiceBus.HealthChecks`, `.AmazonSqs.HealthChecks`, `.RabbitMQ.HealthChecks` | Optional native connectivity probes and receiver-owned liveness | The transport package, `Relayer.HealthChecks` |
 | `Relayer.AspNetCore` | Optional authorized HTTP endpoints for dead-letter management | `Relayer`, ASP.NET Core |
-| `Relayer.Cli` | The `dotnet relayer` tool: topology export and database schema scripts | `Relayer.Outbox.PostgreSql`, `Relayer.AzureServiceBus`, `Relayer.AmazonSqs` |
+| `Relayer.Cli` | The `dotnet relayer` tool: topology export and database schema scripts | `Relayer.Outbox.PostgreSql`, `Relayer.Outbox.SqlServer`, `Relayer.Outbox.MySql`, `Relayer.AzureServiceBus`, `Relayer.AmazonSqs` |
 | Later | `Relayer.Pulsar` | — |
 
 Transports target the latest major version of their native client. Updating clients is part of the release cadence (Rebus #1204, Rebus.RabbitMq #137, CAP #1573).
