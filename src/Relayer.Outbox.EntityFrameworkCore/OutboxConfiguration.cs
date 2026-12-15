@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -97,28 +98,24 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract void Committed(List<BufferedOutboxMessage> rows, int count);
 
+    // The DbContext options method that registers this provider's outbox, for error messages.
+    internal abstract string RegistrationMethod
+    {
+        get;
+    }
+
+    // The consumer transaction's isolation level when the application does not select one.
+    internal virtual IsolationLevel DefaultIsolationLevel => IsolationLevel.Unspecified;
+
     // The consumer boundary validates its provider before it uses these members.
-    internal virtual IExecutionStrategy CreateConflictStrategy(DbContext context)
-    {
-        throw ConsumerUnsupported();
-    }
+    internal abstract IExecutionStrategy CreateConflictStrategy(DbContext context);
 
-    internal virtual ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
-        DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken)
-    {
-        throw ConsumerUnsupported();
-    }
+    // The marker identifies this attempt's inbox row, so that a lost commit response can be verified.
+    internal abstract ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
+        DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken);
 
-    internal virtual ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
-        ulong transactionId, CancellationToken cancellationToken)
-    {
-        throw ConsumerUnsupported();
-    }
-
-    private static NotSupportedException ConsumerUnsupported()
-    {
-        return new("The EF Core consumer inbox supports only PostgreSQL.");
-    }
+    internal abstract ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
+        ulong marker, CancellationToken cancellationToken);
 
     internal static EntityFrameworkCoreConsumerSettings ValidateConsumer(DbContext context, bool inbox,
         OutboxConfiguration fallback, bool explicitOptions, bool requireOutbox)
@@ -130,7 +127,7 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
         if (outbox is not null && explicitOptions)
         {
-            throw new InvalidOperationException("Configure schema and prefix on AddRelayerOutbox; the consumer inbox uses that same configuration.");
+            throw new InvalidOperationException($"Configure schema and prefix on {fallback.RegistrationMethod}; the consumer inbox uses that same configuration.");
         }
 
         if (requireOutbox && outbox is null)

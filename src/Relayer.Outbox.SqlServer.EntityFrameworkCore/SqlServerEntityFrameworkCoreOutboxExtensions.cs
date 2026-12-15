@@ -19,6 +19,7 @@ public static class SqlServerEntityFrameworkCoreOutboxExtensions
         OutboxRegistration.AddServices<SqlServerOptionsValidator>(services,
             static provider => new(instrumentation: provider.GetService<RelayerInstrumentation>()));
         services.TryAddSingleton<SqlServerOutboxBatch.CompletedReads>();
+        services.TryAddSingleton<SqlServerOutboxConfiguration.SqlCache>();
         return services;
     }
 
@@ -51,7 +52,8 @@ public static class SqlServerEntityFrameworkCoreOutboxExtensions
                 ?? throw new InvalidOperationException($"SQL Server dispatch store '{name}' is not registered. Call UseSqlServerOutbox or AddRelayerSqlServerDirectDispatch with this name.");
         }
 
-        return new(options, dispatcher, services.GetService<SqlServerOutboxBatch.CompletedReads>());
+        return new(options, dispatcher, services.GetService<SqlServerOutboxBatch.CompletedReads>(),
+            services.GetService<SqlServerOutboxConfiguration.SqlCache>());
     }
 
     private sealed class SqlServerOptionsValidator : OutboxOptionsValidator

@@ -488,13 +488,13 @@ After dispatch, rows are deleted in batches; PostgreSQL can opt in to keeping mi
 - A duplicate delivery is acknowledged without invoking the handler, and a metric is recorded.
 - The inbox is opt-in per consumer. It is enabled automatically when the outbox is used on the same DbContext.
 
-A consumer declares its database boundary explicitly: an EF Core context (PostgreSQL) or an
+A consumer declares its database boundary explicitly: an EF Core context (PostgreSQL, SQL Server) or an
 ADO.NET transaction (SQL Server, MySQL). The boundary owns the transaction around the whole
 handler attempt and inserts the inbox key before dispatch. The database's unique constraint
 coordinates overlapping instances, and a waiting delivery runs if the first one rolls back.
 Native settlement follows the commit.
 
-D36, D51, D58 and D59 record isolation levels, conflict replay and provider specifics. See
+D36, D51, D58, D59 and D103 record isolation levels, conflict replay and provider specifics. See
 [the EF Core inbox](https://relayer.tomlonghurst.dev/docs/reference/ef-core-inbox) and
 [SQL Server consumer boundaries](../website/docs/reference/sqlserver-store.md#atomic-consumer-inbox).
 
@@ -740,7 +740,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.Sagas` / `.EntityFrameworkCore` | Saga state transitions and optional EF Core persistence | `Relayer`; EF package adds PostgreSQL EF inbox/outbox integration |
 | `Relayer.Outbox.EntityFrameworkCore` | Provider-neutral EF Core transaction coordination | `Microsoft.EntityFrameworkCore.Relational` |
 | `Relayer.Outbox.PostgreSql.EntityFrameworkCore` | PostgreSQL EF Core outbox/inbox registrations and native operations | EF coordination and PostgreSQL outbox packages |
-| `Relayer.Outbox.SqlServer.EntityFrameworkCore` | SQL Server EF Core outbox registrations and native operations (D100) | EF coordination and SQL Server outbox packages |
+| `Relayer.Outbox.SqlServer.EntityFrameworkCore` | SQL Server EF Core outbox/inbox registrations and native operations (D100, D103) | EF coordination and SQL Server outbox packages |
 | `Relayer.Outbox.PostgreSql` / `.SqlServer` / `.MySql` | ADO.NET outbox and inbox (`NpgsqlDataSource` supported) | The provider's driver |
 | `Relayer.Outbox.MongoDB` (planned) | MongoDB outbox and inbox | `MongoDB.Driver` |
 | `Relayer.Serialization.Protobuf` / `.MessagePack`, `Relayer.Kafka.Serialization.Avro`, `Relayer.Kafka.SchemaRegistry` | Optional serializers and schema registry integration | The respective library |

@@ -1,8 +1,10 @@
+using System.Data;
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.SqlServer.Infrastructure.Internal;
+using Microsoft.EntityFrameworkCore.Storage;
 using Relayer.Outbox.SqlServer;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
@@ -13,18 +15,17 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
 
     private readonly SqlServerDirectDispatcher? _dispatcher;
     private readonly SqlServerOutboxBatch.CompletedReads? _reads;
-    private readonly string _sequence;
+    private readonly Sql _sql;
 
     internal SqlServerOutboxConfiguration(EntityFrameworkCoreOutboxOptions options, SqlServerDirectDispatcher? dispatcher = null,
-        SqlServerOutboxBatch.CompletedReads? reads = null)
+        SqlServerOutboxBatch.CompletedReads? reads = null, SqlCache? cache = null)
     {
         ValidateOptions(options);
         dispatcher?.ValidateStore(options.Schema, options.TablePrefix);
-        var store = new SqlServerOutboxOptions { Schema = options.Schema, TablePrefix = options.TablePrefix };
         TenantBinding = options.TenantBinding;
         Lanes = options.Lanes;
-        Table = SqlServerOutboxSchema.Table(store);
-        _sequence = SqlServerOutboxSchema.Sequence(store);
+        _sql = cache?.Get(options) ?? new Sql(options);
+        Table = _sql.Table;
         _dispatcher = dispatcher;
         _reads = reads;
     }
@@ -34,6 +35,50 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
         OutboxOptionsValidator.ValidateCommon(options);
         SqlServerOutboxSchema.ValidateIdentifiers(options.Schema, options.TablePrefix);
     }
+
+    // Bound retention even when applications supply a different schema for every tenant.
+    internal sealed class SqlCache
+    {
+        private Sql? _last;
+
+        internal Sql Get(EntityFrameworkCoreOutboxOptions options)
+        {
+            var sql = Volatile.Read(ref _last);
+
+            if (sql is null || sql.Schema != options.Schema || sql.Prefix != options.TablePrefix)
+            {
+                sql = new Sql(options);
+                Volatile.Write(ref _last, sql);
+            }
+
+            return sql;
+        }
+    }
+
+    internal sealed class Sql
+    {
+        internal readonly string? Schema;
+        internal readonly string Prefix;
+        internal readonly string Table;
+        internal readonly string Sequence;
+        internal readonly SqlServerInbox Inbox;
+
+        internal Sql(EntityFrameworkCoreOutboxOptions options)
+        {
+            Schema = options.Schema;
+            Prefix = options.TablePrefix;
+            var store = new SqlServerOutboxOptions { Schema = Schema, TablePrefix = Prefix };
+            Table = SqlServerOutboxSchema.Table(store);
+            Sequence = SqlServerOutboxSchema.Sequence(store);
+            Inbox = new(store);
+        }
+    }
+
+    internal override string RegistrationMethod => nameof(SqlServerEntityFrameworkCoreOutboxExtensions.AddRelayerSqlServerOutbox);
+
+    // SqlClient keeps a pooled connection's last isolation level, so an unspecified level could inherit
+    // another consumer's Serializable or Snapshot. Read Committed is SQL Server's own default.
+    internal override IsolationLevel DefaultIsolationLevel => IsolationLevel.ReadCommitted;
 
     internal override string SchedulingError => "The SQL Server EF Core outbox does not support scheduled sends. Remove DeliverAt, or use SendWithoutOutboxAsync with a transport that schedules natively.";
 
@@ -85,12 +130,31 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
     internal override IOutboxBatch PrepareBatch(IOutboxBatch? current, DbTransaction transaction)
     {
         var batch = current as SqlServerOutboxBatch ?? new(_reads);
-        batch.Prepare((SqlTransaction)transaction, Table, _sequence);
+        batch.Prepare((SqlTransaction)transaction, Table, _sql.Sequence);
         return batch;
     }
 
     internal override void Committed(List<BufferedOutboxMessage> rows, int count)
     {
         _dispatcher?.Committed(rows, count);
+    }
+
+    internal override IExecutionStrategy CreateConflictStrategy(DbContext context)
+    {
+        return new SqlServerConflictExecutionStrategy(context);
+    }
+
+    internal override ValueTask<(bool Inserted, ulong Marker)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
+        DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken)
+    {
+        ValidateTransaction(transaction);
+        return _sql.Inbox.TryInsertAsync(commands, (SqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
+    }
+
+    internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
+        ulong marker, CancellationToken cancellationToken)
+    {
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await _sql.Inbox.IsCommittedAsync((SqlConnection)connection, consumer, id, marker, cancellationToken).ConfigureAwait(false);
     }
 }

@@ -1,0 +1,46 @@
+using System.Data;
+using System.Diagnostics.CodeAnalysis;
+using Microsoft.EntityFrameworkCore;
+using Relayer.Outbox.SqlServer;
+using Relayer.Pipeline;
+
+namespace Relayer.Outbox.EntityFrameworkCore;
+
+/// <summary>Configures a consumer's SQL Server EF Core unit of work.</summary>
+public static class SqlServerEntityFrameworkCoreConsumerExtensions
+{
+    /// <summary>Wraps handling in one SQL Server transaction. Inbox is automatic with AddRelayerSqlServerOutbox, otherwise opt in.</summary>
+    /// <remarks>
+    /// Register first, before other middleware. Handlers save changes but must not commit, roll back or replace this transaction.
+    /// Request retry or dead-letter before returning from handling. Before commit the boundary requests completion
+    /// if no outcome is pending; further settlement requests, including during scope disposal, throw.
+    /// Retrying EF execution strategies, such as EnableRetryOnFailure, replay the complete inner pipeline in a fresh scope per attempt.
+    /// The transaction uses Read Committed unless you pass an isolation level. An explicit isolation level enables up to three
+    /// immediate retries of deadlocks and snapshot update conflicts when no native retry strategy is configured.
+    /// Use a stable consumer identity across replicas and restarts, at most 256 UTF-16 code units with no trailing space.
+    /// Batch consumers are not supported.
+    /// </remarks>
+    [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
+    [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
+    public static ConsumePipelineBuilder SqlServerEntityFrameworkCore<TContext>(this ConsumePipelineBuilder builder,
+        string consumer, bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null,
+        IsolationLevel? isolationLevel = null) where TContext : DbContext
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        SqlServerInbox.ValidateConsumer(consumer);
+        return builder.Use(services => ConsumerComposition.Create<TContext>(services, consumer, inbox,
+            new SqlServerOutboxConfiguration(options ?? new()), options is not null, requireOutbox: false, isolationLevel));
+    }
+
+    /// <summary>Attaches the SQL Server transaction and optional inbox boundary to a fluent consumer declaration. Register first.</summary>
+    [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
+    [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
+    public static IConsumerBuilder SqlServerEntityFrameworkCore<TContext>(this IConsumerBuilder builder,
+        string consumer, bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null,
+        IsolationLevel? isolationLevel = null) where TContext : DbContext
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        SqlServerInbox.ValidateConsumer(consumer);
+        return builder.ConfigurePipeline(pipeline => pipeline.SqlServerEntityFrameworkCore<TContext>(consumer, inbox, options, isolationLevel));
+    }
+}
