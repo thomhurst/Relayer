@@ -47,4 +47,12 @@ public sealed class GooglePubSubConsumerOptions
     {
         FlowControlSettings = new(1, null),
     };
+
+    /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
+    /// <remarks>Opening stops the native subscriber, so the subscription keeps its messages. After the break, one message tests recovery.
+    /// Only failures classified as retryable count. Each returned message can use a delivery attempt of a native dead-letter policy.</remarks>
+    public ConsumerCircuitOptions? CircuitBreaker
+    {
+        get; set;
+    }
 }

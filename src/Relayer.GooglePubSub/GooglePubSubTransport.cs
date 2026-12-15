@@ -103,6 +103,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             var consumer = (ConsumerDefinition<GooglePubSubConsumerOptions>)declaration;
             ArgumentNullException.ThrowIfNull(consumer.Options.Settings);
             ArgumentNullException.ThrowIfNull(consumer.Failure);
+            consumer.Options.CircuitBreaker?.Validate();
             var subscription = GetSubscription(consumer.Source);
 
             if (consumer.BatchSize != 1)
@@ -418,7 +419,31 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
     internal GooglePubSubConsumer CreateConsumer(string source, SubscriberClient.Settings settings)
     {
         var prepared = settings.Clone();
-        return new(() => new SubscriberClientImpl(SubscriptionName.Parse(source), [_options.Subscriber!], prepared, static () => Task.CompletedTask), _tracing, TopicFor(source), this, source);
+        return new(() => Create(prepared), _tracing, TopicFor(source), this, source)
+        {
+            CreateProbe = CreateProbeSettings(prepared) is { } probe ? () => Create(probe) : null,
+            DisposeTimeout = prepared.DisposeTimeout ?? SubscriberClient.DefaultDisposeTimeout,
+        };
+
+        SubscriberClient Create(SubscriberClient.Settings native)
+        {
+            return new SubscriberClientImpl(SubscriptionName.Parse(source), [_options.Subscriber!], native, static () => Task.CompletedTask);
+        }
+    }
+
+    // A probe takes one message, so a failed probe returns only that message. Legacy flow control does not limit
+    // what the service sends. Null when the configured settings already take one message at a time.
+    private static SubscriberClient.Settings? CreateProbeSettings(SubscriberClient.Settings settings)
+    {
+        if (settings is { UseLegacyFlowControl: false, FlowControlSettings.MaxOutstandingElementCount: 1 })
+        {
+            return null;
+        }
+
+        var probe = settings.Clone();
+        probe.FlowControlSettings = new(1, settings.FlowControlSettings?.MaxOutstandingByteCount);
+        probe.UseLegacyFlowControl = false;
+        return probe;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)

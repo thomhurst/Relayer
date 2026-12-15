@@ -4,7 +4,7 @@ using Relayer.Transports;
 
 namespace Relayer.GooglePubSub;
 
-internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, MessageTracing tracing, string topic, IGooglePubSubClients clients, string? subscription = null) : IAsyncDisposable
+internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create, MessageTracing tracing, string topic, IGooglePubSubClients clients, string? subscription = null) : IAsyncDisposable
 {
     private static readonly Task<SubscriberClient.Reply> s_ack = Task.FromResult(SubscriberClient.Reply.Ack);
     private static readonly Task<SubscriberClient.Reply> s_nack = Task.FromResult(SubscriberClient.Reply.Nack);
@@ -30,7 +30,7 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
     {
         lock (_lifecycle)
         {
-            if (_native is not null || _shutdown is { IsCompleted: false })
+            if (_native is not null || _shutdown is { IsCompleted: false } || !Completion.IsCompleted)
             {
                 throw new InvalidOperationException("Pub/Sub subscriber is already running or shutting down.");
             }
@@ -40,25 +40,47 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
                 throw new InvalidOperationException("Recreate the application host after a failed Pub/Sub subscriber.");
             }
 
-            _native = create();
             _shutdown = null;
+            _stopping = false;
 
-            if (ExecutionContext.IsFlowSuppressed())
+            if (_circuit is null)
             {
-                Completion = _native.StartAsync(HandleAsync);
+                Completion = StartSubscriber();
+                return;
             }
-            else
-            {
-                using (ExecutionContext.SuppressFlow())
-                {
-                    Completion = _native.StartAsync(HandleAsync);
-                }
-            }
+
+            _abort = new();
+            // A consumer that stopped while its circuit was open stays paused until the break ends.
+            _subscriberStopped = _circuit.State == 1;
+            Completion = RunCircuitAsync(_subscriberStopped ? Task.CompletedTask : StartSubscriber());
+        }
+    }
+
+    private Task StartSubscriber()
+    {
+        _probing = CreateProbe is not null && _circuit is { State: not 0 };
+        _native = _probing ? CreateProbe!() : create();
+        _subscriberStopped = false;
+        Volatile.Write(ref _rejecting, false);
+
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            return _native.StartAsync(HandleAsync);
+        }
+
+        using (ExecutionContext.SuppressFlow())
+        {
+            return _native.StartAsync(HandleAsync);
         }
     }
 
     private Task<SubscriberClient.Reply> HandleAsync(PubsubMessage message, CancellationToken token)
     {
+        if (Volatile.Read(ref _rejecting))
+        {
+            return s_nack;
+        }
+
         var reply = _replies.Rent();
         var asynchronous = false;
 
@@ -105,6 +127,12 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
     {
         reply.Value = null;
         _replies.Return(reply);
+
+        // Another handler may have opened the circuit without having stopped the subscriber yet. Stop it before this message can return.
+        if (_circuit is { State: 1 })
+        {
+            StopSubscriber(reject: true);
+        }
     }
 
     internal ValueTask SettleContextAsync(MessageContext context)
@@ -161,28 +189,38 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
             return _shutdown;
         }
 
-        if (_native is null)
+        // A paused consumer that was restarted has no subscriber yet.
+        if (_native is null && Completion.IsCompleted)
         {
             return Task.CompletedTask;
         }
 
+        _stopping = true;
         _stopDeadline = stopDeadline.GetValueOrDefault();
         _shutdown = ShutdownAsync(_native, stopDeadline);
         return _shutdown;
     }
 
-    private async Task ShutdownAsync(SubscriberClient native, CancellationToken? stopDeadline)
+    private async Task ShutdownAsync(SubscriberClient? native, CancellationToken? stopDeadline)
     {
         try
         {
+            using var pauseLimit = _circuit is null ? default : LimitPause(stopDeadline);
+
             // The SDK's StopAsync and DisposeAsync both return the subscriber's shutdown completion.
-            if (stopDeadline is { } token)
+            if (native is not null && stopDeadline is { } token)
             {
                 await native.StopAsync(new SubscriberClient.ShutdownOptions { Mode = SubscriberClient.ShutdownMode.WaitForProcessing }, token).ConfigureAwait(false);
             }
-            else
+            else if (native is not null)
             {
                 await native.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (_circuit is not null)
+            {
+                SignalCircuit();
+                await Completion.ConfigureAwait(false);
             }
         }
         catch when (!Completion.IsCompleted)
@@ -220,6 +258,10 @@ internal sealed class GooglePubSubConsumer(Func<SubscriberClient> create, Messag
             (Completion.IsCanceled || Completion.Exception?.InnerExceptions.All(static error => error is OperationCanceledException) == true))
         {
             // The SDK can report a hard stop as a canceled task or as cancellation exceptions from its channels.
+        }
+        finally
+        {
+            _circuit?.Dispose();
         }
     }
 }
