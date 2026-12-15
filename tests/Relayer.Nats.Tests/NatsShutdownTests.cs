@@ -112,6 +112,70 @@ public sealed class NatsShutdownTests
         await Assert.That(transport.Connection).IsNull();
     }
 
+    [Test]
+    public async Task Expired_stop_cancels_the_running_handler_and_allows_disposal()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("shutdown");
+        var subject = TestContext.Current!.Isolation.GetIsolatedName("input");
+        await using var provider = NatsConfigurationTests.Provider(options =>
+        {
+            options.ConnectionOptions = broker.Options();
+            options.Streams.Add(new(stream)
+            {
+                Configuration = new(stream, [subject])
+            });
+            options.Consumers.Add(new(stream, "worker")
+            {
+                Configuration = new("worker")
+                {
+                    FilterSubject = subject
+                }
+            });
+        });
+        var adapter = (NatsNativeTransport)provider.GetRequiredService<ITransport>();
+        await adapter.ApplyTopologyAsync(TopologyMode.Provision, token);
+        var worker = adapter.CreateConsumer(stream, "worker", new()
+        {
+            MaxMsgs = 1,
+            DrainOnCancel = true
+        }, 1);
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.Receive = async (_, processing) =>
+        {
+            entered.TrySetResult(processing);
+            await release.Task.WaitAsync(processing);
+            return Disposition.Complete;
+        };
+        adapter.Consumers.Add(worker);
+
+        try
+        {
+            await adapter.StartAsync(token);
+            await using var native = new NatsConnection(broker.Options());
+            (await new NatsJSContext(native).PublishAsync(subject, new byte[] { 0 }, NatsRawSerializer<byte[]>.Default, cancellationToken: token)).EnsureSuccess();
+            var processing = await entered.Task.WaitAsync(token);
+
+            using var stop = new CancellationTokenSource();
+            var stopping = adapter.StopAsync(stop.Token);
+            await Assert.That(processing.IsCancellationRequested).IsFalse();
+            // Cancel runs the token callbacks on this thread, newest first, so the stop can end before older callbacks run.
+            stop.Cancel();
+            await Assert.That(async () => await stopping.WaitAsync(token)).Throws<OperationCanceledException>();
+            await Assert.That(processing.IsCancellationRequested).IsTrue();
+            // The stop already reported the cancelled work, so disposal must not report it again.
+            await adapter.DisposeAsync();
+        }
+        finally
+        {
+            // Disposal drains the worker without a deadline, so a handler that was not cancelled must still end.
+            release.TrySetResult();
+        }
+    }
+
     [Message("nats.shutdown.input")]
     public sealed record Input(int Value);
 
