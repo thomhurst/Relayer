@@ -17,7 +17,7 @@ public class OutboxCommitPathBenchmarks
     private readonly EntityFrameworkCoreOutbox _outbox = new();
     private readonly PostgreSqlOutboxConfiguration _configuration = new(new());
     private readonly Transaction _transaction = new();
-    private readonly SqlServerBufferedMessage _sql = new();
+    private readonly BufferedOutboxMessage _sql = new();
     private readonly OutboxRecord _record = new(Guid.CreateVersion7(), "events", "order",
         new OutgoingMessage("orders", new byte[256], new KeyValuePair<string, WireString>[] { new("ce_type", new("order")), new("custom", new("abc")) }), DateTimeOffset.UtcNow);
     private DbContextEventData _saving = null!;

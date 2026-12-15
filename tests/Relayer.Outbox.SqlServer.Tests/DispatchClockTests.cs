@@ -106,11 +106,11 @@ public class DispatchClockTests(SqlServerFixture database)
 
     private static async Task DispatchAsync(SqlServerDirectDispatcher worker, params OutboxRecord[] records)
     {
-        var buffers = new List<SqlServerBufferedMessage>(records.Length);
+        var buffers = new List<BufferedOutboxMessage>(records.Length);
 
         foreach (var record in records)
         {
-            var buffer = new SqlServerBufferedMessage();
+            var buffer = new BufferedOutboxMessage();
             buffer.Copy(record, 1, unordered: true);
             buffers.Add(buffer);
         }

@@ -561,9 +561,9 @@ public sealed class OrderedDispatchTests(SqlServerFixture database)
         await Assert.That(transport.Ids.SequenceEqual([Id(1)])).IsTrue();
     }
 
-    private static List<SqlServerBufferedMessage> Rows(Guid id, DateTimeOffset? deliverAt = null, bool unordered = false)
+    private static List<BufferedOutboxMessage> Rows(Guid id, DateTimeOffset? deliverAt = null, bool unordered = false)
     {
-        var row = new SqlServerBufferedMessage();
+        var row = new BufferedOutboxMessage();
         row.Copy(new OutboxRecord(id, "events", "order.placed.v1",
             new("orders", new byte[] { 1 }, orderingKey: new WireString("customer-é"), deliverAt: deliverAt), DateTimeOffset.UtcNow), 1, unordered);
         return [row];

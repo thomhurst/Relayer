@@ -310,11 +310,11 @@ public sealed class SharedDirectDispatchContractTests(SqlServerFixture database)
 
         public override async ValueTask RecoverAsync(OutboxRecord[] records, CancellationToken cancellationToken = default)
         {
-            var rows = new List<SqlServerBufferedMessage>();
+            var rows = new List<BufferedOutboxMessage>();
 
             foreach (var record in records)
             {
-                var row = new SqlServerBufferedMessage();
+                var row = new BufferedOutboxMessage();
                 row.Copy(record, 1, unordered: true);
                 rows.Add(row);
             }

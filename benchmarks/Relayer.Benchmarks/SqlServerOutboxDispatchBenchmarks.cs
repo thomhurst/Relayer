@@ -8,10 +8,10 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class SqlServerOutboxDispatchBenchmarks
 {
-    private readonly List<SqlServerBufferedMessage> _source = [];
+    private readonly List<BufferedOutboxMessage> _source = [];
     private readonly OutboxDispatchBatch _batch = new();
     private readonly OutboxDispatchBatch _notification = new();
-    private readonly List<SqlServerBufferedMessage> _one = [new()];
+    private readonly List<BufferedOutboxMessage> _one = [new()];
     private OutboxRecord[] _records = null!;
 
     [Params(1, 64)]

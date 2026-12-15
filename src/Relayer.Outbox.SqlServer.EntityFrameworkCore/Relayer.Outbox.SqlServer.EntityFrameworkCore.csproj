@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>SQL Server provider for Relayer's EF Core outbox.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <InternalsVisibleTo Include="Relayer.Outbox.SqlServer.Tests" />
+    <ProjectReference Include="../Relayer.Outbox.EntityFrameworkCore/Relayer.Outbox.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.SqlServer/Relayer.Outbox.SqlServer.csproj" />
+  </ItemGroup>
+</Project>

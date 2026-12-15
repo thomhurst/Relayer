@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Data;
 using System.Data.Common;
-using System.Diagnostics;
 using Dapper;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
@@ -587,8 +586,7 @@ public class AdoNetEnlistmentTests(SqlServerFixture fixture)
 
     private sealed class Database(SqlServerFixture fixture) : IAsyncDisposable
     {
-        private readonly string _name = TestContext.Current!.Isolation.GetIsolatedName("ado");
-        private bool _created;
+        private readonly SqlServerTestDatabase _database = new(fixture, "ado");
 
         internal SqlServerOutboxOptions Options
         {
@@ -606,47 +604,17 @@ public class AdoNetEnlistmentTests(SqlServerFixture fixture)
 
         internal string Business => "[" + Options.Schema!.Replace("]", "]]") + "].[" + Options.TablePrefix + "business]";
 
-        internal string ConnectionString => new SqlConnectionStringBuilder(fixture.ConnectionString) { InitialCatalog = _name }.ConnectionString;
+        internal string ConnectionString => _database.ConnectionString;
 
         internal async Task Start()
         {
-            // Bulk copy and concurrent schema creation must not contend in the shared master database.
-            await using (var admin = new SqlConnection(fixture.ConnectionString))
-            {
-                await admin.OpenAsync();
-                await using var create = new SqlCommand($"CREATE DATABASE [{_name.Replace("]", "]]")}]", admin);
-                // Concurrent CREATE DATABASE operations can briefly conflict on SQL Server's
-                // model database (1807). Retry that native provisioning conflict only; tests
-                // and their isolated databases still run concurrently.
-                var provisioning = Stopwatch.StartNew();
-
-                while (true)
-                {
-                    try
-                    {
-                        await create.ExecuteNonQueryAsync();
-                        break;
-                    }
-                    catch (SqlException exception) when (exception.Number == 1807 && provisioning.Elapsed < TimeSpan.FromSeconds(30))
-                    {
-                        await Task.Delay(100);
-                    }
-                }
-
-                _created = true;
-            }
-
-            await using var connection = await Open();
-            await using var command = new SqlCommand(SqlServerOutboxSchema.CreateScript(Options) +
-                $"CREATE TABLE {Business} (id int PRIMARY KEY);", connection);
-            await command.ExecuteNonQueryAsync();
+            await _database.Create();
+            await _database.Execute(SqlServerOutboxSchema.CreateScript(Options) + $"CREATE TABLE {Business} (id int PRIMARY KEY);");
         }
 
-        internal async Task<SqlConnection> Open()
+        internal Task<SqlConnection> Open()
         {
-            var connection = new SqlConnection(ConnectionString);
-            await connection.OpenAsync();
-            return connection;
+            return _database.Open();
         }
 
         internal ServiceProvider Services()
@@ -669,32 +637,14 @@ public class AdoNetEnlistmentTests(SqlServerFixture fixture)
             return Scalar($"SELECT count_big(*) FROM {Table}");
         }
 
-        internal async Task<long> Scalar(string sql)
+        internal Task<long> Scalar(string sql)
         {
-            await using var connection = await Open();
-            await using var command = new SqlCommand(sql, connection);
-            return (long)(await command.ExecuteScalarAsync())!;
+            return _database.Scalar(sql);
         }
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync()
         {
-            if (!_created)
-            {
-                return;
-            }
-
-            using (var pool = new SqlConnection(ConnectionString))
-            {
-                SqlConnection.ClearPool(pool);
-            }
-
-            await using var admin = new SqlConnection(fixture.ConnectionString);
-            await admin.OpenAsync();
-            var identifier = "[" + _name.Replace("]", "]]") + "]";
-            // End remaining server sessions before dropping this test's isolated database.
-            await using var drop = new SqlCommand($"ALTER DATABASE {identifier} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {identifier}", admin);
-            await drop.ExecuteNonQueryAsync();
-            _created = false;
+            return _database.DisposeAsync();
         }
     }
 

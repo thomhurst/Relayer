@@ -1,8 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Options;
 using Npgsql;
 using Relayer.Outbox.PostgreSql;
 
@@ -37,27 +35,19 @@ public static class PostgreSqlOutboxBuilderExtensions
         }
 
         var name = options.DispatchStoreName ?? "default";
-        var writer = new EntityFrameworkCoreOutboxOptions
-        {
-            Schema = options.Schema,
-            TablePrefix = options.TablePrefix,
-            Lanes = options.Lanes,
-            DispatchStoreName = name,
-            LeaseDuration = options.LeaseDuration,
-            MaxDispatchAttempts = options.MaxDispatchAttempts
-        };
+        var writer = OutboxComposition.CreateWriter(options, name);
         var orderedSettings = orderedDispatch ?? new();
         var maintenanceSettings = maintenance ?? new();
         PostgreSqlOrderedDispatchOptions orderedDefaults = new();
         PostgreSqlMaintenanceOptions maintenanceDefaults = new();
-        RejectStoreSetting(orderedSettings.Schema, orderedDefaults.Schema, writer.Schema, nameof(orderedDispatch), nameof(orderedSettings.Schema));
-        RejectStoreSetting(orderedSettings.TablePrefix, orderedDefaults.TablePrefix, writer.TablePrefix, nameof(orderedDispatch), nameof(orderedSettings.TablePrefix));
-        RejectStoreSetting(orderedSettings.Lanes, orderedDefaults.Lanes, writer.Lanes, nameof(orderedDispatch), nameof(orderedSettings.Lanes));
-        RejectStoreSetting(orderedSettings.LeaseDuration, orderedDefaults.LeaseDuration, writer.LeaseDuration, nameof(orderedDispatch), nameof(orderedSettings.LeaseDuration));
-        RejectStoreSetting(orderedSettings.MaxDispatchAttempts, orderedDefaults.MaxDispatchAttempts, writer.MaxDispatchAttempts, nameof(orderedDispatch), nameof(orderedSettings.MaxDispatchAttempts));
-        RejectStoreSetting(maintenanceSettings.Schema, maintenanceDefaults.Schema, writer.Schema, nameof(maintenance), nameof(maintenanceSettings.Schema));
-        RejectStoreSetting(maintenanceSettings.TablePrefix, maintenanceDefaults.TablePrefix, writer.TablePrefix, nameof(maintenance), nameof(maintenanceSettings.TablePrefix));
-        RejectStoreSetting(maintenanceSettings.MaxDispatchAttempts, maintenanceDefaults.MaxDispatchAttempts, writer.MaxDispatchAttempts, nameof(maintenance), nameof(maintenanceSettings.MaxDispatchAttempts));
+        OutboxComposition.RejectStoreSetting(orderedSettings.Schema, orderedDefaults.Schema, writer.Schema, nameof(orderedDispatch), nameof(orderedSettings.Schema));
+        OutboxComposition.RejectStoreSetting(orderedSettings.TablePrefix, orderedDefaults.TablePrefix, writer.TablePrefix, nameof(orderedDispatch), nameof(orderedSettings.TablePrefix));
+        OutboxComposition.RejectStoreSetting(orderedSettings.Lanes, orderedDefaults.Lanes, writer.Lanes, nameof(orderedDispatch), nameof(orderedSettings.Lanes));
+        OutboxComposition.RejectStoreSetting(orderedSettings.LeaseDuration, orderedDefaults.LeaseDuration, writer.LeaseDuration, nameof(orderedDispatch), nameof(orderedSettings.LeaseDuration));
+        OutboxComposition.RejectStoreSetting(orderedSettings.MaxDispatchAttempts, orderedDefaults.MaxDispatchAttempts, writer.MaxDispatchAttempts, nameof(orderedDispatch), nameof(orderedSettings.MaxDispatchAttempts));
+        OutboxComposition.RejectStoreSetting(maintenanceSettings.Schema, maintenanceDefaults.Schema, writer.Schema, nameof(maintenance), nameof(maintenanceSettings.Schema));
+        OutboxComposition.RejectStoreSetting(maintenanceSettings.TablePrefix, maintenanceDefaults.TablePrefix, writer.TablePrefix, nameof(maintenance), nameof(maintenanceSettings.TablePrefix));
+        OutboxComposition.RejectStoreSetting(maintenanceSettings.MaxDispatchAttempts, maintenanceDefaults.MaxDispatchAttempts, writer.MaxDispatchAttempts, nameof(maintenance), nameof(maintenanceSettings.MaxDispatchAttempts));
         var retainSent = maintenanceSettings.RetainSentMessages;
 
         if (orderedSettings.RetainSentMessages != retainSent)
@@ -129,12 +119,7 @@ public static class PostgreSqlOutboxBuilderExtensions
 
         services.AddSingleton(composed);
         services.AddRelayerEntityFrameworkCoreOutbox();
-        // A selected context always uses its own settings. The first composed registration supplies
-        // defaults for capability validation before a context is selected, unless the app configured them.
-        services.TryAddTransient<IOptionsFactory<EntityFrameworkCoreOutboxOptions>>(provider => new WriterOptionsFactory(writer,
-            provider.GetServices<IConfigureOptions<EntityFrameworkCoreOutboxOptions>>(),
-            provider.GetServices<IPostConfigureOptions<EntityFrameworkCoreOutboxOptions>>(),
-            provider.GetServices<IValidateOptions<EntityFrameworkCoreOutboxOptions>>()));
+        OutboxComposition.AddDefaults(services, writer);
         services.AddRelayerPostgreSqlDirectDispatch(name, dataSource, store, directDispatch);
         services.AddRelayerPostgreSqlOrderedDispatch(name, dataSource, ordered);
         services.AddRelayerPostgreSqlMaintenance(name, dataSource, recovery);
@@ -142,37 +127,8 @@ public static class PostgreSqlOutboxBuilderExtensions
         return builder;
     }
 
-    // Store settings belong to the writer options; a worker option may only repeat them.
-    private static void RejectStoreSetting<T>(T value, T unset, T store, string parameter, string property)
-    {
-        if (!EqualityComparer<T>.Default.Equals(value, unset) && !EqualityComparer<T>.Default.Equals(value, store))
-        {
-            throw new ArgumentException($"Set {property} on EntityFrameworkCoreOutboxOptions; it applies to every worker of the store.", parameter);
-        }
-    }
-
     // Store identity for composed registrations; the data source and worker options compare by reference.
     private sealed record ComposedStore(string Name, NpgsqlDataSource DataSource, string? Schema, string TablePrefix,
         int Lanes, TimeSpan LeaseDuration, int MaxDispatchAttempts, PostgreSqlDirectDispatchOptions? DirectDispatch,
         PostgreSqlOrderedDispatchOptions? OrderedDispatch, PostgreSqlMaintenanceOptions? Maintenance);
-
-    private sealed class WriterOptionsFactory(EntityFrameworkCoreOutboxOptions options,
-        IEnumerable<IConfigureOptions<EntityFrameworkCoreOutboxOptions>> setups,
-        IEnumerable<IPostConfigureOptions<EntityFrameworkCoreOutboxOptions>> postConfigures,
-        IEnumerable<IValidateOptions<EntityFrameworkCoreOutboxOptions>> validations)
-        : OptionsFactory<EntityFrameworkCoreOutboxOptions>(setups, postConfigures, validations)
-    {
-        protected override EntityFrameworkCoreOutboxOptions CreateInstance(string name)
-        {
-            return new()
-            {
-                Schema = options.Schema,
-                TablePrefix = options.TablePrefix,
-                Lanes = options.Lanes,
-                DispatchStoreName = options.DispatchStoreName,
-                LeaseDuration = options.LeaseDuration,
-                MaxDispatchAttempts = options.MaxDispatchAttempts
-            };
-        }
-    }
 }

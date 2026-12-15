@@ -7,7 +7,7 @@ Use the outbox to save business changes and outgoing messages in one database tr
 Relayer sends the messages after the transaction commits.
 Compare [what survives a failure](reliability.md) before and after each commit.
 
-This guide uses PostgreSQL, EF Core and Kafka. The [Kafka and EF Core sample](samples.md)
+This guide uses PostgreSQL, EF Core and Kafka. For SQL Server, use the [SQL Server package and registration](../reference/ef-core-outbox.md#sql-server) instead. The [Kafka and EF Core sample](samples.md)
 includes a complete host, DbContext and handler.
 
 ## Configure a store and dispatch

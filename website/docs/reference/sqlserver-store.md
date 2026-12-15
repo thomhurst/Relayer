@@ -9,7 +9,8 @@ See the [database integration support matrix](outbox-stores.md#database-integrat
 `Microsoft.Data.SqlClient` and SQL Server's native connection pooling. It supplies reads, atomic claims,
 renewal, completion, failure persistence, eligible backlog counts and scoped ADO.NET/Dapper transaction
 enlistment, opt-in consumer inbox deduplication, unordered dispatch, leased recovery, poison isolation,
-retention and ordered dispatch with fenced lane leases. **EF Core integration remains planned for SQL Server.**
+retention and ordered dispatch with fenced lane leases. To send through a `DbContext`, add
+`Relayer.Outbox.SqlServer.EntityFrameworkCore`; see [EF Core on SQL Server](ef-core-outbox.md#sql-server).
 PostgreSQL's worker registrations do not accept this provider.
 Registering a durable store alone does not make `ISender` transactional.
 
@@ -174,7 +175,7 @@ Do not commit, roll back, dispose or replace the consumer transaction inside the
 rollback calls are rejected, while premature disposal rolls back and causes handling to fail. Business
 commands must use the borrowed connection, and must not issue SQL transaction-control commands or
 close its native connection. Nested boundaries and ambient transactions are unsupported. This integration
-supports ADO.NET/Dapper only, not SQL Server EF Core, saga persistence or batch consumers. There is no
+supports ADO.NET/Dapper only. It does not support EF Core consumers, saga persistence or batch consumers. There is no
 provider retry strategy or automatic conflict replay: existing failure handling receives native failures.
 The connection string selects one fixed database per pipeline; outbox options select its deployed schema and prefix at composition.
 Changing schema or prefix requires rebuilding the pipeline; a mismatching scope fails before opening its transaction. Native AOT/trimming restrictions above apply to this boundary too.

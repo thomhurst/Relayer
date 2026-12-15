@@ -7,7 +7,7 @@ public class OutboxBufferTests
     [Test]
     public async Task Returning_a_burst_releases_excess_rows_without_clearing_transferred_storage()
     {
-        var source = new List<SqlServerBufferedMessage>();
+        var source = new List<BufferedOutboxMessage>();
 
         for (var i = 0; i < 1025; i++)
         {

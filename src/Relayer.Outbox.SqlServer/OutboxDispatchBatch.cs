@@ -5,9 +5,9 @@ namespace Relayer.Outbox.SqlServer;
 // Ownership moves from the committing scope to the worker. Swap reusable buffers, never borrow a DbContext.
 internal sealed class OutboxDispatchBatch
 {
-    private static readonly Comparison<SqlServerBufferedMessage> s_comparison = Compare;
+    private static readonly Comparison<BufferedOutboxMessage> s_comparison = Compare;
 
-    internal List<SqlServerBufferedMessage> Rows
+    internal List<BufferedOutboxMessage> Rows
     {
         get;
     } = [];
@@ -17,12 +17,12 @@ internal sealed class OutboxDispatchBatch
         get; private set;
     }
 
-    internal static bool Eligible(SqlServerBufferedMessage row)
+    internal static bool Eligible(BufferedOutboxMessage row)
     {
         return row.Lane is null;
     }
 
-    internal void Take(List<SqlServerBufferedMessage> source, int count)
+    internal void Take(List<BufferedOutboxMessage> source, int count)
     {
         for (var i = 0; i < count; i++)
         {
@@ -33,7 +33,7 @@ internal sealed class OutboxDispatchBatch
         }
     }
 
-    internal void TakeRow(List<SqlServerBufferedMessage> source, int index)
+    internal void TakeRow(List<BufferedOutboxMessage> source, int index)
     {
         if (Count == Rows.Count)
         {
@@ -81,7 +81,7 @@ internal sealed class OutboxDispatchBatch
         Count = 0;
     }
 
-    private static int Compare(SqlServerBufferedMessage x, SqlServerBufferedMessage y)
+    private static int Compare(BufferedOutboxMessage x, BufferedOutboxMessage y)
     {
         var transport = StringComparer.Ordinal.Compare(x.Transport, y.Transport);
         return transport != 0 ? transport : StringComparer.Ordinal.Compare(x.Destination, y.Destination);

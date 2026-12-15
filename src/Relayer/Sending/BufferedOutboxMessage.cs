@@ -95,7 +95,8 @@ internal sealed class BufferedOutboxMessage
         ArgumentException.ThrowIfNullOrWhiteSpace(record.Message.Destination);
     }
 
-    internal void Copy(OutboxRecord record, int lanes)
+    // Recovery of unordered rows ignores any stored key, so those rows never claim a lane.
+    internal void Copy(OutboxRecord record, int lanes, bool unordered = false)
     {
         var message = record.Message;
         _buffer.Clear();
@@ -112,14 +113,16 @@ internal sealed class BufferedOutboxMessage
         DurableOutboxHeaderCodec.Write(_buffer, message.Headers.Span);
         var headerEnd = _buffer.WrittenCount;
 
-        if (message.OrderingKey is { } key)
+        var orderingValue = unordered ? null : message.OrderingKey;
+
+        if (orderingValue is { } key)
         {
             WriteValue(key);
         }
         // Take slices only after growth has finished: ArrayBufferWriter can replace its backing array.
         Body = _buffer.WrittenMemory[..bodyLength];
         Headers = _buffer.WrittenMemory[bodyLength..headerEnd];
-        OrderingKey = message.OrderingKey is null ? (ReadOnlyMemory<byte>?)null : _buffer.WrittenMemory[headerEnd..];
+        OrderingKey = orderingValue is null ? (ReadOnlyMemory<byte>?)null : _buffer.WrittenMemory[headerEnd..];
         Lane = null;
 
         if (OrderingKey is { } orderingKey)

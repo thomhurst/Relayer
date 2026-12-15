@@ -168,7 +168,7 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
             var direct = services.GetRequiredKeyedService<SqlServerDirectDispatcher>("poison");
             var records = new OutboxRecord[1];
             await Assert.That(await data.Store().ReadPendingAsync(new(null, DateTimeOffset.UtcNow), records, default)).IsEqualTo(1);
-            var buffer = new SqlServerBufferedMessage();
+            var buffer = new BufferedOutboxMessage();
             buffer.Copy(records[0], 1, unordered: true);
             direct.Committed([buffer], 1);
             await direct.StartAsync(default);
@@ -328,7 +328,7 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
             {
                 Message = new(record.Message.Destination, record.Message.Body, record.Message.Headers)
             };
-            var buffer = new SqlServerBufferedMessage();
+            var buffer = new BufferedOutboxMessage();
             buffer.Copy(record, 1, unordered: true);
             direct.Committed([buffer], 1);
         }
