@@ -222,7 +222,7 @@ public class BuilderTests
             {
                 b.Options.Validate(_ => false, "server required");
                 b.Send<OrderPlaced>("");
-                b.Consume("", c => c.Concurrency(0).Batch(0, TimeSpan.Zero));
+                b.Consume("", c => c.Concurrency(0).Batch(0, TimeSpan.FromMilliseconds(-1)));
             });
             relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", b =>
             {

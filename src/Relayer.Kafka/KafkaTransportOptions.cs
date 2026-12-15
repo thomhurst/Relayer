@@ -45,7 +45,7 @@ public sealed class KafkaTransportOptions
         get; set;
     }
 
-    /// <summary>Customises each Dekaf consumer builder. Keep raw byte deserializers; Relayer disables automatic commits and offset storage afterward.</summary>
+    /// <summary>Customises each Dekaf consumer builder. Keep raw byte deserializers; Relayer disables automatic commits, offset storage and end-of-partition markers afterward.</summary>
     /// <remarks>Hosted consumption and dead-letter redrive replace any subscription set by this callback with their declared source.</remarks>
     public Action<ConsumerBuilder<byte[], byte[]>>? ConfigureConsumer
     {

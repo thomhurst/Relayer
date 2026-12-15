@@ -19,6 +19,8 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     private IKafkaConsumer<byte[], byte[]> _native;
     private bool _ran;
     private readonly PartitionRecordProcessor<byte[], byte[]> _process;
+    private readonly PartitionBatchProcessor<byte[], byte[]> _processBatch;
+    private readonly SlotPool<BatchBuffer>? _batches;
     private readonly PartitionedProcessingOptions _options;
     private readonly PartitionedProcessingControl _control = new();
     private readonly PartitionedProcessingMonitor? _monitor;
@@ -38,11 +40,19 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 
     internal PartitionRecordProcessor<byte[], byte[]> Processor => _process;
 
+    internal PartitionBatchProcessor<byte[], byte[]> BatchProcessor => _processBatch;
+
     // Set before the first start. The pipeline behind it is composed from Endpoint.
     internal Func<KafkaDelivery, CancellationToken, ValueTask<Disposition>> Receive
     {
         get; set;
     } = null!;
+
+    // Set instead of Receive for a batch handler. Each native batch becomes one call.
+    internal Func<ReadOnlyMemory<KafkaDelivery>, Memory<Disposition>, CancellationToken, ValueTask>? ReceiveBatch
+    {
+        get; set;
+    }
 
     internal MessagingEndpoint Endpoint
     {
@@ -66,7 +76,8 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     // Each start runs a new native consumer: a stopped run discards records it fetched but did not process, so
     // only a fresh member resumes at the committed offset without skipping them.
     internal KafkaConsumer(Func<IKafkaConsumer<byte[], byte[]>> create,
-        MessageTracing tracing, string topic, string? group, PartitionedProcessingOptions options, int concurrency, KafkaWorkerHealth? health = null)
+        MessageTracing tracing, string topic, string? group, PartitionedProcessingOptions options, int concurrency, KafkaWorkerHealth? health = null,
+        int batchSize = 1)
     {
         _create = create;
         _native = create();
@@ -80,10 +91,23 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         };
         WorkerHealth = health;
         _process = ProcessAsync;
+        _processBatch = ProcessBatchAsync;
+
+        if (batchSize > 1)
+        {
+            // Dekaf runs at most this many handlers at once, so a buffer is always available.
+            _batches = new(concurrency, concurrency);
+
+            for (var i = 0; i < concurrency; i++)
+            {
+                _batches.TryReturn(new(batchSize));
+            }
+        }
+
         _monitor = health is null ? null : new PartitionedProcessingMonitor();
         _concurrency = concurrency;
         _options = _runOptions = KafkaProcessing.Compose(options, concurrency, _control, _monitor,
-            new KafkaCommitObserver(new(tracing, Endpoint, MessagingOperation.Settle, "commit")));
+            new KafkaCommitObserver(new(tracing, Endpoint, MessagingOperation.Settle, "commit")), batchSize);
     }
 
     // Exactly-once: each run gets its own transactional producer, which Dekaf's runtime uses to commit the consumed
@@ -151,7 +175,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
                 transactional = _createTransactional();
                 await transactional.Producer.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 await transactional.Producer.InitTransactionsAsync(cancellationToken).ConfigureAwait(false);
-                _runOptions = KafkaProcessing.Compose(_options, _concurrency, _control, _monitor, _options.CommitObserver!,
+                _runOptions = KafkaProcessing.Compose(_options, _concurrency, _control, _monitor, _options.CommitObserver!, _options.MaxHandlerBatchSize,
                     PartitionedTransactionalProducer.Create(transactional.Producer), _transactionalSends!.OnTransactionCompleted);
                 _transactionalSends.Run = transactional;
             }
@@ -199,7 +223,9 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 
         try
         {
-            await native.RunPartitionedAsync(_process, _runOptions, _stop.Token).ConfigureAwait(false);
+            await (ReceiveBatch is null
+                ? native.RunPartitionedAsync(_process, _runOptions, _stop.Token)
+                : native.RunPartitionedBatchesAsync(_processBatch, _runOptions, _stop.Token)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested)
         {
@@ -240,11 +266,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     internal ValueTask ProcessAsync(PartitionRecordProcessorContext<byte[], byte[]> context,
         ConsumeResult<byte[], byte[]> record, CancellationToken cancellationToken)
     {
-        int partition = record.Partition;
-        string partitionId = (uint)partition < (uint)s_commonPartitions.Length
-            ? s_commonPartitions[partition]
-            : _partitions.GetOrAdd(partition, s_partitionText);
-        var delivery = new KafkaDelivery(record, partitionId);
+        var delivery = new KafkaDelivery(record, GetPartitionId(record.Partition));
 
         if (_circuit is not null)
         {
@@ -260,6 +282,54 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 
         EnsureComplete(pending.GetAwaiter().GetResult());
         return default;
+    }
+
+    private string GetPartitionId(int partition)
+    {
+        return (uint)partition < (uint)s_commonPartitions.Length
+            ? s_commonPartitions[partition]
+            : _partitions.GetOrAdd(partition, s_partitionText);
+    }
+
+    // Dekaf marks every record in the batch processed when this returns, so each one needs a durable outcome first.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ProcessBatchAsync(PartitionBatchProcessorContext<byte[], byte[]> context,
+        IReadOnlyList<ConsumeResult<byte[], byte[]>> records, CancellationToken cancellationToken)
+    {
+        var count = records.Count;
+        var batch = _batches!.TryRent() ?? new(_options.MaxHandlerBatchSize);
+
+        try
+        {
+            // A native batch never spans partitions.
+            var partitionId = GetPartitionId(records[0].Partition);
+
+            for (var i = 0; i < count; i++)
+            {
+                batch.Deliveries[i] = new(records[i], partitionId);
+            }
+
+            await ReceiveBatch!(batch.Deliveries.AsMemory(0, count), batch.Dispositions.AsMemory(0, count), cancellationToken)
+                .ConfigureAwait(false);
+
+            for (var i = 0; i < count; i++)
+            {
+                EnsureComplete(batch.Dispositions[i]);
+            }
+        }
+        finally
+        {
+            Array.Clear(batch.Deliveries, 0, count);
+            Array.Clear(batch.Dispositions, 0, count);
+            _batches.TryReturn(batch);
+        }
+    }
+
+    private sealed class BatchBuffer(int size)
+    {
+        internal readonly KafkaDelivery[] Deliveries = new KafkaDelivery[size];
+        internal readonly Disposition[] Dispositions = new Disposition[size];
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -396,23 +466,29 @@ internal sealed class KafkaCommitObserver(MessageOperationTracing commit) : IOff
 
 internal static class KafkaProcessing
 {
+    private static readonly int s_defaultBuffer = new PartitionedProcessingOptions().MaxBufferedRecordsPerPartition;
+
     internal static bool IsExactlyOnce(KafkaConsumerOptions options)
     {
         return options.Processing?.CommitPolicy == PartitionCommitPolicy.CommitCompletedInTransaction;
     }
 
     // Relayer's defaults when the declaration supplies no native options.
-    internal static PartitionedProcessingOptions Defaults(int concurrency)
+    internal static PartitionedProcessingOptions Defaults(int concurrency, int batchSize = 1)
     {
         return new()
         {
             Ordering = PartitionedProcessingOrder.Key,
             MaxConcurrentHandlersPerPartition = concurrency,
+            // Dekaf divides this buffer between the partition's handlers, which also caps each batch.
+            MaxBufferedRecordsPerPartition = batchSize == 1
+                ? s_defaultBuffer
+                : (int)Math.Clamp((long)batchSize * concurrency, s_defaultBuffer, int.MaxValue),
             CommitPolicy = PartitionCommitPolicy.CommitCompletedPeriodically,
         };
     }
 
-    internal static void Validate(string source, PartitionedProcessingOptions options, int concurrency)
+    internal static void Validate(string source, PartitionedProcessingOptions options, int concurrency, int batchSize)
     {
         if (options.MaxConcurrentHandlers is { } handlers && handlers != concurrency)
         {
@@ -434,9 +510,26 @@ internal static class KafkaProcessing
             throw Invalid("leave Processing.Monitor, Control, CommitObserver and TransactionalProducer unset. Relayer supplies them for health, replay, commit telemetry and exactly-once sends.");
         }
 
-        if (options.MaxHandlerBatchSize != 1)
+        if (options.MaxHandlerBatchSize != 1 && options.MaxHandlerBatchSize != batchSize)
         {
-            throw Invalid("Processing.MaxHandlerBatchSize must be 1. Kafka batch handlers are not implemented yet.");
+            throw Invalid($"Processing.MaxHandlerBatchSize ({options.MaxHandlerBatchSize}) must be unset or equal the Batch size ({batchSize}); Batch(maxSize, TimeSpan.Zero) sets the native limit.");
+        }
+
+        if (batchSize > 1)
+        {
+            // Dekaf would otherwise lower the batch size without an error.
+            var handlersPerPartition = options.Ordering == PartitionedProcessingOrder.Key ? options.MaxConcurrentHandlersPerPartition : 1;
+            var required = (long)batchSize * handlersPerPartition;
+
+            if (options.MaxBufferedRecordsPerPartition < required)
+            {
+                throw Invalid($"Processing.MaxBufferedRecordsPerPartition ({options.MaxBufferedRecordsPerPartition}) is too small for batches of {batchSize}. Set it to at least {required}, the batch size multiplied by the handlers per partition ({handlersPerPartition}).");
+            }
+
+            if (options.MaxBufferedRecords < batchSize)
+            {
+                throw Invalid($"Processing.MaxBufferedRecords ({options.MaxBufferedRecords}) must be unset or at least the batch size ({batchSize}).");
+            }
         }
 
         InvalidOperationException Invalid(string reason)
@@ -447,7 +540,7 @@ internal static class KafkaProcessing
 
     // PartitionedProcessingOptions is init-only, so pass every native setting through on a new instance.
     internal static PartitionedProcessingOptions Compose(PartitionedProcessingOptions options, int concurrency,
-        PartitionedProcessingControl control, PartitionedProcessingMonitor? monitor, IOffsetCommitObserver observer,
+        PartitionedProcessingControl control, PartitionedProcessingMonitor? monitor, IOffsetCommitObserver observer, int batchSize = 1,
         PartitionedTransactionalProducer? transactionalProducer = null, Action<PartitionedTransactionOutcome>? onTransactionCompleted = null)
     {
         return new()
@@ -457,7 +550,7 @@ internal static class KafkaProcessing
             MaxConcurrentHandlersPerPartition = options.MaxConcurrentHandlersPerPartition,
             MaxConcurrentHandlers = concurrency,
             MaxBufferedRecords = options.MaxBufferedRecords,
-            MaxHandlerBatchSize = options.MaxHandlerBatchSize,
+            MaxHandlerBatchSize = batchSize,
             BackpressureMode = options.BackpressureMode,
             StopPolicy = options.StopPolicy,
             StopTimeout = options.StopTimeout,

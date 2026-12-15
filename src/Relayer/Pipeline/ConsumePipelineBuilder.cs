@@ -64,7 +64,12 @@ public sealed class ConsumePipelineBuilder
 
         if (_dispatch.Count != 0 || _tombstones.Count != 0 || _middleware.Count != 0)
         {
-            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware.");
+            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware. Remove the consumer and global middleware, including database inboxes, or use IHandler<TMessage>.");
+        }
+
+        if (descriptor.MessageType.IsAssignableTo(typeof(ITombstone)))
+        {
+            throw new InvalidOperationException($"'{descriptor.HandlerType}' cannot handle tombstones in batches. Use IHandler<Tombstone<T>> on a consumer without Batch.");
         }
 
         if (!_messages.IsFrozen || !_messages.TryGetMessageType(descriptor.MessageType, out var identity))
@@ -75,7 +80,7 @@ public sealed class ConsumePipelineBuilder
         ArgumentOutOfRangeException.ThrowIfLessThan(consumer.BatchSize, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(consumer.Concurrency, 1);
 
-        if (consumer.BatchWait <= TimeSpan.Zero)
+        if (consumer.BatchWait < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(consumer));
         }

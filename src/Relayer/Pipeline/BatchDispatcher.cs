@@ -55,6 +55,12 @@ internal sealed class BatchDispatcher<TMessage> : BatchDispatcher
 
                 try
                 {
+                    if (context.IsTombstone)
+                    {
+                        // Some serializers read an absent body as a default message.
+                        throw ConsumePipeline.MissingValue(context);
+                    }
+
                     var message = _upcastReaders is { } readers && readers.TryGetValue(context.MessageType, out var reader)
                         ? reader.Read(context) : _reader.Read(context);
                     state.Items[state.Count] = new(message, context, state, state.Generation, i);

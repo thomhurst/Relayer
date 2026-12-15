@@ -146,9 +146,9 @@ internal sealed class RelayerConfigurationValidator(RelayerConfiguration configu
                     failures.Add($"{location}: batch size must be at least 1.");
                 }
 
-                if (consumer.BatchWait <= TimeSpan.Zero)
+                if (consumer.BatchWait < TimeSpan.Zero)
                 {
-                    failures.Add($"{location}: batch wait must be positive.");
+                    failures.Add($"{location}: batch wait must not be negative.");
                 }
             }
         }

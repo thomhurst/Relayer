@@ -246,8 +246,14 @@ public class JsonSerializerTests
 
         foreach (var json in new[] { "", "{", "{} {}", "null" })
         {
-            var source = new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json));
+            var body = Encoding.UTF8.GetBytes(json);
+            var source = new ReadOnlySequence<byte>(body);
             await Assert.That(() => serializer.Deserialize<JsonOrder>(source)).Throws<JsonException>();
+
+            var first = new Segment(body.AsMemory(0, body.Length / 2));
+            var last = first.Append(body.AsMemory(body.Length / 2));
+            var segmented = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+            await Assert.That(() => serializer.Deserialize<JsonOrder>(segmented)).Throws<JsonException>();
         }
     }
 
