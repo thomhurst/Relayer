@@ -8,13 +8,6 @@ namespace Relayer.GooglePubSub;
 // after the break. The core policy decides when.
 internal sealed partial class GooglePubSubConsumer
 {
-    // Running handlers finish, as they do while the consumer runs. The client limits a stop to this time; its default can
-    // cancel handlers at once when MaxTotalAckExtension is short.
-    private static readonly SubscriberClient.ShutdownOptions s_pause = new()
-    {
-        Mode = SubscriberClient.ShutdownMode.WaitForProcessing,
-        Timeout = TimeSpan.FromMilliseconds(int.MaxValue),
-    };
     private ConsumerCircuit? _circuit;
     private EndpointTelemetry? _circuitTelemetry;
     private TaskCompletionSource _circuitChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -91,7 +84,7 @@ internal sealed partial class GooglePubSubConsumer
 
             _subscriberStopped = true;
             // The returned task is the subscriber's completion, which RunCircuitAsync awaits.
-            _ = _native!.StopAsync(s_pause, _abort.Token);
+            _ = _native!.StopAsync(s_drain, _abort.Token);
         }
     }
 
@@ -148,7 +141,7 @@ internal sealed partial class GooglePubSubConsumer
         }
         else
         {
-            _abort.CancelAfter(DisposeTimeout < s_pause.Timeout ? DisposeTimeout : s_pause.Timeout.GetValueOrDefault());
+            _abort.CancelAfter(DisposeTimeout < s_drain.Timeout ? DisposeTimeout : s_drain.Timeout.GetValueOrDefault());
         }
 
         return default;

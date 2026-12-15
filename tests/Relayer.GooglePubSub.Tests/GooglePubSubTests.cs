@@ -173,16 +173,23 @@ public class GooglePubSubTests
     }
 
     [Test]
-    public async Task Shutdown_drains_inflight_processing_before_native_acknowledgement()
+    [Arguments(null)]
+    [Arguments(25)]
+    public async Task Shutdown_drains_inflight_processing_before_native_acknowledgement(int? maxTotalAckExtensionSeconds)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = deadline.Token;
         using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
-        await using var fixture = await PubSubFixture.CreateAsync(tracing, token);
+        await using var lease = await PubSubFixture.CreateAsync(tracing, token);
+        var fixture = (PubSubFixture)lease;
+        // The client's default stop timeout is this limit. At 30 seconds or less it would cancel running handlers at once.
+        fixture.MaxTotalAckExtension = maxTotalAckExtensionSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null;
+        var handlerToken = CancellationToken.None;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.RegisterConsumer(async (incoming, cancellation) =>
         {
+            handlerToken = cancellation;
             entered.TrySetResult();
             await release.Task.WaitAsync(cancellation);
 
@@ -200,9 +207,11 @@ public class GooglePubSubTests
             await fixture.Transport.SendAsync(new(fixture.Destination, "durable"u8.ToArray()), token);
             await entered.Task.WaitAsync(token);
             var stopping = fixture.Transport.StopAsync(token);
+            await Assert.That(handlerToken.IsCancellationRequested).IsFalse();
             await Assert.That(stopping.IsCompleted).IsFalse();
             release.TrySetResult();
             await stopping;
+            fixture.AssertAcknowledgements(1);
         }
         finally
         {

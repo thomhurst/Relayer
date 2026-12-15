@@ -98,6 +98,11 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
         get;
     } = TopicName.FromProjectTopic("relayer-test", "conformance-" + Guid.NewGuid().ToString("N")).ToString();
 
+    internal TimeSpan? MaxTotalAckExtension
+    {
+        get; set;
+    }
+
     internal string Subscription => Destination.Replace("/topics/", "/subscriptions/", StringComparison.Ordinal);
 
     public ITransport Transport => Adapter;
@@ -221,7 +226,7 @@ internal sealed class PubSubFixture : ITransportConformanceFixture<GooglePubSubD
     public void RegisterConsumer(Func<GooglePubSubDelivery, CancellationToken, ValueTask<Disposition>> receive)
     {
         _receive = receive;
-        var settings = WithNativeLogger(new SubscriberClient.Settings { FlowControlSettings = new(32, null) }, _logs.CreateLogger("PubSub.Subscriber"));
+        var settings = WithNativeLogger(new SubscriberClient.Settings { FlowControlSettings = new(32, null), MaxTotalAckExtension = MaxTotalAckExtension }, _logs.CreateLogger("PubSub.Subscriber"));
         _worker = new(() => new ObservedSubscriberClient(
             new SubscriberClientImpl(SubscriptionName.Parse(Subscription), [_subscriber], settings.Clone(), static () => Task.CompletedTask), _native),
             _tracing, Destination, Adapter, Subscription);
