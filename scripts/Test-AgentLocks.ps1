@@ -150,6 +150,21 @@ try {
     Assert-ExitZero -Result (Invoke-AgentLocks $worktreeB @('release', '-LockName', $explicitLock)) -Operation 'explicit release override'
     Assert-Status $repo @('status', '-LockName', $explicitLock) 'FREE' 'explicit lock released'
 
+    # A held-only renewal extends this owner's lock, but a lock that lapsed stays free.
+    $explicitKey = "relayer:agent-lock:$explicitLock"
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('acquire', '-LockName', $explicitLock)) -Operation 'acquire for held-only renewal'
+    docker exec relayer-agent-locks-redis redis-cli EXPIRE $explicitKey 600 | Out-Null
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('renew', '-LockName', $explicitLock, '-HeldOnly')) -Operation 'held-only renewal'
+    $ttl = [int](docker exec relayer-agent-locks-redis redis-cli TTL $explicitKey)
+    if ($ttl -le 600) { throw "held-only renewal left a TTL of $ttl s" }
+    docker exec relayer-agent-locks-redis redis-cli DEL $explicitKey | Out-Null
+    $lapsed = Invoke-AgentLocks $repo @('renew', '-LockName', $explicitLock, '-HeldOnly')
+    if ($lapsed.ExitCode -ne 4) { throw "held-only renewal of a free lock exited $($lapsed.ExitCode): $($lapsed.Output)" }
+    Assert-Status $repo @('status', '-LockName', $explicitLock) 'FREE' 'held-only renewal leaves a lapsed lock free'
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('renew', '-LockName', $explicitLock)) -Operation 'take back a lapsed lock'
+    Assert-Status $repo @('status', '-LockName', $explicitLock) 'HELD-BY-ME' 'plain renewal takes a lapsed lock back'
+    Assert-ExitZero -Result (Invoke-AgentLocks $repo @('release', '-LockName', $explicitLock)) -Operation 'release after renewal checks'
+
     # Deferral records: ping needs no lock name, and a batch lookup lists only recorded items.
     Assert-ExitZero -Result (Invoke-AgentLocks $repo @('ping')) -Operation 'ping'
     $deferA = "pr-agentlocks-defer-a-$suffix"

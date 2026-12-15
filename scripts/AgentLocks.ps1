@@ -8,9 +8,9 @@
 #
 # The lock is a machine-level mutex that AUTO-EXPIRES after TTL (see $lockTtlSeconds,
 # 2h). Agents do NOT heartbeat it periodically — they just `release` when done, or let
-# it expire if they die. The cross-process claim that outlives the lock is GitHub's
-# in-progress label / open PR, so a lock expiring under a slow-but-live agent is
-# backstopped there; `renew` exists only for the rare unit that runs past the TTL.
+# it expire if they die. Start-IssuePrLoop.ps1 renews the lock it assigned while its agent
+# runs. An agent calls `renew` itself only for a lock it acquired (or without the driver)
+# in the rare unit that runs past the TTL.
 #
 # The acquiring agent's token is cached under a stable owner-identity namespace, then
 # keyed by lock name, so renew/release do NOT need the token passed back. Owner identity
@@ -28,12 +28,13 @@
 #              exit 0                    -> released; reports checkout removal/preservation
 #              stderr = "STALE", exit 5  -> token mismatch/expired; do NOT delete or
 #                                           overwrite; just skip
-#   renew    -LockName pr-1234 [-Worktree <path>]   (OPTIONAL — NOT periodic)
+#   renew    -LockName pr-1234 [-Worktree <path>] [-HeldOnly]   (OPTIONAL — NOT periodic)
 #              exit 0 (silent)           -> TTL re-armed. Call only for a unit that may
 #                                           run past the TTL, or once with -Worktree to
 #                                           write the auto-derive marker.
 #              stderr = "LOST", exit 4   -> another owner holds it; abandon the item
-#                                           (a FREE lock is taken back with the cached token)
+#                                           (a FREE lock is taken back with the cached token,
+#                                           unless -HeldOnly, which reports it as LOST)
 #   status   [-LockName pr-1234]
 #              stdout = HELD-BY-ME | HELD | FREE, exit 0
 #   ping                                  (no lock name or owner needed)
@@ -82,6 +83,8 @@ param(
     [string]$LockName = '',
     [string]$Worktree = '',
     [string]$OwnerId = '',
+    # `renew` only: extend a lock this owner still holds, but never take back a FREE one.
+    [switch]$HeldOnly,
     [string]$Fingerprint = '',
     # Retain a 90-day triage audit for one extra day to preserve its backoff count.
     [ValidateRange(60, 7862400)]
@@ -293,8 +296,10 @@ switch ($Verb) {
         # Re-arm TTL on lock + meta only if we still own the token. A free lock means Redis
         # lost the key (a restart, or a unit that ran past the TTL) and no one else took
         # the item, so take it back with the same token. Another owner's lock is LOST.
-        $script = "local held = redis.call('GET', KEYS[1]); if held == ARGV[1] or (not held and redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2])) then local meta = cjson.decode(ARGV[3]); local previous = redis.call('GET', KEYS[2]); if meta.worktree == '' and previous then meta.worktree = cjson.decode(previous).worktree; end; redis.call('EXPIRE', KEYS[1], ARGV[2]); redis.call('SET', KEYS[2], cjson.encode(meta), 'EX', ARGV[2]); return 1; else return 0; end"
-        if ((Redis EVAL $script 2 $lockKey $metaKey $token $lockTtlSeconds (New-Meta $token)) -ne '1') {
+        # A renewal that runs beside the agent passes -HeldOnly: the agent can release the
+        # lock after the token was read, and taking it back would hold it for nobody.
+        $script = "local held = redis.call('GET', KEYS[1]); if held == ARGV[1] or (not held and ARGV[4] == 'take-back' and redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2])) then local meta = cjson.decode(ARGV[3]); local previous = redis.call('GET', KEYS[2]); if meta.worktree == '' and previous then meta.worktree = cjson.decode(previous).worktree; end; redis.call('EXPIRE', KEYS[1], ARGV[2]); redis.call('SET', KEYS[2], cjson.encode(meta), 'EX', ARGV[2]); return 1; else return 0; end"
+        if ((Redis EVAL $script 2 $lockKey $metaKey $token $lockTtlSeconds (New-Meta $token) ($HeldOnly ? 'held-only' : 'take-back')) -ne '1') {
             Die 4 'LOST'
         }
         if ($Worktree) { Set-WorktreeLockMarker $Worktree }

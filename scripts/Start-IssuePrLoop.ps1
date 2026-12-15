@@ -23,7 +23,8 @@
 #      stranded branches, and stale claims still run. An item that a deferral named as its
 #      blocker goes first, so the next unit works the blocker instead of the blocked item.
 #   4. Acquires the item's Redis lock, moving on to the next candidate when another
-#      worker holds it.
+#      worker holds it. Renews the lock while the agent runs, so a unit longer than the
+#      lock lifetime keeps its item; the lock expires normally when this script dies.
 #   5. Starts the agent on that one item, with lower reasoning effort for PRs that
 #      look ready to merge. When nothing is actionable, or every -TriageEvery units,
 #      it starts a triage unit instead: the agent audits a batch of open issues and
@@ -293,6 +294,23 @@ function Invoke-Locks([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
         return Receive-Job $job
     }
     finally { Remove-Job $job -Force }
+}
+
+# Keeps the assigned lock from expiring while its agent runs. The job lives in this process,
+# so a dead driver stops renewing and the lock expires within its normal lifetime. The
+# interval leaves several attempts within that lifetime when Docker is briefly unavailable.
+function Start-LockRenewal([string]$LockName, [double]$IntervalSeconds = 1200) {
+    Start-ThreadJob -StreamingHost $Host -ScriptBlock {
+        param($Script, $Name, $Owner, $Interval)
+        while ($true) {
+            Start-Sleep -Seconds $Interval
+            $out = @(& pwsh -NoProfile -File $Script renew -LockName $Name -OwnerId $Owner -HeldOnly 2>&1) -join ' '
+            # The agent may release its lock before it exits, which drops the cached token.
+            if ($LASTEXITCODE -ne 0 -and $out -notlike 'no cached token*') {
+                Write-Host "issue-pr-loop: could not renew lock ${Name} (exit $LASTEXITCODE): $out"
+            }
+        }
+    } -ArgumentList $agentLocks, $LockName, ([Environment]::GetEnvironmentVariable($ownerVariable)), $IntervalSeconds
 }
 
 function Get-Hash([string]$Text) {
@@ -1359,7 +1377,9 @@ while (-not (Test-StopRequested $stopFile $startedUtc)) {
         Write-Host "issue-pr-loop: unit $units ($runId) $($item.Label)$(if ($effort) { " effort=$effort" })"
         $script:auditCount = 0
         $started = Get-Date
-        $run = Invoke-Agent (Get-Prompt $item) $effort $log
+        $renewal = Start-LockRenewal $item.LockName
+        try { $run = Invoke-Agent (Get-Prompt $item) $effort $log }
+        finally { Remove-Job $renewal -Force }
         $agentSeconds = ((Get-Date) - $started).TotalSeconds
         $exitCode = $run.ExitCode
         $result = [regex]::Matches([string]$run.Text, '(?m)^\s*RESULT:\s*(.+)$') |
