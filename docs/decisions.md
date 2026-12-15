@@ -1641,16 +1641,30 @@ no inbox buffers are allocated on the enqueue-only path. See the
 EF consumer is specific to Npgsql and cannot enlist SQL Server business writes. SqlClient 7.1.1's
 [SqlTransaction](https://github.com/dotnet/SqlClient/blob/v7.1.1/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/SqlTransaction.cs)
 already owns native commit, rollback and disposal, and D47 wraps it for ADO.NET/Dapper enlistment.
-SQL Server primary keys and `UPDLOCK, HOLDLOCK` supply uniqueness and serializable key-range locking.
-No distributed lock, duplicate exception loop, pool or retry engine is needed.
+The inbox primary key supplies uniqueness, and its row lock makes a concurrent duplicate wait.
+No distributed lock, pool or retry engine is needed.
 
 **Decision.** An explicit outer `.SqlServer(consumer, connectionString, inbox: true)` boundary owns
 the existing scoped outbox transaction. Expose its borrowed `CurrentTransaction` for business commands.
-Insert the `(consumer, message_id)` inbox key before handling through a conditional insert protected
-by native update/range locks. A competing delivery waits for commit or rollback; a committed key skips
-the handler. Consumer names are binary case-sensitive, bounded to 256 UTF-16 code units and reject
+Insert the `(consumer, message_id)` inbox key before handling through a conditional insert.
+A competing delivery waits for commit or rollback; a committed key skips the handler.
+Consumer names are binary case-sensitive, bounded to 256 UTF-16 code units and reject
 trailing spaces so SQL padding cannot alias accepted names. Inbox UUIDs use native `uniqueidentifier`
 for equality; ordered outbox IDs retain D46's binary representation.
+
+**Inbox locking (#2224).** Only the primary key coordinates deliveries, so different messages never wait for each other.
+The first version checked for the key with `UPDLOCK, HOLDLOCK`. That locked the range up to the next
+existing key, which is the whole table while it is empty.
+
+- The check reads with `READCOMMITTEDLOCK`. It waits for an open delivery of the same message, sees its commit at
+  every isolation level and takes no range lock, also under Serializable. `FORCESEEK` keeps it off other rows.
+- Two deliveries that both find no row race to the insert. The loser waits for the winner. After a commit it gets error
+  2627, which the batch catches and reports as a duplicate. The batch turns `XACT_ABORT` off, because that setting
+  would doom the transaction on this error. Every other error is rethrown unchanged.
+
+Alternatives rejected, measured on SQL Server 2022: an insert without the check, and a transaction-owned
+`sp_getapplock`. Both coordinate correctly, but a transaction that only skips a committed duplicate then took about
+7 ms instead of 1.4 ms on the test machine. `IGNORE_DUP_KEY` needs an index change on deployed tables.
 
 Commit/rollback by handlers is rejected; premature disposal rolls back and fails the delivery. Ordinary
 failure handling receives native failures after transaction disposal. Retry/dead-letter requests roll back;
@@ -2390,4 +2404,4 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to SQS queues (#2204).
 
 **Alternatives rejected.** A new inbox column for an attempt ID needs a schema upgrade on deployed databases. `CURRENT_TRANSACTION_ID()` is not stored with the row, and reading the transaction log needs elevated permissions.
 
-**Consequences.** The schema does not change. `processed_at` can be up to 1.7 seconds in the future, which does not affect retention. The shared insert keeps D59's key-range locks, so different messages can wait for each other; #2224 tracks that.
+**Consequences.** The schema does not change. `processed_at` can be up to 1.7 seconds in the future, which does not affect retention.

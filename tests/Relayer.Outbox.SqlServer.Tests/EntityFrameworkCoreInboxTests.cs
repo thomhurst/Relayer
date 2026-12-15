@@ -153,14 +153,6 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
         await using var database = await StartAsync();
         await using var consumer = new Consumer(database, retries: nativeRetries, isolationLevel: IsolationLevel.Serializable);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        // SQL Server orders uniqueidentifier by its last bytes. A key between the two deliveries gives each
-        // inbox insert its own key range, so both handlers run at the same time.
-        Guid Id(string suffix)
-        {
-            return Guid.Parse(string.Concat(Guid.CreateVersion7().ToString("D").AsSpan(0, 24), suffix));
-        }
-
-        await database.Execute($"INSERT INTO [messaging].[in_inbox] (consumer, message_id) VALUES (N'orders', '{Id("800000000000")}')");
         var bothRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var contexts = new HashSet<OrdersContext>();
         var reads = 0;
@@ -183,10 +175,10 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
 
             await bothRead.Task.WaitAsync(timeout.Token);
         };
-        await Task.WhenAll(consumer.DeliverAsync(Id("100000000000"), timeout.Token), consumer.DeliverAsync(Id("f00000000000"), timeout.Token));
+        await Task.WhenAll(consumer.DeliverAsync(Guid.CreateVersion7(), timeout.Token), consumer.DeliverAsync(Guid.CreateVersion7(), timeout.Token));
         await Assert.That(consumer.Invocations).IsEqualTo(3);
         await Assert.That(contexts.Count).IsEqualTo(3);
-        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(2, 3, 2));
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(2, 2, 2));
     }
 
     [Test]
@@ -214,11 +206,10 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
     }
 
     [Test]
-    [Arguments(IsolationLevel.ReadCommitted)]
-    [Arguments(IsolationLevel.RepeatableRead)]
-    [Arguments(IsolationLevel.Serializable)]
-    [Arguments(IsolationLevel.Snapshot)]
-    public async Task Duplicate_racing_the_original_skips_the_handler_at_each_isolation_level(IsolationLevel isolationLevel)
+    [MatrixDataSource]
+    public async Task Duplicate_waits_then_skips_after_commit_or_runs_after_rollback_at_each_isolation_level(
+        [Matrix(IsolationLevel.ReadCommitted, IsolationLevel.RepeatableRead, IsolationLevel.Serializable, IsolationLevel.Snapshot)] IsolationLevel isolationLevel,
+        [Matrix(false, true)] bool rollback)
     {
         await using var database = await StartAsync();
         await using var consumer = new Consumer(database, isolationLevel: isolationLevel);
@@ -227,8 +218,17 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         consumer.AfterSave = async _ =>
         {
-            saved.TrySetResult();
+            if (!saved.TrySetResult())
+            {
+                return;
+            }
+
             await release.Task.WaitAsync(timeout.Token);
+
+            if (rollback)
+            {
+                throw new InvalidOperationException("Roll back the original.");
+            }
         };
         var id = Guid.CreateVersion7();
         var original = consumer.DeliverAsync(id, timeout.Token);
@@ -238,15 +238,74 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
         try
         {
             await database.WaitForContentionAsync();
+            await Assert.That(consumer.Invocations).IsEqualTo(1);
         }
         finally
         {
             release.TrySetResult();
-            await Task.WhenAll(original, duplicate);
+
+            try
+            {
+                await original;
+            }
+            catch (InvalidOperationException error) when (rollback && error.Message == "Roll back the original.")
+            {
+            }
+
+            await duplicate;
+        }
+
+        await Assert.That(consumer.Invocations).IsEqualTo(rollback ? 2 : 1);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, 1));
+    }
+
+    [Test]
+    [Arguments(IsolationLevel.ReadCommitted)]
+    [Arguments(IsolationLevel.RepeatableRead)]
+    [Arguments(IsolationLevel.Serializable)]
+    [Arguments(IsolationLevel.Snapshot)]
+    public async Task Duplicates_that_both_find_no_inbox_row_run_the_handler_once(IsolationLevel isolationLevel)
+    {
+        await using var database = await StartAsync();
+        // A duplicate key error dooms the transaction when the session has XACT_ABORT ON.
+        await using var consumer = new Consumer(database, isolationLevel: isolationLevel, interceptor: new XactAbort());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync(timeout.Token);
+        await using var blocker = (SqlTransaction)await connection.BeginTransactionAsync(timeout.Token);
+
+        // A shared key range lets both deliveries check for the row, and holds both at the insert.
+        await using (var command = new SqlCommand("SELECT COUNT(*) FROM [messaging].[in_inbox] WITH (HOLDLOCK, INDEX(1))", connection, blocker))
+        {
+            await command.ExecuteScalarAsync(timeout.Token);
+        }
+
+        var id = Guid.CreateVersion7();
+        var deliveries = Task.WhenAll(consumer.DeliverAsync(id, timeout.Token), consumer.DeliverAsync(id, timeout.Token));
+
+        try
+        {
+            await database.WaitForContentionAsync(waiters: 2);
+        }
+        finally
+        {
+            await blocker.RollbackAsync(CancellationToken.None);
+            await deliveries;
         }
 
         await Assert.That(consumer.Invocations).IsEqualTo(1);
         await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, 1));
+    }
+
+    [Test]
+    [Arguments(IsolationLevel.RepeatableRead)]
+    [Arguments(IsolationLevel.Serializable)]
+    [Arguments(IsolationLevel.Snapshot)]
+    public async Task Different_messages_do_not_wait_for_each_other_at_stricter_isolation_levels(IsolationLevel isolationLevel)
+    {
+        await using var database = await StartAsync();
+        await using var consumer = new Consumer(database, isolationLevel: isolationLevel);
+        await AssertDifferentMessagesRunTogetherAsync(database, consumer);
     }
 
     [Test]
@@ -302,6 +361,17 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
         {
             await database.DisposeAsync();
             throw;
+        }
+    }
+
+    private sealed class XactAbort : DbConnectionInterceptor
+    {
+        public override async Task ConnectionOpenedAsync(DbConnection connection, ConnectionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SET XACT_ABORT ON";
+            await command.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 
@@ -375,14 +445,19 @@ public class EntityFrameworkCoreInboxTests(SqlServerFixture server) : InboxContr
                 await Scalar("SELECT COUNT_BIG(*) FROM [messaging].[in_outbox] WITH (READPAST)"));
         }
 
-        public override async Task WaitForContentionAsync()
+        public override Task WaitForContentionAsync()
+        {
+            return WaitForContentionAsync(waiters: 1);
+        }
+
+        internal async Task WaitForContentionAsync(int waiters)
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
             while (await Scalar("""
                 SELECT COUNT_BIG(*) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
                 WHERE r.database_id = DB_ID() AND r.wait_type LIKE 'LCK%' AND t.text LIKE '%in[_]inbox%'
-                """) == 0)
+                """) < waiters)
             {
                 await Task.Delay(10, deadline.Token);
             }

@@ -177,6 +177,33 @@ public abstract class InboxContractTests
     }
 
     [Test]
+    public async Task Different_messages_run_their_handlers_at_the_same_time_on_an_empty_inbox()
+    {
+        await using var fixture = await CreateFixtureAsync();
+        await using var consumer = fixture.Consumer();
+        await AssertDifferentMessagesRunTogetherAsync(fixture, consumer);
+    }
+
+    protected static async Task AssertDifferentMessagesRunTogetherAsync(InboxFixture fixture, InboxConsumer consumer)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var bothRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = 0;
+        consumer.AfterSave = async _ =>
+        {
+            if (Interlocked.Increment(ref running) == 2)
+            {
+                bothRunning.TrySetResult();
+            }
+
+            // Each transaction stays open until the other handler runs too.
+            await bothRunning.Task.WaitAsync(deadline.Token);
+        };
+        await Task.WhenAll(consumer.DeliverAsync(Guid.CreateVersion7()), consumer.DeliverAsync(Guid.CreateVersion7()));
+        await Assert.That(await fixture.ReadStateAsync()).IsEqualTo(new DurableState(2, 2, 2));
+    }
+
+    [Test]
     [Arguments("handler")]
     [Arguments("cancel")]
     [Arguments("retry")]
