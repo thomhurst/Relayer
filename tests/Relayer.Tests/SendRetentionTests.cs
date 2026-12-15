@@ -11,11 +11,11 @@ namespace Relayer.Tests;
 public class SendRetentionTests
 {
     [Test]
-    public async Task Completed_burst_retains_at_most_64_operations_and_preserves_borrowed_messages()
+    public async Task Completed_burst_retains_at_most_1024_operations_and_preserves_borrowed_messages()
     {
         var sink = new Sink();
         var route = Route(sink);
-        var pending = new ValueTask[256];
+        var pending = new ValueTask[1100];
 
         for (var i = 0; i < pending.Length; i++)
         {
@@ -23,7 +23,7 @@ public class SendRetentionTests
         }
 
         await Assert.That(Stored(route).Count).IsEqualTo(0);
-        await Assert.That(sink.Messages.Select(message => message.Body.Length).Distinct().Count()).IsEqualTo(256);
+        await Assert.That(sink.Messages.Select(message => message.Body.Length).Distinct().Count()).IsEqualTo(pending.Length);
         sink.Completion.SetResult();
         // Native completion must not return an operation before the caller consumes its ValueTask.
         await Assert.That(Stored(route).Count).IsEqualTo(0);
@@ -33,7 +33,7 @@ public class SendRetentionTests
             await send;
         }
 
-        await Assert.That(Stored(route).Count).IsEqualTo(64);
+        await Assert.That(Stored(route).Count).IsEqualTo(1024);
         sink.Messages.Clear();
 
         for (var i = 0; i < 256; i++)
@@ -41,7 +41,49 @@ public class SendRetentionTests
             await route.SendAsync(1, null, null, default, null);
         }
 
+        await Assert.That(Stored(route).Count).IsEqualTo(1024);
+    }
+
+    [Test]
+    public async Task Burst_of_medium_bodies_retains_at_most_64_operations()
+    {
+        var sink = new Sink();
+        var route = Route(sink);
+        var pending = Enumerable.Range(0, 100).Select(_ => route.SendAsync(32 * 1024, null, null, default, null)).ToArray();
+        sink.Completion.SetResult();
+
+        foreach (var send in pending)
+        {
+            await send;
+        }
+
         await Assert.That(Stored(route).Count).IsEqualTo(64);
+    }
+
+    [Test]
+    public async Task Warmed_route_reuses_every_operation_with_1000_in_flight()
+    {
+        var sink = new Sink();
+        var route = Route(sink);
+        await Burst();
+        var first = Stored(route).ToHashSet(ReferenceEqualityComparer.Instance);
+        await Burst();
+
+        await Assert.That(first.Count).IsEqualTo(1000);
+        await Assert.That(first.SetEquals(Stored(route))).IsTrue();
+
+        async Task Burst()
+        {
+            sink.Completion = new();
+            var pending = Enumerable.Range(0, 1000).Select(_ => route.SendAsync(1, null, null, default, null)).ToArray();
+            await Assert.That(Stored(route).Count).IsEqualTo(0);
+            sink.Completion.SetResult();
+
+            foreach (var send in pending)
+            {
+                await send;
+            }
+        }
     }
 
     [Test]
@@ -146,15 +188,16 @@ public class SendRetentionTests
     {
         var pool = new SenderPool(null!);
         pool.Enable();
-        var rented = Enumerable.Range(0, 256).Select(_ => pool.Rent(null, new TenantContext(null!))).ToArray();
+        var rented = Enumerable.Range(0, 1100).Select(_ => pool.Rent(null, new TenantContext(null!))).ToArray();
 
         foreach (var sender in rented)
         {
             sender.EndAttempt();
         }
 
-        var reused = Enumerable.Range(0, 256).Select(_ => pool.Rent(null)).ToArray();
-        await Assert.That(reused.Count(sender => rented.Contains(sender))).IsEqualTo(64);
+        var reused = Enumerable.Range(0, 1100).Select(_ => pool.Rent(null)).ToArray();
+        var original = rented.ToHashSet<object>(ReferenceEqualityComparer.Instance);
+        await Assert.That(reused.Count(original.Contains)).IsEqualTo(1024);
         await Assert.That(reused.All(sender => sender.Tenant is null && sender.Outbox is null && sender.AttemptBuffer is null)).IsTrue();
 
         foreach (var sender in reused)
@@ -167,9 +210,9 @@ public class SendRetentionTests
     {
         const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic;
         var pool = typeof(SendRoute<int>).GetField("_operations", Flags)!.GetValue(route)!;
-        var page = pool.GetType().GetField("_first", Flags)!.GetValue(pool)!;
-        var slots = (object?[])page.GetType().GetField("Slots", Flags)!.GetValue(page)!;
-        return slots.Where(item => item is not null).Cast<object>().ToList();
+        var slots = (object?[])pool.GetType().GetField("_slots", Flags)!.GetValue(pool)!;
+        var overflow = (System.Collections.IEnumerable?)pool.GetType().GetField("_overflow", Flags)!.GetValue(pool);
+        return slots.Where(item => item is not null).Cast<object>().Concat(overflow?.Cast<object>() ?? []).ToList();
     }
 
     private static SendRoute<int> Route(Sink sink, IOrderingKeySelector<int>? key = null, string source = "/tests")

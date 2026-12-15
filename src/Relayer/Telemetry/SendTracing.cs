@@ -24,7 +24,7 @@ public sealed class SendTracing
     private readonly ILogger _logger;
     private readonly HeaderNames _names;
     private readonly EndpointTelemetry? _telemetry;
-    private readonly PoolSegment _states = new();
+    private readonly SlotPool<State> _states = new(capacity: SendRetention.MaxIdle);
 
     /// <summary>Precomputes endpoint names and attributes supplied by the native adapter.</summary>
     public SendTracing(MessageTracing tracing, MessagingEndpoint endpoint,
@@ -50,7 +50,7 @@ public sealed class SendTracing
             ServerAddress = endpoint.ServerAddress,
             ServerPort = endpoint.ServerPort,
         });
-        _states.Items[0] = new(this);
+        _states.TryReturn(new(this, _states));
     }
 
     /// <summary>Starts timing an actual native send call, independently of tracing and logical batch composition.</summary>
@@ -134,7 +134,7 @@ public sealed class SendTracing
                 return publish(message, token);
             }
 
-            _state ??= new(endpoint);
+            _state ??= new(endpoint, pool: null);
             _state.Owner = endpoint;
             return endpoint.Start(message, default, false, token, publish, _state);
         }
@@ -383,69 +383,24 @@ public sealed class SendTracing
 
     private State Rent()
     {
-        var segment = _states;
-
-        while (true)
-        {
-            for (var i = 0; i < segment.Items.Length; i++)
-            {
-                var state = Volatile.Read(ref segment.Items[i]);
-
-                if (state is null)
-                {
-                    var added = new State(this);
-                    state = Interlocked.CompareExchange(ref segment.Items[i], added, null) ?? added;
-                }
-
-                if (Volatile.Read(ref state.InUse) != 0)
-                {
-                    continue;
-                }
-
-                if (Interlocked.CompareExchange(ref state.InUse, 1, 0) != 0)
-                {
-                    continue;
-                }
-
-                return state;
-            }
-            // Retain the observed concurrency high-water mark instead of dropping overflow states each burst.
-            var next = Volatile.Read(ref segment.Next);
-
-            if (next is null)
-            {
-                var added = new PoolSegment();
-                next = Interlocked.CompareExchange(ref segment.Next, added, null) ?? added;
-            }
-
-            segment = next;
-        }
-    }
-
-    private static void Return(State state)
-    {
-        // States stay in their slots. Publish availability only after completion is consumed.
-        Volatile.Write(ref state.InUse, 0);
-    }
-
-    private sealed class PoolSegment
-    {
-        internal readonly State?[] Items = new State?[64];
-        internal PoolSegment? Next;
+        return _states.TryRent() ?? new State(this, _states);
     }
 
     private sealed class State : IValueTaskSource
     {
         internal SendTracing Owner;
+        // Null for a state that its SingleSlot keeps exclusively.
+        private readonly SlotPool<State>? _pool;
         private readonly Action _continuation;
         private ManualResetValueTaskSourceCore<bool> _completion;
         private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _pending;
         private ExecutionContext? _executionContext;
         internal Activity? Activity;
 
-        internal State(SendTracing owner)
+        internal State(SendTracing owner, SlotPool<State>? pool)
         {
             Owner = owner;
+            _pool = pool;
             _continuation = Resume;
         }
 
@@ -464,7 +419,7 @@ public sealed class SendTracing
 
             if (error is null)
             {
-                Return(this);
+                _pool?.TryReturn(this);
                 return default;
             }
             // Keep synchronous cancellation status and the original exception, without a Task wrapper.
@@ -557,7 +512,7 @@ public sealed class SendTracing
             {
                 // Drop the caller continuation and ExecutionContext before this retained slot becomes idle.
                 _completion.Reset();
-                Return(this);
+                _pool?.TryReturn(this);
             }
         }
 
@@ -583,7 +538,6 @@ public sealed class SendTracing
             }
         }
 
-        internal int InUse;
         internal OutgoingMessage[] Messages = [];
         internal (ActivityContext Context, bool HasParent)[] Contexts = [];
         internal ActivityLink[] Links = [];

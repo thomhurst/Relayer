@@ -12,18 +12,13 @@ internal static class BoundedTransportPoolAssertions
         GC.WaitForPendingFinalizers();
         GC.Collect();
         await Assert.That(references.Count(reference => reference.IsAlive)).IsEqualTo(256);
-        var first = pool.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+        var slots = pool.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single(field => field.FieldType.Name.StartsWith("SlotPool", StringComparison.Ordinal)).GetValue(pool)!;
-        var page = first.GetType().GetField("_first", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(first);
-        var pages = 0;
-
-        while (page is not null)
-        {
-            pages++;
-            page = page.GetType().GetField("Next", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page);
-        }
-
-        await Assert.That(pages).IsEqualTo(256 / pageSize);
+        var page = (object?[])slots.GetType().GetField("_slots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(slots)!;
+        var overflow = (System.Collections.ICollection)slots.GetType()
+            .GetField("_overflow", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(slots)!;
+        await Assert.That(page.Length).IsEqualTo(pageSize);
+        await Assert.That(overflow.Count).IsEqualTo(256 - pageSize);
         var rentals = Enumerable.Range(0, 256).Select(_ => rent()).ToArray();
         await Assert.That(rentals.Distinct(ReferenceEqualityComparer.Instance).Count()).IsEqualTo(256);
         await Assert.That(rentals.All(item => references.Any(reference => ReferenceEquals(reference.Target, item)))).IsTrue();

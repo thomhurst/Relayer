@@ -22,7 +22,7 @@ public class SendTracingConcurrencyBenchmarks
     private int _next;
     private readonly OutgoingMessage[] _messages = [new("orders", new byte[] { 1 }), new("orders", new byte[] { 2 })];
 
-    [Params(1, 64, 128)]
+    [Params(1, 64, 128, 1024)]
     public int Concurrency
     {
         get; set;
