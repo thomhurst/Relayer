@@ -44,3 +44,16 @@ check_forwarding() {
 check_forwarding "$loopback" 80 127.0.0.1
 check_forwarding "$wildcard" 9092 0.0.0.0
 check_forwarding "$wildcard" 9093 0.0.0.0
+
+# Automatic ports must come from the range that Prepare-ContainerTests.sh gives Docker,
+# and outbound sockets must stay above it.
+automatic_port=$(docker port "$wildcard" 9093/tcp | awk -F: '$1 == "0.0.0.0" { print $2 }')
+if ((automatic_port < 20000 || automatic_port > 29999)); then
+    echo "Docker assigned automatic host port $automatic_port, outside 20000-29999" >&2
+    exit 1
+fi
+read -r outbound_start outbound_end < /proc/sys/net/ipv4/ip_local_port_range
+if ((outbound_start <= 29999)); then
+    echo "Outbound ports $outbound_start-$outbound_end overlap Docker's 20000-29999" >&2
+    exit 1
+fi
