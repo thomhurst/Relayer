@@ -60,6 +60,7 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
         var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
         var registry = provider.GetRequiredService<HandlerRegistry>();
         var tracing = provider.GetRequiredService<MessageTracing>();
+        var time = provider.GetService<TimeProvider>() ?? TimeProvider.System;
 
         // Publish the worker set only after every receive pipeline has been built.
         var workers = new List<GooglePubSubConsumer>(definition.Consumers.Count);
@@ -80,7 +81,13 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
                 .Tracing(tracing, endpoint)
                 .Telemetry(telemetry);
-            var worker = transport.CreateConsumer(consumer.Source, consumer.Options.Settings);
+            var worker = transport.CreateConsumer(consumer);
+
+            if (transport.HealthTracking)
+            {
+                worker.EnableHealthTracking(consumer.Concurrency, time);
+            }
+
             pipeline.Settle(worker.SettleContextAsync);
             pipeline.ConfigureConsumer(provider, consumer);
 
@@ -96,7 +103,7 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
 
             if (consumer.Options.CircuitBreaker is { } circuit)
             {
-                worker.ConfigureCircuit(circuit, consume, telemetry, provider.GetService<TimeProvider>() ?? TimeProvider.System);
+                worker.ConfigureCircuit(circuit, consume, telemetry, time);
             }
 
             var receive = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(consume, new("ce-"), consumer.Concurrency);

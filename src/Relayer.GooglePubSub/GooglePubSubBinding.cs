@@ -22,6 +22,7 @@ public readonly record struct GooglePubSubDelivery(PubsubMessage Message, Subscr
 internal sealed class GooglePubSubReply
 {
     internal SubscriberClient.Reply? Value;
+    internal int HealthSlot = -1;
 }
 
 /// <summary>Reads Pub/Sub data and attributes without copying or enumerating them.</summary>

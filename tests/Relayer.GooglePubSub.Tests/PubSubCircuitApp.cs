@@ -62,7 +62,7 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
 
     // Creates the topology, so a test can publish before the consumer starts.
     internal static async Task<PubSubCircuitApp> CreateAsync(CancellationToken token, int concurrency = 1, bool ordered = false,
-        bool legacyFlowControl = false, Action<SubscriberClient.Settings>? settings = null)
+        bool legacyFlowControl = false, Action<SubscriberClient.Settings>? settings = null, Action<IServiceCollection>? services = null)
     {
         var broker = await PubSubBroker.StartAsync(token);
         var name = TestContext.Current!.Isolation.GetIsolatedName("circuit");
@@ -81,6 +81,7 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
         var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(control);
         builder.Services.AddSingleton<TimeProvider>(clock);
+        services?.Invoke(builder.Services);
         builder.Services.AddRelayer(relayer =>
         {
             relayer.AddMessageTypesFromThisAssembly();
@@ -243,6 +244,17 @@ internal sealed class PubSubCircuitClock : TimeProvider
     private readonly ConcurrentQueue<Timer> _timers = new();
 
     internal bool IsBreakPending => _timers.Any(static timer => timer.Due == Break);
+
+    // Moves the wall clock only. Circuit timers still fire only through EndBreak.
+    internal TimeSpan Offset
+    {
+        get; set;
+    }
+
+    public override DateTimeOffset GetUtcNow()
+    {
+        return base.GetUtcNow() + Offset;
+    }
 
     internal void EndBreak()
     {

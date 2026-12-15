@@ -135,6 +135,35 @@ Relayer emits `gcp_pubsub` process/send spans and an `ack` settlement span when 
 
 Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The native subscriber stops, so messages stay in the subscription instead of going to the dead-letter topic, and one message tests recovery after the break. Each returned message uses one delivery attempt of a native `DeadLetterPolicy`, so Pub/Sub can still forward a message during a long outage. See [consumer circuit breaking](../guides/failure-handling.md#google-pubsub) for configuration and recovery.
 
+## Health
+
+Reference `Relayer.GooglePubSub.HealthChecks` and register before host startup:
+
+```csharp
+using Relayer.GooglePubSub;
+using Relayer.HealthChecks;
+
+services.AddRelayerGooglePubSubHealthProviders("events"); // Exact transport name.
+services.AddRelayerHealthChecks();
+```
+
+Connectivity calls the native `GetTopic` and `GetSubscription` for each declared topic and subscription. It sends and receives no messages. A missing resource, a denied permission or an unreachable service reports `Unhealthy` and names the resource. A transport with no declared topics also reports `Unhealthy`.
+
+The credentials of your API clients need these IAM permissions, also when `TopologyMode` is `None`:
+
+| Permission | On |
+|---|---|
+| `pubsub.topics.get` | Every topic in `Topics`, including dead-letter topics |
+| `pubsub.subscriptions.get` | Every entry in `Subscriptions` |
+
+The predefined role `roles/pubsub.viewer` contains both. `roles/pubsub.publisher` and `roles/pubsub.subscriber` contain neither.
+
+The check uses the retry and timeout settings of your API clients. By default, a service that does not answer holds the check for one minute. If your readiness probe needs a faster answer, configure `GetTopicSettings` and `GetSubscriptionSettings` on the clients, or set a shorter `Timeout` on the `relayer.transport` health check registration.
+
+Each consumer reports idle, or the time when its oldest running handler started. `ConsumerStallTimeout` determines when that handler makes the consumer unhealthy. A newer message that completes cannot hide it. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle. A consumer that has not started, is stopping or has stopped reports unavailable state, which is unhealthy. A subscriber that failed permanently reports its native error.
+
+The native client reconnects by itself and does not expose its connection state, so a consumer stays idle during an outage. The connectivity check reports the outage. Handler tracking is on only with this package and adds no allocation per message.
+
 ## Topology
 
 `None` makes no administration calls. `Validate` only reads topic/subscription state and reports missing entities or differences. `Provision` creates missing topics/subscriptions, tolerates concurrent creation and never rewrites or deletes existing entities.
