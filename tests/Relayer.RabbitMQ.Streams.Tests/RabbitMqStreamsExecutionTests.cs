@@ -149,6 +149,34 @@ public class RabbitMqStreamsExecutionTests
     }
 
     [Test]
+    [Arguments("", "-0")]
+    [Arguments("-0", "")]
+    public async Task Consumers_that_share_a_partition_and_a_reference_fail_host_start(string source, string second)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var broker = await RabbitMqStreamsTestBroker.Current.WaitAsync(deadline.Token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("orders" + source);
+        await using var host = CreateHost(broker, stream, 2, new(), source: stream + source, deadLetter: stream + ".dead-letter",
+            secondSource: stream + second);
+        var error = await Assert.That(async () => await host.Value.StartAsync(deadline.Token)).Throws<InvalidOperationException>();
+        await Assert.That(error!.Message).Contains($"consumer '{stream + second}': Reference 'billing' is already used by consumer '{stream + source}' for partition '{stream}-0'");
+    }
+
+    [Test]
+    [Arguments("", "-0", "audit")]
+    [Arguments("-0", "-1", "billing")]
+    public async Task Consumers_with_separate_offsets_start(string source, string second, string secondReference)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var broker = await RabbitMqStreamsTestBroker.Current.WaitAsync(deadline.Token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("orders" + source);
+        await using var host = CreateHost(broker, stream, 2, new(), source: stream + source, deadLetter: stream + ".dead-letter",
+            secondSource: stream + second, secondReference: secondReference);
+        await host.Value.StartAsync(deadline.Token);
+        await host.Value.StopAsync(deadline.Token);
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(3)]
     public async Task Batch_confirms_every_message_in_order(int partitions)
@@ -295,7 +323,8 @@ public class RabbitMqStreamsExecutionTests
     }
 
     private static OwnedHost CreateHost(TopologyTests.Broker broker, string stream, int partitions, ExecutionControl control,
-        Action<RabbitMqStreamsOptions>? configure = null, bool provision = true, string? source = null, string? deadLetter = null)
+        Action<RabbitMqStreamsOptions>? configure = null, bool provision = true, string? source = null, string? deadLetter = null,
+        string? secondSource = null, string secondReference = "billing")
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(control);
@@ -332,21 +361,31 @@ public class RabbitMqStreamsExecutionTests
                     configure?.Invoke(options);
                 });
                 transport.Send<ExecutionMessage>(stream);
-                transport.Consume(source ?? stream, consumer =>
+                Consume(source ?? stream, "billing");
+
+                if (secondSource is not null)
                 {
-                    consumer.Options.Reference = "billing";
-                    consumer.Concurrency(source is null || source == stream ? Math.Max(1, partitions) : 1);
+                    Consume(secondSource, secondReference);
+                }
 
-                    if (deadLetter is not null)
+                void Consume(string name, string reference)
+                {
+                    transport.Consume(name, consumer =>
                     {
-                        consumer.Failures(new FailureOptions
-                        {
-                            DeadLetterEndpoint = deadLetter
-                        });
-                    }
+                        consumer.Options.Reference = reference;
+                        consumer.Concurrency(name == stream ? Math.Max(1, partitions) : 1);
 
-                    consumer.Handler<ExecutionHandler>();
-                });
+                        if (deadLetter is not null)
+                        {
+                            consumer.Failures(new FailureOptions
+                            {
+                                DeadLetterEndpoint = deadLetter
+                            });
+                        }
+
+                        consumer.Handler<ExecutionHandler>();
+                    });
+                }
             });
         });
         return new(builder.Build());

@@ -22,6 +22,8 @@ internal sealed class RabbitMqStreamConsumer(ConsumerDefinition<RabbitMqStreamsC
 
     internal string Source => declaration.Source;
 
+    internal string Reference => declaration.Options.Reference!;
+
     internal string DeadLetterStream => GetDeadLetterStream(declaration);
 
     internal bool IsRunning => _run is not null;

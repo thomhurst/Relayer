@@ -135,6 +135,8 @@ Startup fails for other values, because the client cannot limit its own callback
 
 Run one application instance for each reference. Every instance receives every message, and two instances with the same reference overwrite each other's offset. Native single active consumers, which let instances share a stream, are not supported yet ([#2187](https://github.com/thomhurst/Relayer/issues/2187)). Startup rejects `IsSingleActiveConsumer`.
 
+Two consumers in one application also need different references when their sources share a partition. For example, startup rejects the same reference on the super stream `orders` and its partition `orders-0`.
+
 ### Failures
 
 `RetryDelays` retries in the process while the partition waits. Relayer then sends a copy to the dead-letter stream, waits for its confirmation and continues. The copy keeps the body, the native properties and the application properties, and adds the [failure metadata](../guides/failure-handling.md).

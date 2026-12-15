@@ -390,15 +390,25 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
 
         try
         {
+            var starting = new List<(RabbitMqStreamConsumer Consumer, RabbitMqStreamEndpoint Source)>();
+
             foreach (var consumer in Consumers)
             {
                 if (!consumer.IsRunning)
                 {
-                    var source = await RabbitMqStreamEndpoint.ResolveAsync(system, consumer.Source).ConfigureAwait(false);
-                    // Every declared consumer has an open dead-letter producer here.
-                    var deadLetterPartitions = _producers.GetValueOrDefault(consumer.DeadLetterStream)?.Partitions ?? [];
-                    await consumer.StartAsync(system, source, deadLetterPartitions, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    starting.Add((consumer, await RabbitMqStreamEndpoint.ResolveAsync(system, consumer.Source).ConfigureAwait(false)));
                 }
+            }
+
+            // Check every source before any consumer can receive a message or store an offset.
+            RejectSharedOffsets(starting);
+
+            foreach (var (consumer, source) in starting)
+            {
+                // Every declared consumer has an open dead-letter producer here.
+                var deadLetterPartitions = _producers.GetValueOrDefault(consumer.DeadLetterStream)?.Partitions ?? [];
+                await consumer.StartAsync(system, source, deadLetterPartitions, token).ConfigureAwait(false);
             }
 
             // The last native creation can outlast the cancellation, and a host stop may already have given up on this start.
@@ -409,6 +419,23 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
             // A cancelled start also cancels its handlers. Draining them without a deadline could block shutdown.
             await StopConsumersCoreAsync(token).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    // The broker keys an offset by reference and partition. Source names can differ while a super stream contains the other stream.
+    private static void RejectSharedOffsets(List<(RabbitMqStreamConsumer Consumer, RabbitMqStreamEndpoint Source)> starting)
+    {
+        var owners = new Dictionary<(string Reference, string Partition), string>();
+
+        foreach (var (consumer, source) in starting)
+        {
+            foreach (var partition in source.Partitions)
+            {
+                if (!owners.TryAdd((consumer.Reference, partition), consumer.Source))
+                {
+                    throw new InvalidOperationException($"RabbitMQ Streams consumer '{consumer.Source}': Reference '{consumer.Reference}' is already used by consumer '{owners[(consumer.Reference, partition)]}' for partition '{partition}'. Two consumers would overwrite each other's offset. Give each consumer its own Reference.");
+                }
+            }
         }
     }
 
