@@ -110,6 +110,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D97](#d97-retries-stop-at-the-failure-counter-limit) | Retries stop at the failure counter limit | Accepted |
 | [D99](#d99-kafka-batch-handlers-take-the-batches-dekaf-has-ready) | Kafka batch handlers take the batches Dekaf has ready | Accepted |
 | [D100](#d100-sql-server-ef-core-reuses-the-sql-server-write-path) | SQL Server EF Core reuses the SQL Server write path | Accepted |
+| [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a-prefetch-of-one) | The RabbitMQ circuit cancels the consumer and probes with a prefetch of one | Accepted |
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
 
 ---
@@ -2339,6 +2340,24 @@ Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayer
 Scheduled sends fail at enqueue, as they do in the SQL Server ADO.NET outbox. D46's trimming and Native AOT restriction applies.
 
 **Consequences.** PostgreSQL call sites do not change. Saga persistence remains PostgreSQL-only; D103 adds the EF Core consumer inbox. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
+
+## D101. The RabbitMQ circuit cancels the consumer and probes with a prefetch of one
+
+Applies [D10](#d10-relayer-owns-the-failure-pipeline) to RabbitMQ queues (#2194).
+
+**Context.** RabbitMQ has no command that pauses a consumer. `basic.cancel` stops deliveries, but prefetched messages are already in the client, and a message returned with `basic.nack` before the cancel takes effect comes straight back. RabbitMQ.Client 7.3.0 has no failure-rate policy. Its `BasicCancelAsync` removes the consumer from the set that automatic recovery restores.
+
+**Decision.** Reuse the core `ConsumerCircuit` and the native `BasicCancelAsync` and `BasicConsumeAsync` calls.
+
+- One task per consumer owns every cancel and consume. Handlers, the break timer and `RecoverySucceededAsync` only signal it, so a cancel never waits for a handler.
+- While the circuit is open, a retained or rejected delivery is returned only after the broker confirms the cancel.
+- The probe subscription uses a prefetch of one. Closing the circuit replaces it with a subscription that has the configured prefetch. Otherwise each failed probe would return a full prefetch window, and a quorum queue counts every return towards its delivery limit.
+- Only retryable failures count, as on Kafka. Classic queues have no delivery limit, so a permanent failure at the head of the queue would fail every probe.
+- Startup rejects the circuit on a queue declared with `AutoDelete`, because the broker deletes that queue on cancel.
+
+**Consequences.** Consumers without a circuit breaker keep one subscription. Closing the circuit costs one extra cancel and consume. A resume that fails while the connection is open faults the consumer, as other native channel errors do.
+
+**Alternative rejected.** Holding deliveries unacknowledged during the break, as the Kafka adapter does, hides them from other consumers of the queue and is bounded by the broker's consumer acknowledgement timeout.
 
 ## D102. The SQS circuit stops polling and returns messages at once
 

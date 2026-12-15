@@ -74,6 +74,32 @@ public class RabbitMqConfigurationTests
     }
 
     [Test]
+    public async Task Circuit_breaker_is_off_by_default_and_rejects_invalid_settings_and_auto_delete_queues()
+    {
+        await Assert.That(new RabbitMqConsumerOptions().CircuitBreaker).IsNull();
+        await Assert.That(() => Resolve(new() { FailureRatio = 2 }, false)).Throws<ArgumentOutOfRangeException>();
+        await Assert.That(() => Resolve(new(), true)).Throws<InvalidOperationException>()
+            .WithMessageContaining("remove CircuitBreaker or declare the queue with AutoDelete = false");
+        await Assert.That(Resolve(new(), false).Name).IsEqualTo("rabbit");
+        await Assert.That(Resolve(null, true).Name).IsEqualTo("rabbit");
+
+        static ITransport Resolve(ConsumerCircuitOptions? circuit, bool autoDelete)
+        {
+            var services = new ServiceCollection();
+            services.AddRelayer(builder => builder.RabbitMQ("rabbit", rabbit =>
+            {
+                rabbit.Options.Configure(options => options.Queues.Add(new("orders") { AutoDelete = autoDelete }));
+                rabbit.Consume("orders", consumer =>
+                {
+                    consumer.Options.CircuitBreaker = circuit;
+                    consumer.Handler<SampleHandler>();
+                });
+            }));
+            return services.BuildServiceProvider().GetRequiredService<ITransport>();
+        }
+    }
+
+    [Test]
     [Arguments("orders", "orders")]
     [Arguments("orders", ":orders")]
     [Arguments("orders:eu", ":orders:eu")]

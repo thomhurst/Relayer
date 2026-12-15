@@ -103,7 +103,7 @@ public sealed partial class ConsumePipeline
         get; set;
     }
 
-    // Without native delivery limits (Kafka), permanent failures must dead-letter rather than be held by the circuit.
+    // Without native delivery limits (Kafka, RabbitMQ classic queues), permanent failures must dead-letter rather than be held by the circuit.
     internal bool CircuitCountsRetryFailuresOnly
     {
         get; set;

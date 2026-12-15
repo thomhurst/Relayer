@@ -9,11 +9,19 @@ internal sealed class RabbitMqSettlement(MessageTracing tracing, MessagingEndpoi
     private readonly MessageOperationTracing _ack = new(tracing, endpoint, MessagingOperation.Settle, "ack");
     private readonly MessageOperationTracing _nack = new(tracing, endpoint, MessagingOperation.Settle, "nack");
 
+    // Set by a consumer with a circuit breaker: delays a requeue until the broker stops sending to that consumer.
+    internal Func<RabbitMqDelivery, Task>? BeforeRequeue
+    {
+        get; set;
+    }
+
     internal ValueTask SettleAsync(MessageContext context)
     {
         var native = context.Features.GetRequired<NativeMessage<RabbitMqDelivery>>();
-        var pending = (native.Message.Endpoint?.Settlement ?? this)
-            .SettleAsync(native.Message, native.Disposition, context.CancellationToken);
+        var settlement = native.Message.Endpoint?.Settlement ?? this;
+        var pending = native.Disposition.Kind == DispositionKind.Redeliver && settlement.BeforeRequeue is { } beforeRequeue
+            ? settlement.RequeueAsync(beforeRequeue(native.Message), native.Message, native.Disposition, context.CancellationToken)
+            : settlement.SettleAsync(native.Message, native.Disposition, context.CancellationToken);
 
         if (!pending.IsCompletedSuccessfully)
         {
@@ -31,6 +39,12 @@ internal sealed class RabbitMqSettlement(MessageTracing tracing, MessagingEndpoi
     {
         await pending.ConfigureAwait(false);
         native.Disposition = Disposition.SettledByHandler;
+    }
+
+    private async ValueTask RequeueAsync(Task ready, RabbitMqDelivery delivery, Disposition disposition, CancellationToken token)
+    {
+        await ready.WaitAsync(token).ConfigureAwait(false);
+        await SettleAsync(delivery, disposition, token).ConfigureAwait(false);
     }
 
     internal ValueTask SettleAsync(RabbitMqDelivery delivery, Disposition disposition, CancellationToken token)
