@@ -164,24 +164,16 @@ jobs:
         # Keep image acquisition outside Kafka's lifecycle deadline and
         # PostgreSQL/MySQL bounded docker run commands.
         run: |
-          # Bound each cold pull separately so a stalled layer cannot consume the job.
-          pull_image() {
-            echo "Pulling $1"
-            timeout --kill-after=10s 3m docker pull "$1" || {
-              status=$?
-              echo "::error::Failed to pull $1 (exit $status, timeout 3m)"
-              exit "$status"
-            }
-          }
-          if [[ '${{ steps.plan.outputs.kafka }}' == true ]]; then pull_image apache/kafka:4.0.2; fi
-          if [[ '${{ steps.plan.outputs.postgres }}' == true ]]; then pull_image postgres:18-alpine; fi
-          if [[ '${{ steps.plan.outputs.mssql }}' == true ]]; then pull_image mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04; fi
-          if [[ '${{ steps.plan.outputs.mysql }}' == true ]]; then pull_image mysql:8.4; fi
-          if [[ '${{ steps.plan.outputs.emulator }}' == true ]]; then pull_image gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935; fi
-          if [[ '${{ steps.plan.outputs.proxy }}' == true ]]; then pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa; fi
+          # Bound and retry each cold pull so a stalled layer cannot consume or fail the job.
+          if [[ '${{ steps.plan.outputs.kafka }}' == true ]]; then bash scripts/Pull-ContainerImage.sh apache/kafka:4.0.2; fi
+          if [[ '${{ steps.plan.outputs.postgres }}' == true ]]; then bash scripts/Pull-ContainerImage.sh postgres:18-alpine; fi
+          if [[ '${{ steps.plan.outputs.mssql }}' == true ]]; then bash scripts/Pull-ContainerImage.sh mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04; fi
+          if [[ '${{ steps.plan.outputs.mysql }}' == true ]]; then bash scripts/Pull-ContainerImage.sh mysql:8.4; fi
+          if [[ '${{ steps.plan.outputs.emulator }}' == true ]]; then bash scripts/Pull-ContainerImage.sh gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935; fi
+          if [[ '${{ steps.plan.outputs.proxy }}' == true ]]; then bash scripts/Pull-ContainerImage.sh ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa; fi
           # AppHostWiringTests fails when this list differs from the images the sample starts (#2216).
           if [[ '${{ steps.plan.outputs.aspire }}' == true ]]; then
-            while read -r image; do pull_image "$image"; done < tests/Relayer.Aspire.Tests/sample-images.txt
+            while read -r image; do bash scripts/Pull-ContainerImage.sh "$image"; done < tests/Relayer.Aspire.Tests/sample-images.txt
           fi
 
           mkdir -p .artifacts/ci-test-failure .artifacts/docker-teardown
