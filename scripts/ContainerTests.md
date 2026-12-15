@@ -5,9 +5,9 @@ tests or the Pub/Sub Native AOT smoke need Docker. For example, to run the
 PostgreSQL inbox crash tests on a dedicated runner, use the following commands.
 
 ```bash
-sudo bash scripts/Prepare-ContainerTests.sh
-# Start Docker 28.5.1 or later after preparation. For an existing installation:
+# Use Docker 28.5.1 or later. Restart it so that it has not published a port yet.
 sudo systemctl restart docker
+bash scripts/Prepare-ContainerTests.sh
 bash scripts/Test-ContainerPortAllocation.sh
 docker pull apache/kafka:4.0.2
 docker pull postgres:18-alpine
@@ -15,13 +15,13 @@ dotnet test -c Release --project tests/Relayer.Outbox.PostgreSql.Tests --treenod
 ```
 
 Do not run this setup on a shared Docker host: it changes host networking settings
-and starts or restarts Docker. Ordinary local test runs do not require this setup.
+and restarts Docker. Ordinary local test runs do not require this setup.
 
-CI starts the Docker version pinned in [ci.yml](../.github/workflows/ci.yml) with `docker/setup-docker-action` after
+CI starts the Docker version pinned in [ci.yml](../.github/workflows/ci.yml) with `docker/setup-docker-action` before
 preparation. Its `set-host: true` exports `DOCKER_HOST`, so both Testcontainers
 and the PostgreSQL fixture's Docker CLI use that daemon. Docker 28.0.4 does not
 track conflicts between its loopback and wildcard publications correctly: ten
-PostgreSQL ports can exhaust Kafka's wildcard bind attempts in the same reserved
+PostgreSQL ports can exhaust Kafka's wildcard bind attempts in the same
 range. Docker 28.5.1's allocator checks all addresses when allocating a wildcard
 port. The smoke script holds ten Docker-owned loopback publications, starts
 custom-range and automatic wildcard publications, and checks host-to-container
@@ -34,26 +34,29 @@ published ports through Docker's firewall rules, so container network teardown
 does not wait for a `docker-proxy` process. A stalled proxy reproduced the removal
 timeout locally in [#1197](https://github.com/thomhurst/Relayer/issues/1197).
 
-Docker reads Linux's dynamic port range when its allocator initializes. The script
-sets that range to 20000–60999 and adds 20000–29999 to the kernel's existing reserved
-ports. Kernel-assigned outbound sockets therefore avoid the low portion, while
-Docker can select and reserve published ports there. Existing reservations are
-preserved. A fresh runner's previous outbound range starts at 32768, so its earlier
-outbound sockets do not occupy the new low portion either.
+Docker copies Linux's outbound port range when it first publishes a port, not when it
+starts, and takes automatic ports from that copy until it stops. After Docker starts,
+the script sets the range to 20000–29999, publishes one port from a short-lived
+container, then sets the range to 32768–60999. Docker keeps 20000–29999 for automatic
+ports, and outbound sockets opened afterwards use the higher range. If another
+container publishes a port first, Docker keeps the wrong range and the smoke script
+fails. The smoke script also fails if the outbound range overlaps Docker's.
 
-Docker v29.10.2 skips reserved ports when it assigns one automatically, so only
-publications that request 20000–29999 get that protection. Automatic ports start at
-30000 and can meet outbound sockets ([#2197](https://github.com/thomhurst/Relayer/issues/2197)).
+Reserving the ports with `ip_local_reserved_ports` does not work: Docker v29.10.2 skips
+reserved ports when it assigns one automatically
+([#2197](https://github.com/thomhurst/Relayer/issues/2197)). An outbound socket opened
+while the script runs can still hold a port in Docker's range. Docker tries up to ten
+ports for each publication, so a few such sockets do not fail a container start.
 
 Aspire chooses host ports for the order recovery test, which connects without
 Aspire's proxy. It checks that a port is free and releases it until the service
-starts. Its default range, 10000–32767, assumes outbound ports start at 32768, so
-the range set above let an outbound socket take Kafka's port
+starts. Its default range, 10000–32767, overlaps Docker's automatic ports, so another
+container could take the port first
 ([#2196](https://github.com/thomhurst/Relayer/issues/2196)). CI's test step sets
 `ASPIRE_PROXYLESS_ENDPOINT_PORT_RANGE` to 10000–19999, below every port that Docker
 or the kernel assigns. Keep the two ranges apart when changing either one.
 
-The reservation mitigates [moby/moby#54079](https://github.com/moby/moby/issues/54079),
+The separate ranges mitigate [moby/moby#54079](https://github.com/moby/moby/issues/54079),
 where Docker can exhaust ten bind attempts on occupied outbound ports. The resource
 reaper stays enabled; tests retain dynamic Docker port reservation, parallel
 execution and all broker assertions. It does not promise that an explicitly bound
