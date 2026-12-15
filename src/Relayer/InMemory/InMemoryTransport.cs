@@ -115,15 +115,31 @@ public sealed class InMemoryTransport : ITransport, ITransportSendTracing
     /// <remarks>Ordered endpoints and logs require concurrency equal to Partitions, with one serial receiver per partition.</remarks>
     public void RegisterConsumer(string endpoint, InMemoryReceiveDelegate receive, string? group = null, int concurrency = 1)
     {
+        ThrowIfFrozen();
+        ArgumentNullException.ThrowIfNull(receive);
+        Endpoint(endpoint).Register(receive, group, concurrency);
+    }
+
+    internal void RegisterBatchConsumer(string endpoint, InMemoryBatchReceiveDelegate receive, InMemoryBatchExecutorFactory createExecutor,
+        string? group, int concurrency)
+    {
+        ThrowIfFrozen();
+        Endpoint(endpoint).RegisterBatch(receive, createExecutor, group, concurrency);
+    }
+
+    private void ThrowIfFrozen()
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if (_frozen)
         {
             throw new InvalidOperationException("Register in-memory consumers before the first StartAsync.");
         }
+    }
 
-        ArgumentNullException.ThrowIfNull(receive);
-        Endpoint(endpoint).Register(receive, group, concurrency);
+    internal int GetMaxOutstandingMessages(string endpoint)
+    {
+        return Endpoint(endpoint).MaxOutstandingMessages;
     }
 
     /// <summary>Reads independently owned native dead-letter snapshots.</summary>

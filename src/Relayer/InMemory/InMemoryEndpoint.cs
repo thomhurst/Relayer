@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using Relayer.Pipeline;
@@ -35,6 +36,12 @@ internal sealed class InMemoryEndpoint
     }
 
     internal TransportCapabilities Capabilities
+    {
+        get;
+    }
+
+    // Sends wait once this many messages are unsettled.
+    internal int MaxOutstandingMessages
     {
         get;
     }
@@ -120,6 +127,7 @@ internal sealed class InMemoryEndpoint
         }
 
         var slots = checked(_capacity * options.Partitions);
+        MaxOutstandingMessages = slots;
         _scheduled = new Channel<InMemoryMessage>[options.Partitions];
         _scheduleWake = new ScheduleWake[options.Partitions];
 
@@ -174,6 +182,18 @@ internal sealed class InMemoryEndpoint
 
     internal void Register(InMemoryReceiveDelegate receive, string? group, int concurrency)
     {
+        Register(group, concurrency,
+            (reader, partition) => new InMemorySingleReceiver(this, reader, receive, group, partition));
+    }
+
+    internal void RegisterBatch(InMemoryBatchReceiveDelegate receive, InMemoryBatchExecutorFactory createExecutor, string? group, int concurrency)
+    {
+        Register(group, concurrency,
+            (reader, partition) => new InMemoryBatchReceiver(this, reader, receive, createExecutor, group, partition));
+    }
+
+    private void Register(string? group, int concurrency, Func<InMemoryReadState, int, InMemoryReceiver> createReceiver)
+    {
         ArgumentOutOfRangeException.ThrowIfLessThan(concurrency, 1);
         var ordered = Capabilities.OrderedByKey || Capabilities.ConsumptionModel == ConsumptionModel.Log;
 
@@ -211,7 +231,7 @@ internal sealed class InMemoryEndpoint
 
         for (var i = 0; i < concurrency; i++)
         {
-            _receivers.Add(new(this, _queueReader ?? new(channels[ordered ? i : 0], _wakeup), receive, group, ordered ? i : 0));
+            _receivers.Add(createReceiver(_queueReader ?? new(channels[ordered ? i : 0], _wakeup), ordered ? i : 0));
         }
     }
 
@@ -632,21 +652,9 @@ internal sealed class InMemoryEndpoint
     }
 }
 
-internal sealed class InMemoryReceiver(InMemoryEndpoint endpoint, InMemoryReadState reader,
-    InMemoryReceiveDelegate receive, string? group, int partition)
+internal abstract class InMemoryReceiver(string? group, int partition)
 {
-    private InMemoryMessage? _pending;
-    private bool _manual;
-    private Disposition _settlement;
-    private DateTimeOffset? _settlementRedeliveryAt;
-    private ReadOnlyMemory<KeyValuePair<string, WireString>> _redeliveryHeaders;
-
-    internal ReadOnlyMemory<KeyValuePair<string, WireString>> RedeliveryHeaders =>
-        _redeliveryHeaders.IsEmpty ? _pending!.RedeliveryHeaders : _redeliveryHeaders;
-    private Exception? _loggedSettlementError;
     private long _committed = -1;
-    private TimeSpan _retryDelay;
-    private long _retryStarted;
 
     internal string? Group
     {
@@ -658,76 +666,61 @@ internal sealed class InMemoryReceiver(InMemoryEndpoint endpoint, InMemoryReadSt
         get;
     } = partition;
 
-    internal string PartitionId
+    protected string PartitionId
     {
         get;
     } = partition.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    internal int Attempt
+    internal long CommittedPosition
     {
-        get; private set;
-    } = 1;
-
-    internal long CommittedPosition => Interlocked.Read(ref _committed);
-
-    internal DispositionKind SettlementKind => _manual ? _settlement.Kind : DispositionKind.Unset;
-
-    internal void Settle(Disposition disposition)
-    {
-        using var activity = endpoint.SettlementTracing?.Start(disposition, PartitionId, _pending);
-
-        try
+        get
         {
-            if (_pending is null || _manual)
-            {
-                throw new InvalidOperationException("This native delivery is not active or has already been settled.");
-            }
-
-            _settlementRedeliveryAt = endpoint.ValidateSettlement(disposition);
-            _settlement = disposition;
-            _manual = true;
+            return Interlocked.Read(ref _committed);
         }
-        catch (Exception error)
+        private protected set
         {
-            if (endpoint.SettlementTracing?.Fail(activity, error, _pending) == true)
-            {
-                _loggedSettlementError = error;
-            }
-
-            throw;
+            Interlocked.Exchange(ref _committed, value);
         }
     }
 
-    internal bool TryConsumeLoggedSettlementError(Exception error)
-    {
-        if (!ReferenceEquals(_loggedSettlementError, error))
-        {
-            return false;
-        }
+    internal abstract Task RunAsync(CancellationToken stop, CancellationToken abort);
 
-        _loggedSettlementError = null;
-        return true;
+    internal abstract void Dispose();
+}
+
+internal sealed class InMemorySingleReceiver : InMemoryReceiver
+{
+    private readonly InMemoryReadState _reader;
+    private readonly InMemoryReceiveDelegate _receive;
+    private readonly InMemoryDeliverySlot _slot;
+
+    internal InMemorySingleReceiver(InMemoryEndpoint endpoint, InMemoryReadState reader, InMemoryReceiveDelegate receive,
+        string? group, int partition)
+        : base(group, partition)
+    {
+        _reader = reader;
+        _receive = receive;
+        _slot = new(endpoint, PartitionId);
     }
 
-    internal async Task RunAsync(CancellationToken stop, CancellationToken abort)
+    internal override async Task RunAsync(CancellationToken stop, CancellationToken abort)
     {
-        using var registration = reader.RegisterStop(stop);
+        using var registration = _reader.RegisterStop(stop);
 
         try
         {
             while (!stop.IsCancellationRequested)
             {
-                if (_pending is null)
+                if (_slot.Message is null)
                 {
-                    _pending = await reader.ReadAsync(stop).ConfigureAwait(false);
+                    var message = await _reader.ReadAsync(stop).ConfigureAwait(false);
 
-                    if (reader.IsWakeup(_pending, stop))
+                    if (_reader.IsWakeup(message, stop))
                     {
-                        _pending = null;
                         continue;
                     }
 
-                    Attempt = _pending.QueueAttempt;
+                    _slot.Take(message);
                 }
 
                 if (stop.IsCancellationRequested)
@@ -735,47 +728,23 @@ internal sealed class InMemoryReceiver(InMemoryEndpoint endpoint, InMemoryReadSt
                     break;
                 }
 
-                while (_retryDelay > TimeSpan.Zero)
+                if (_slot.HasRetryDelay)
                 {
-                    var clock = endpoint.Clock;
-                    var remaining = _retryDelay - clock.GetElapsedTime(_retryStarted);
-
-                    if (remaining <= TimeSpan.Zero)
-                    {
-                        _retryDelay = TimeSpan.Zero;
-                        break;
-                    }
-
-                    var delay = remaining > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : remaining;
-
-                    if (clock == TimeProvider.System)
-                    {
-                        // Round up so a fractional remainder cannot become a synchronous busy loop.
-                        delay = TimeSpan.FromMilliseconds(Math.Ceiling(delay.TotalMilliseconds));
-                    }
-                    else if (delay.Ticks % TimeSpan.TicksPerMillisecond != 0)
-                    {
-                        await WaitForCustomTimerAsync(clock, delay, stop).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    await Task.Delay(delay, clock, stop).ConfigureAwait(false);
+                    await _slot.WaitForRetryAsync(stop).ConfigureAwait(false);
                 }
 
-                _manual = false;
-                var delivery = new InMemoryDelivery(this, _pending);
                 Disposition disposition;
                 Exception? receiveError = null;
 
                 try
                 {
-                    disposition = await receive(delivery, abort).ConfigureAwait(false);
+                    disposition = await _receive(_slot.Begin(), abort).ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
-                    if (!_manual)
+                    if (!_slot.IsSettled)
                     {
-                        Attempt++;
+                        _slot.Abandon();
                         throw;
                     }
 
@@ -785,77 +754,28 @@ internal sealed class InMemoryReceiver(InMemoryEndpoint endpoint, InMemoryReadSt
                 }
                 finally
                 {
-                    _loggedSettlementError = null;
+                    _slot.EndProcessing();
                 }
 
-                if (_manual)
+                // The common outcome needs no recorded settlement.
+                if (disposition.Kind == DispositionKind.Complete && !_slot.IsSettled)
                 {
-                    if (disposition.Kind != DispositionKind.SettledByHandler)
-                    {
-                        receiveError = new InvalidOperationException("Return SettledByHandler after manually settling InMemoryDelivery.");
-                    }
-
-                    disposition = _settlement;
+                    CommittedPosition = _slot.Message!.Position;
+                    _slot.Complete();
+                    continue;
                 }
-                else if (disposition.Kind == DispositionKind.SettledByHandler)
+
+                if (_slot.IsSettled && disposition.Kind != DispositionKind.SettledByHandler)
                 {
-                    throw new InvalidOperationException("SettledByHandler requires successful native settlement through InMemoryDelivery.");
+                    receiveError = new InvalidOperationException("Return SettledByHandler after manually settling InMemoryDelivery.");
                 }
 
-                var redeliveryAt = _manual ? _settlementRedeliveryAt : endpoint.ValidateSettlement(disposition);
-
-                if (disposition.Kind == DispositionKind.Redeliver)
+                if (_slot.Resolve(disposition) != DispositionKind.Redeliver)
                 {
-                    if (!disposition.Headers.IsEmpty)
-                    {
-                        _redeliveryHeaders = disposition.Headers;
-                    }
-
-                    Attempt++;
-
-                    if (endpoint.IsUnorderedQueue)
-                    {
-                        _pending.RedeliveryHeaders = RedeliveryHeaders;
-                        _redeliveryHeaders = default;
-                        _pending.QueueAttempt = Attempt;
-                        _pending.DeliverAt = redeliveryAt ?? endpoint.Clock.GetUtcNow();
-
-                        if (_manual)
-                        {
-                            endpoint.EnqueueNativeRedelivery(_pending);
-                        }
-                        else
-                        {
-                            await endpoint.EnqueueAsync(_pending, abort).ConfigureAwait(false);
-                        }
-
-                        _pending = null;
-                    }
-                    else
-                    {
-                        // Keep the ordered partition head until its monotonic redelivery deadline.
-                        _retryDelay = disposition.Delay;
-
-                        if (_retryDelay > TimeSpan.Zero)
-                        {
-                            _retryStarted = endpoint.Clock.GetTimestamp();
-                        }
-                    }
+                    CommittedPosition = _slot.Message!.Position;
                 }
-                else
-                {
-                    if (disposition.Kind == DispositionKind.DeadLetter)
-                    {
-                        endpoint.DeadLetters.Writer.TryWrite(new(delivery, disposition.DeadLetter));
-                        endpoint.Observer?.DeadLettered(delivery, disposition.DeadLetter, endpoint.ReceiveEndpoint);
-                    }
 
-                    Interlocked.Exchange(ref _committed, _pending.Position);
-                    endpoint.Release(_pending);
-                    _pending = null;
-                    _redeliveryHeaders = default;
-                    Attempt = 1;
-                }
+                await _slot.ApplyAsync(abort).ConfigureAwait(false);
 
                 if (receiveError is not null)
                 {
@@ -868,36 +788,9 @@ internal sealed class InMemoryReceiver(InMemoryEndpoint endpoint, InMemoryReadSt
         }
     }
 
-    private static async Task WaitForCustomTimerAsync(TimeProvider clock, TimeSpan delay, CancellationToken stop)
+    internal override void Dispose()
     {
-        stop.ThrowIfCancellationRequested();
-
-        // Task.Delay truncates fractional milliseconds before it calls the custom provider.
-        var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        ITimer timer;
-
-        using (ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow())
-        {
-            timer = clock.CreateTimer(static state => ((TaskCompletionSource)state!).TrySetResult(),
-                elapsed, delay, Timeout.InfiniteTimeSpan);
-        }
-
-        using (timer)
-        {
-            await elapsed.Task.WaitAsync(stop).ConfigureAwait(false);
-        }
-    }
-
-    internal void Dispose()
-    {
-        if (_pending is { } pending)
-        {
-            _pending = null;
-            endpoint.Release(pending);
-        }
-
-        _redeliveryHeaders = default;
-        _loggedSettlementError = null;
+        _slot.Dispose();
     }
 }
 
@@ -948,6 +841,17 @@ internal sealed class InMemoryReadState(Channel<InMemoryMessage> channel, InMemo
         stop.ThrowIfCancellationRequested();
         // Return the channel's source directly. A pooled async wrapper can still allocate when workers migrate.
         return channel.Reader.ReadAsync();
+    }
+
+    internal bool TryRead([MaybeNullWhen(false)] out InMemoryMessage message)
+    {
+        return channel.Reader.TryRead(out message);
+    }
+
+    // The stop wake-up also completes this wait, so it needs no cancellation token.
+    internal ValueTask<bool> WaitToReadAsync()
+    {
+        return channel.Reader.WaitToReadAsync();
     }
 
     internal bool IsWakeup(InMemoryMessage message, CancellationToken stop)

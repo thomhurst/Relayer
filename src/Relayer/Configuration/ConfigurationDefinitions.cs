@@ -307,6 +307,26 @@ public sealed class ConsumerDefinition<TConsumerOptions> : IConsumerDefinition w
                 : _selected.Contains((descriptor.HandlerType, descriptor.MessageType, descriptor.IsBatch));
     }
 
+    // Returns the batch handler, or null for a single-message consumer. The last two arguments complete the suggested fixes.
+    internal HandlerDescriptor? SelectBatchHandler(HandlerRegistry handlers, string transport, string batchCall, string otherPlace)
+    {
+        var selected = handlers.Descriptors.Where(Selects).ToArray();
+        var batchHandler = Array.Find(selected, static handler => handler.IsBatch);
+
+        if (BatchSize <= 1)
+        {
+            return batchHandler is null ? null
+                : throw new InvalidOperationException($"{transport} consumer '{Source}': '{batchHandler.HandlerType}' is a batch handler. Add {batchCall} with a maxSize above 1, or use IHandler<TMessage>.");
+        }
+
+        if (batchHandler is null || selected.Length != 1)
+        {
+            throw new InvalidOperationException($"{transport} consumer '{Source}': Batch requires exactly one IBatchHandler<TMessage> and no other handlers. Remove Batch to use IHandler<TMessage>, or declare the other handlers on {otherPlace}.");
+        }
+
+        return batchHandler;
+    }
+
     /// <inheritdoc />
     public int Concurrency
     {

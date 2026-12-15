@@ -1201,7 +1201,7 @@ public class BatchPipelineTests
         internal static readonly ScopedBaseline Shared = new();
     }
 
-    internal static ServiceProvider Provider(int size = 4, int nativeSize = 10, TimeSpan? sendTimeout = null)
+    internal static ServiceProvider Provider(int size = 4, int nativeSize = 10, TimeSpan? sendTimeout = null, TimeSpan? batchWait = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton<Control>();
@@ -1228,7 +1228,7 @@ public class BatchPipelineTests
                         };
                     }
                 });
-                transport.Consume("source", consumer => consumer.Handler<Handler>().Batch(size, TimeSpan.FromSeconds(10)));
+                transport.Consume("source", consumer => consumer.Handler<Handler>().Batch(size, batchWait ?? TimeSpan.FromSeconds(10)));
             });
         });
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });

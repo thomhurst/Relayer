@@ -52,6 +52,66 @@ The harness leaves transport disposal to dependency injection. A transport regis
 
 For an implementation-type singleton such as `AddSingleton<ITransport, MyTransport>()`, the built-in container selects the constructor and validates its dependencies when `ValidateOnBuild` is enabled. The harness uses a private DI key for the inner transport. If a constructor uses `[ServiceKey]` or inherits a key through parameterless `[FromKeyedServices]`, register the transport separately with the intended key (or as an unkeyed concrete type) and register `ITransport` with a factory that resolves it.
 
+## Test a batch handler
+
+The [in-memory transport](../transports/in-memory.md#batch-handlers) runs batch handlers through the same pipeline as Kafka. Declare the consumer with the same `Batch` call as production. This handler reports one bad message with `item.Fail`:
+
+```csharp
+public sealed class AuditHandler(AuditStore store) : IBatchHandler<AuditEvent>
+{
+    public async ValueTask<BatchResult> HandleAsync(Batch<AuditEvent> batch, CancellationToken cancellationToken)
+    {
+        foreach (var item in batch)
+        {
+            if (item.Message.Actor.Length == 0)
+            {
+                item.Fail(new InvalidOperationException("The event has no actor."));
+                continue;
+            }
+
+            await store.WriteAsync(item.Message, cancellationToken);
+        }
+
+        return BatchResult.Success;
+    }
+}
+```
+
+```csharp
+builder.InMemory("tests", transport =>
+{
+    transport.Send<AuditEvent>("audit");
+    transport.Consume("audit", consumer => consumer
+        .Handler<AuditHandler>()
+        .Batch(100, TimeSpan.Zero)
+        .Failures(new FailureOptions { RetryDelays = [] }));
+});
+```
+
+Send the messages before you start the host. They are then ready together, so the first call receives all of them:
+
+```csharp
+using (var scope = host.Services.CreateScope())
+{
+    var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+    await sender.SendAsync(new AuditEvent("A-1", Actor: "alice"));
+    await sender.SendAsync(new AuditEvent("A-2", Actor: ""));
+}
+
+await host.StartAsync();
+
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+var harness = host.Services.GetRequiredService<RelayerHarness>();
+await harness.WaitForIdleAsync(deadline.Token);
+
+var rejected = harness.Read<AuditEvent>(harness.DeadLettered.Single().Message);
+// rejected.Id is "A-2". The handler stored A-1.
+```
+
+The harness reports each message of a batch separately in `Consumed`, `Failed` and `DeadLettered`. `WaitForConsumedAsync` matches a message once its batch completes, unless that message failed. A message sent while the consumer is running can arrive in a batch of its own, so assert on messages rather than batch sizes in that case.
+
+With a positive wait, a partial batch stays outstanding until the wait ends. `WaitForIdleAsync` then waits for it too. If you configure a manual `TimeProvider`, advance it past the wait.
+
 ## Inspect a whole message flow
 
 For an in-memory test that asserts on every message in a flow, wait for idle before reading the snapshots:

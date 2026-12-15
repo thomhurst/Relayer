@@ -134,8 +134,10 @@ transport.Consume("audit", consumer => consumer
     .Batch(maxSize: 10, maxWait: TimeSpan.FromMilliseconds(20)));
 ```
 
-`BatchReceiveExecutor` needs a positive `maxWait`. `BuildBatch` also accepts `TimeSpan.Zero`, for a native
-client that delivers ready batches itself.
+A `maxWait` of `TimeSpan.Zero` processes the messages that are ready. `BatchReceiveExecutor` then asks for the
+first delivery with `Timeout.InfiniteTimeSpan`, so an idle consumer does not poll, and for each later one with
+`TimeSpan.Zero`. A native batch executor gets `Timeout.InfiniteTimeSpan`: wait for at least one delivery, then
+return the ones that are ready.
 
 The transport composes one homogeneous batch handler at startup. Select its generated
 `BatchHandlerDescriptor<T>` once; do not use reflection to find its message contract.

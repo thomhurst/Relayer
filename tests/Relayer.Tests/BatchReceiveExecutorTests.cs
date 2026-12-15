@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.Pipeline;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Tests;
 
@@ -103,6 +104,41 @@ public class BatchReceiveExecutorTests
         await Assert.That(calls).IsEqualTo(2);
         await Assert.That(await executor.ReceiveAsync(output)).IsEqualTo(0);
         await Assert.That(calls).IsEqualTo(3);
+    }
+
+    [Test]
+    public async Task Zero_wait_waits_for_the_first_delivery_then_takes_only_ready_ones()
+    {
+        await using var provider = BatchPipelineTests.Provider(4, 1, batchWait: TimeSpan.Zero);
+        var waits = new List<TimeSpan>();
+        var executor = new BatchReceiveExecutor<int>(provider, "test", BatchPipelineTests.Definition(provider), "audit", singleReceive: (destination, wait, _) =>
+        {
+            waits.Add(wait);
+
+            if (waits.Count == 3)
+            {
+                return new(0);
+            }
+
+            destination.Span[0] = waits.Count;
+            return new(1);
+        });
+        await Assert.That(await executor.ReceiveAsync(new int[4])).IsEqualTo(2);
+        await Assert.That(waits).IsEquivalentTo(new[] { Timeout.InfiniteTimeSpan, TimeSpan.Zero, TimeSpan.Zero }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task Zero_wait_lets_a_native_executor_wait_for_the_first_delivery()
+    {
+        await using var provider = BatchPipelineTests.Provider(4, 10, batchWait: TimeSpan.Zero);
+        TimeSpan? observed = null;
+        var executor = new BatchReceiveExecutor<int>(provider, "test", BatchPipelineTests.Definition(provider), "audit", (_, wait, _) =>
+        {
+            observed = wait;
+            return new(1);
+        });
+        await Assert.That(await executor.ReceiveAsync(new int[4])).IsEqualTo(1);
+        await Assert.That(observed).IsEqualTo(Timeout.InfiniteTimeSpan);
     }
 
     [Test]
