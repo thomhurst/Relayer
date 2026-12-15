@@ -70,10 +70,11 @@ class ImpactPlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 impact_plan.selected_projects([entry(tests, targetFrameworks=bad)], {tests}, "net10.0")
 
-    def test_postgres_needs_kafka_and_pubsub_smoke_needs_docker_without_mtp(self):
+    def test_projects_enable_only_the_services_they_need(self):
         for project, expected in (
             ("Relayer.Outbox.PostgreSql.Tests", {"tests", "docker", "postgres", "kafka"}),
             ("Relayer.GooglePubSub.AotSmoke", {"pubsub", "docker", "emulator"}),
+            ("Relayer.Aspire.Tests", {"tests", "docker", "aspire"}),
             ("Future.Tests", {"tests", "docker"}),
         ):
             flags, _ = self.render({f"tests/{project}/{project}.csproj"})
