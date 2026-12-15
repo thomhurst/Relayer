@@ -40,11 +40,11 @@ internal sealed class SenderPool(SendPipeline pipeline)
 
     private SlotPool<PooledSender> CreatePool()
     {
-        var pool = new SlotPool<PooledSender>(capacity: 64);
+        var pool = new SlotPool<PooledSender>(capacity: SendRetention.MaxIdle);
 
         for (var i = 0; i < 64; i++)
         {
-            pool.TryReturn(new(this, _pipeline), i);
+            pool.TryReturn(new(this, _pipeline));
         }
 
         return pool;

@@ -6,13 +6,13 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class SlotPoolBenchmarks
 {
-    [Params(1, 130, 512)]
+    [Params(1, 64, 130, 512, 1024)]
     public int Concurrency
     {
         get; set;
     }
 
-    [Params(256, int.MaxValue)]
+    [Params(256, 1024)]
     public int Capacity
     {
         get; set;

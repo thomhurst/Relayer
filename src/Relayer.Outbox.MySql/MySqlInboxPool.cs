@@ -62,7 +62,7 @@ internal sealed class MySqlInboxPool(MySqlOutboxOptions options) : IDisposable
                     return item;
                 }
             }
-            // Same high-water-mark strategy as SendTracing: warm bursts reuse all observed concurrency.
+            // High-water-mark retention: warm bursts reuse all observed concurrency.
             var next = Volatile.Read(ref segment.Next);
 
             if (next is null)

@@ -83,6 +83,12 @@ internal static class SendRouteTimeout
     }
 }
 
+internal static class SendRetention
+{
+    /// <summary>Idle send state kept per pool. Covers native clients that allow about 1,000 unconfirmed sends.</summary>
+    internal const int MaxIdle = 1024;
+}
+
 internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 {
     private readonly ITransport _transport;
@@ -99,7 +105,7 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
     private readonly MessageEnvelope _envelope;
     private readonly SendTracing? _tracing;
     private readonly string _wireType;
-    private readonly SlotPool<Operation> _operations = new(capacity: 64);
+    private readonly SlotPool<Operation> _operations = new(capacity: SendRetention.MaxIdle);
     private readonly bool _isTombstone;
     // Set once at startup, before the route is published, when the destination is chosen per message.
     private Func<TMessage, string>? _selector;
@@ -218,7 +224,8 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
     private void Return(Operation operation)
     {
         // Large messages and bursts cannot permanently enlarge the idle pool (D52).
-        if (operation.CanRetain && _operations.TryReturn(operation))
+        if (operation.CanRetain &&
+            (operation.IsCompact ? _operations.TryReturn(operation) : _operations.TryReturnToPage(operation)))
         {
             return;
         }
@@ -258,6 +265,9 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
 
         internal bool CanRetain => _body.Capacity <= 64 * 1024 && _key.Capacity <= 4 * 1024 &&
             _headers.CanRetain && Options.CanRetain;
+
+        // Only small bodies are kept at full pool capacity; larger ones stay limited to the pool's first page.
+        internal bool IsCompact => _body.Capacity <= 16 * 1024;
 
         internal CancellationTokenSource Timeout
         {

@@ -5,7 +5,7 @@ public class SlotPoolTests
     [Test]
     [Arguments(32)]
     [Arguments(64)]
-    public async Task Retains_every_item_across_multiple_pages(int pageSize)
+    public async Task Retains_every_item_beyond_the_first_page(int pageSize)
     {
         var pool = new SlotPool<object>(pageSize);
         var items = Enumerable.Range(0, pageSize * 3 + 1).Select(_ => new object()).ToArray();
@@ -42,7 +42,7 @@ public class SlotPoolTests
     [Arguments(1)]
     [Arguments(65)]
     [Arguments(256)]
-    public async Task Capacity_limits_retention_including_a_partial_last_page(int capacity)
+    public async Task Capacity_limits_retention_including_overflow(int capacity)
     {
         var pool = new SlotPool<object>(capacity: capacity);
         var retained = new HashSet<object>();
@@ -70,7 +70,7 @@ public class SlotPoolTests
     }
 
     [Test]
-    public async Task Concurrent_returns_publish_each_item_once_when_pages_grow()
+    public async Task Concurrent_returns_publish_each_item_once_beyond_the_first_page()
     {
         var pool = new SlotPool<object>(pageSize: 2);
         var items = Enumerable.Range(0, 130).Select(_ => new object()).ToArray();
@@ -97,6 +97,39 @@ public class SlotPoolTests
         }
 
         await Assert.That(rented.SetEquals(items)).IsTrue();
+    }
+
+    [Test]
+    public async Task Concurrent_returns_never_exceed_the_capacity()
+    {
+        var pool = new SlotPool<object>(pageSize: 2, capacity: 100);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returns = Enumerable.Range(0, 400).Select(async _ =>
+        {
+            await start.Task;
+            return pool.TryReturn(new object());
+        }).ToArray();
+        start.SetResult();
+        var accepted = (await Task.WhenAll(returns)).Count(retained => retained);
+        var rented = 0;
+
+        while (pool.TryRent() is not null)
+        {
+            rented++;
+        }
+
+        await Assert.That(rented).IsEqualTo(accepted);
+        await Assert.That(rented).IsEqualTo(100);
+    }
+
+    [Test]
+    public async Task Page_only_returns_never_use_the_overflow()
+    {
+        var pool = new SlotPool<object>(pageSize: 1, capacity: 2);
+        await Assert.That(pool.TryReturnToPage(new object())).IsTrue();
+        await Assert.That(pool.TryReturnToPage(new object())).IsFalse();
+        await Assert.That(pool.TryRent()).IsNotNull();
+        await Assert.That(pool.TryRent()).IsNull();
     }
 
     [Test]

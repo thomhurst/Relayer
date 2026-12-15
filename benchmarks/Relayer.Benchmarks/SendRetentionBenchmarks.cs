@@ -15,7 +15,7 @@ public class SendRetentionBenchmarks
     private ValueTask[] _pending = null!;
     private byte[] _body = null!;
 
-    [Params(1, 64, 128)]
+    [Params(1, 64, 128, 1024)]
     public int Concurrency
     {
         get; set;

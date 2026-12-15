@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Options;
 using Relayer.TestFixtures;
@@ -70,10 +71,11 @@ public class SendTracingPoolTests
     }
 
     [Test]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(true, true)]
-    public async Task Overlapping_sends_reuse_preparation_storage_after_warmup(bool batch, bool createSpans)
+    [Arguments(false, false, 128)]
+    [Arguments(true, false, 128)]
+    [Arguments(true, true, 128)]
+    [Arguments(false, false, 1000)]
+    public async Task Overlapping_sends_reuse_preparation_storage_after_warmup(bool batch, bool createSpans, int overlapping)
     {
         using var tracing = new MessageTracing(Options.Create(new TracingOptions { CreateSpansForBatches = createSpans }), []);
         using var listener = new ActivityListener
@@ -91,7 +93,7 @@ public class SendTracingPoolTests
             Destination = "orders"
         }, sink.Send, sink.SendBatch);
         var messages = new[] { new OutgoingMessage("orders", new byte[] { 1 }), new("orders", new byte[] { 2 }) };
-        var pending = new ValueTask[128];
+        var pending = new ValueTask[overlapping];
         long allocated = 0;
 
         for (var round = 0; round < 4; round++)
@@ -117,6 +119,33 @@ public class SendTracingPoolTests
         }
 
         await Assert.That(allocated).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Completed_burst_retains_at_most_1024_states()
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        using var ambient = new Activity("request").Start();
+        var sink = new AllocationSink { Completion = new() };
+        var send = new SendTracing(tracing, new()
+        {
+            System = "test.native",
+            Destination = "orders"
+        }, sink.Send, sink.SendBatch);
+        var message = new OutgoingMessage("orders", new byte[] { 1 });
+        var pending = Enumerable.Range(0, 1100).Select(_ => send.SendAsync(message)).ToArray();
+        sink.Completion.SetResult();
+
+        foreach (var operation in pending)
+        {
+            await operation;
+        }
+
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var pool = typeof(SendTracing).GetField("_states", Flags)!.GetValue(send)!;
+        var slots = (object?[])pool.GetType().GetField("_slots", Flags)!.GetValue(pool)!;
+        var overflow = (System.Collections.ICollection)pool.GetType().GetField("_overflow", Flags)!.GetValue(pool)!;
+        await Assert.That(slots.Count(state => state is not null) + overflow.Count).IsEqualTo(1024);
     }
 
     [Test]
