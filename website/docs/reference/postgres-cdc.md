@@ -117,8 +117,8 @@ commit have completed. Npgsql sends feedback on its native status interval. Fail
 checkpointed because their rows remain durable for maintenance. Database failures and cancelled
 dispatches preserve the earlier checkpoint. Restart can revisit rows, and claims skip rows already
 deleted or claimed. Delivery is **at-least-once**. Broker acceptance followed by a crash before
-database commit can deliver the same ID and body again. Use the [consumer inbox](ef-core-inbox.md)
-for deduplication.
+database commit can deliver the same ID and body again. Use the [EF Core](ef-core-inbox.md) or
+[ADO.NET/Dapper](postgres-outbox.md#atomic-consumer-inbox) consumer inbox for deduplication.
 
 Monitor slot activity, `confirmed_flush_lsn`, retained WAL and disk capacity. A stopped reader retains WAL;
 server retention limits can invalidate a slot. Restore capture through your database operations procedure,

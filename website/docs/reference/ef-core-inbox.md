@@ -156,7 +156,9 @@ commits, the duplicate skips the handler and completes normally. If it rolls bac
 delivery inserts its own inbox row and runs the handler.
 
 Handler errors, failed saves, failed outbox writes and cancellation roll back the transaction before
-normal failure handling. A requested `ISettlementFeature.Retry` or `DeadLetter` also rolls back
+normal failure handling. PostgreSQL discards a transaction after any failed statement, even if the handler catches
+the exception from a raw SQL command; the delivery then fails with error `25P02` instead of completing without its work.
+A requested `ISettlementFeature.Retry` or `DeadLetter` also rolls back
 business changes, inbox and outbox; `Complete` commits. `RequestedDisposition` exposes the pending
 request to transaction middleware; custom `ISettlementFeature` implementations must supply this
 property. Make settlement requests before the handler and inner middleware

@@ -16,14 +16,14 @@ boundaries. [SQL Server](ef-core-outbox.md#sql-server) and [MySQL](ef-core-outbo
 and ADO.NET/Dapper writers configured with a dispatch-store name.
 [Ordered PostgreSQL dispatch and lane leases](ordered-dispatch.md) are implemented separately.
 [Leased recovery and cleanup](postgres-maintenance.md) are available separately.
-[Inbox deduplication](ef-core-inbox.md) is implemented
-through the EF Core consumer boundary, separately from the read/claim store contract.
+Inbox deduplication for [EF Core](ef-core-inbox.md) and [ADO.NET/Dapper](postgres-outbox.md#atomic-consumer-inbox)
+consumers is implemented separately from the read/claim store contract.
 
 ## Relational database integration support {#database-integration-support}
 
 | Database | EF Core outbox | EF Core inbox boundary | ADO.NET/Dapper outbox | ADO.NET/Dapper inbox boundary |
 | --- | --- | --- | --- | --- |
-| PostgreSQL | Implemented | Implemented | Implemented | Planned |
+| PostgreSQL | Implemented | Implemented | Implemented | Implemented |
 | SQL Server | Implemented | Implemented | Implemented | Implemented |
 | MySQL | Implemented | Planned | Implemented | Implemented |
 
@@ -174,8 +174,8 @@ worker. Release worker resources before disposing the database fixture, includin
 ### Inbox transaction boundaries
 
 For inbox transaction boundaries, also link `tests/Shared/InboxContractTests.cs`, derive from
-`InboxContractTests` and add `[InheritsTests]`. The PostgreSQL/EF adapter lives in
-`tests/Relayer.Outbox.PostgreSql.Tests/InboxTests.cs`. Each fixture creates independent consumer hosts against
+`InboxContractTests` and add `[InheritsTests]`. The PostgreSQL adapters live in
+`tests/Relayer.Outbox.PostgreSql.Tests`: `InboxTests.cs` for EF Core and `AdoNetInboxTests.cs` for ADO.NET. Each fixture creates independent consumer hosts against
 one database and reads committed business, inbox and outbox counts through a separate native connection.
 Each consumer uses the real consume pipeline, exposes its instrumentation and invocation/send counts, and
 supports hooks after business writes and before native settlement. The adapter must verify that the handler

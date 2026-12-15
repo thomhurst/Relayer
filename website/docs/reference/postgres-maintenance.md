@@ -131,7 +131,7 @@ retained row counts and database load.
 System-clock idle waits round fractional milliseconds up. A custom `TimeProvider`
 with finer timer precision receives the exact remaining wait.
 
-Retention applies to existing tables. The [EF Core consumer boundary](ef-core-inbox.md) supplies inbox recording;
+Retention applies to existing tables. The [EF Core](ef-core-inbox.md) and [ADO.NET/Dapper](postgres-outbox.md#atomic-consumer-inbox) consumer boundaries supply inbox recording;
 [Poison management](postgres-store.md#poison-rows-and-key-release) supplies inspection, redrive and explicit purge. Dead rows with an active ordered key barrier are retained until management releases them.
 
 **Inbox retention bounds deduplication.** After deletion, an old identity can invoke its consumer again.

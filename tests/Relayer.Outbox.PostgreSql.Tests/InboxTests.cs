@@ -39,6 +39,41 @@ public class InboxTests : InboxContractTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task Swallowed_sql_error_fails_the_delivery_instead_of_losing_its_work(bool outbox, bool nativeRetries)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services(outbox, retries: nativeRetries);
+        var control = provider.GetRequiredService<Control>();
+        control.Outbox = false;
+        control.AfterSave = async context =>
+        {
+            // PostgreSQL aborts the transaction here, and would answer COMMIT with ROLLBACK without an error.
+            try
+            {
+                await context.Services.GetRequiredService<OrdersContext>().Database.ExecuteSqlRawAsync("SELECT 1 / 0");
+            }
+            catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.DivisionByZero)
+            {
+            }
+        };
+        var pipeline = Pipeline(provider, inbox: !outbox).Build();
+        var message = Message();
+        var failure = await Assert.That(async () => await Deliver(pipeline, message)).Throws<PostgresException>();
+        await Assert.That(failure!.SqlState).IsEqualTo(PostgresErrorCodes.InFailedSqlTransaction);
+
+        control.AfterSave = null;
+        await Deliver(pipeline, message);
+        await Assert.That(control.Invocations).IsEqualTo(2);
+        await Assert.That(await database.Count("inbox")).IsEqualTo(1L);
+        await Assert.That(await database.Orders()).IsEqualTo(1L);
+    }
+
+    [Test]
     public async Task Orders_model_is_ready_before_concurrent_database_work()
     {
         var options = new DbContextOptionsBuilder<OrdersContext>().UseNpgsql("Host=unused").Options;

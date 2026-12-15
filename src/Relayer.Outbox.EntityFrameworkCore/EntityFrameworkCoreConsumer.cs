@@ -99,6 +99,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
                     operation.CommitVerification = verification;
                 }
 
+                await settings.Configuration.PrepareConsumerCommitAsync(transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellation).ConfigureAwait(false);
             }
         }

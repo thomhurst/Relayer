@@ -74,6 +74,14 @@ public sealed class PostgreSqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuida
         return PostgreSqlSchedulingRegistration.Guidance(ordered);
     }
 
+    internal string? Schema => _options.Schema;
+
+    internal string TablePrefix => _options.TablePrefix;
+
+    /// <summary>The active transaction for ADO.NET/Dapper business commands, or null outside a unit.</summary>
+    /// <remarks>During consumer handling Relayer owns completion. Use Connection to create commands; do not dispose or complete the transaction.</remarks>
+    public DbTransaction? CurrentTransaction => IsActive ? _transaction : null;
+
     /// <inheritdoc />
     public bool IsActive => _transaction is { IsActive: true };
 

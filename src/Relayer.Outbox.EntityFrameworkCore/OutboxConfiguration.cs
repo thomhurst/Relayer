@@ -94,6 +94,13 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract bool HasTransactionEnded(DbTransaction transaction);
 
+    // Runs after the handler, before the consumer commits. A provider whose commit can succeed without keeping the work
+    // makes it fail here.
+    internal virtual Task PrepareConsumerCommitAsync(DbTransaction transaction, CancellationToken cancellationToken)
+    {
+        return Task.CompletedTask;
+    }
+
     internal abstract void Committed(List<BufferedOutboxMessage> rows, int count);
 
     // The DbContext options method that registers this provider's outbox, for error messages.

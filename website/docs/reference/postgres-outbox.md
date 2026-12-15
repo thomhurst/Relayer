@@ -1,6 +1,6 @@
 ---
 title: PostgreSQL transactions and Dapper
-description: "Commit business changes and buffered messages atomically through a PostgreSQL outbox transaction."
+description: "Commit business changes, buffered messages and the inbox record atomically with ADO.NET or Dapper on PostgreSQL."
 ---
 
 `Relayer.Outbox.PostgreSql` registers a scoped `PostgreSqlOutbox` and `IOutboxEnlistment`.
@@ -9,7 +9,7 @@ all messages in one PostgreSQL insert, then commits the native transaction conta
 No broker send occurs inside the transaction. Use the [named writer registration](#named-direct-dispatch)
 to notify the direct-dispatch worker after commit.
 [Ordered PostgreSQL dispatch and lane leases](ordered-dispatch.md) are available through separate registration.
-[Inbox deduplication](ef-core-inbox.md) is available through the EF Core consumer boundary.
+To handle each message once, use the [atomic consumer inbox](#atomic-consumer-inbox).
 Use [EF Core enlistment](ef-core-outbox.md) instead when EF owns the transaction.
 
 ## Registration
@@ -107,6 +107,70 @@ The connection overload requires an already open connection and leaves it open a
 The data source overload closes its opened connection on commit, rollback, failure or disposal, without
 disposing the application-owned data source. Disposing the borrowed connection view does not dispose the native
 connection. Both overloads accept an optional native `IsolationLevel` unchanged.
+
+## Atomic consumer inbox
+
+Let Relayer own the transaction around a message handler. Your changes, the inbox record and outgoing
+messages then commit together, and a repeated delivery skips the handler. Deploy the
+[schema](postgres-schema.md), which includes the inbox table, and [register the outbox](#registration). Then add the
+boundary to the consumer before any other middleware:
+
+```csharp
+using Relayer.Outbox.PostgreSql;
+
+kafka.Consume("orders", consumer =>
+{
+    consumer.Options.Group = "billing";
+    consumer.ConfigurePipeline(pipeline =>
+        pipeline.PostgreSql(dataSource, "orders.billing", inbox: true));
+    consumer.Handler<OrderPlacedHandler>();
+});
+```
+
+In the handler, run your commands on the connection of the current transaction:
+
+```csharp
+using Dapper;
+using Relayer;
+using Relayer.Outbox.PostgreSql;
+
+public sealed class OrderPlacedHandler(PostgreSqlOutbox outbox, ISender sender) : IHandler<OrderPlaced>
+{
+    public async ValueTask HandleAsync(OrderPlaced message, MessageContext context, CancellationToken cancellationToken)
+    {
+        await outbox.CurrentTransaction!.Connection!.ExecuteAsync(new CommandDefinition(
+            "INSERT INTO invoices (order_id) VALUES (@OrderId)", new { message.OrderId },
+            cancellationToken: cancellationToken));
+        await sender.SendAsync(new InvoiceCreated(message.OrderId), cancellationToken: cancellationToken);
+    }
+}
+```
+
+- **Data source.** It stays application-owned, and its Npgsql configuration is used unchanged. It must target the
+  database that has the Relayer tables.
+- **Identity.** A message is identified by the consumer name and its original UUIDv7 message ID. Use the same
+  name on every replica and after every restart. Names are case-sensitive, and different consumers can process the same message.
+- **Completion.** Return from the handler to commit. Calling `Commit` or `Rollback` on the transaction throws, and
+  disposing it fails the delivery. An exception, cancellation, or a retry or dead-letter request rolls everything back
+  before the [failure policy](../guides/failure-handling.md) runs.
+- **Duplicates.** A concurrent duplicate waits for the first delivery. It skips the handler after a commit and runs it
+  after a rollback. Each skipped duplicate records `relayer.inbox.duplicates`.
+- **Swallowed SQL errors.** PostgreSQL discards a transaction after any failed statement, even if the handler catches
+  the exception. Relayer then fails the delivery with error `25P02` instead of completing the message. To continue after an
+  expected error, use `ON CONFLICT`, or run `SAVEPOINT` before the statement and `ROLLBACK TO SAVEPOINT` after the error.
+  Messages that you send between the two are not removed by that rollback.
+- **Without an inbox.** Omit `inbox: true` to get one transaction for your changes and outgoing messages. Every redelivery
+  then runs the handler.
+
+Pass an `isolationLevel` to change the native default. With Repeatable Read or Serializable, PostgreSQL reports a
+conflict (`40001`) for some concurrent duplicates and application changes. The boundary does not retry conflicts itself;
+configure retries in the failure policy, which reruns the whole handler in a new transaction. If the connection fails during
+commit, the outcome is unknown. Redelivery is safe, because the inbox record shows whether the commit succeeded.
+
+The boundary supports consumers that handle one message at a time, not batch consumers. Deleting inbox records ends their
+protection, so set [inbox retention](postgres-maintenance.md) longer than your redelivery window. With
+[tenancy](tenant-stores.md), each delivery uses the schema and prefix of its tenant's outbox options in the one
+database of this data source.
 
 ## Durability and recovery
 
