@@ -69,16 +69,17 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
             var consumer = (ConsumerDefinition<GooglePubSubConsumerOptions>)declaration;
             var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
             var endpoint = new MessagingEndpoint { System = "gcp_pubsub", Destination = transport.TopicFor(consumer.Source), Subscription = consumer.Source };
+            var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = "gcp_pubsub",
+                Destination = endpoint.Destination,
+                Subscription = endpoint.Subscription
+            });
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
                 .Tracing(tracing, endpoint)
-                .Telemetry(provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
-                {
-                    System = "gcp_pubsub",
-                    Destination = endpoint.Destination,
-                    Subscription = endpoint.Subscription
-                }));
+                .Telemetry(telemetry);
             var worker = transport.CreateConsumer(consumer.Source, consumer.Options.Settings);
             pipeline.Settle(worker.SettleContextAsync);
             pipeline.ConfigureConsumer(provider, consumer);
@@ -91,7 +92,14 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 }
             }
 
-            var receive = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(pipeline.Build(consumer.Concurrency), new("ce-"), consumer.Concurrency);
+            var consume = pipeline.Build(consumer.Concurrency);
+
+            if (consumer.Options.CircuitBreaker is { } circuit)
+            {
+                worker.ConfigureCircuit(circuit, consume, telemetry, provider.GetService<TimeProvider>() ?? TimeProvider.System);
+            }
+
+            var receive = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(consume, new("ce-"), consumer.Concurrency);
             worker.Receive = receive.ProcessAsync;
             workers.Add(worker);
         }
