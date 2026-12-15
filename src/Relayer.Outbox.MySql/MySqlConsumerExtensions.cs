@@ -1,6 +1,5 @@
 using System.Data;
 using System.Runtime.CompilerServices;
-using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using MySqlConnector;
 using Relayer.Pipeline;
@@ -23,14 +22,7 @@ public static class MySqlConsumerExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(dataSource);
-        ArgumentException.ThrowIfNullOrWhiteSpace(consumer);
-        // Strict encoding prevents two invalid UTF-16 identities from becoming the same replacement bytes.
-        var identity = new UTF8Encoding(false, true).GetBytes(consumer);
-
-        if (identity.Length > 768)
-        {
-            throw new ArgumentException("MySQL consumer identities must fit in 768 UTF-8 bytes.", nameof(consumer));
-        }
+        var identity = MySqlInbox.EncodeConsumer(consumer);
 
         return builder.Use(services =>
         {

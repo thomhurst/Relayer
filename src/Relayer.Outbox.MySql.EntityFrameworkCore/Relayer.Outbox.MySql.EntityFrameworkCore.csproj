@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>MySQL provider for Relayer's EF Core outbox, for EF Core providers that use MySqlConnector.</Description>
+    <Description>MySQL provider for Relayer's EF Core outbox and inbox, for EF Core providers that use MySqlConnector.</Description>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Outbox.MySql.Tests" />

@@ -47,7 +47,7 @@ public class EntityFrameworkCoreRegistrationTests
         using var scope = provider.CreateScope();
         var builder = new DbContextOptionsBuilder().UseSqlServer(ConnectionString);
         await Assert.That(() => builder.AddRelayerOutbox(scope.ServiceProvider)).Throws<InvalidOperationException>()
-            .WithMessageContaining("For a SQL Server outbox, use Relayer.Outbox.SqlServer.EntityFrameworkCore");
+            .WithMessageContaining("For SQL Server, use Relayer.Outbox.SqlServer.EntityFrameworkCore");
     }
 
     [Test]

@@ -466,8 +466,8 @@ The MySQL integration differs from PostgreSQL in these ways:
   them before it writes the messages. A mismatch fails the commit and rolls back the business changes.
 - After a deadlock, MySQL rolls back the complete transaction, not only the failed save. A later commit then fails. Roll
   back and retry the complete unit, as [Retrying execution strategies](#retrying-execution-strategies) shows.
-- The EF Core consumer inbox and sagas do not support MySQL. Consumers can use the
-  [ADO.NET or Dapper inbox](mysql-store.md#atomic-consumer-inbox).
+- Message consumers register the [EF Core consumer inbox](ef-core-inbox.md#mysql) with `MySqlEntityFrameworkCore`.
+  Sagas do not support MySQL.
 
 ### MySQL migration
 
