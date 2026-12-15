@@ -252,8 +252,14 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
             return null;
         }
 
-        _batch ??= configuration!.CreateBatch();
-        _batch.Prepare(transaction, configuration!.InsertSql);
+        var batch = configuration!.PrepareBatch(_batch, transaction);
+
+        if (!ReferenceEquals(batch, _batch))
+        {
+            _batch?.Dispose();
+            _batch = batch;
+        }
+
         // A single context already buffers in send order. Shared transactions can interleave
         // sends across contexts; merge their reusable rows before the database assigns seq.
         foreach (var state in _contexts)
@@ -396,7 +402,6 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
 
 internal sealed class OutboxContext(DbContext context, OutboxConfiguration configuration)
 {
-    private const string SchedulingError = "Scheduled EF Core outbox sends require a matching due-row dispatch worker for the selected DbContext database, schema, table prefix and ordered lane count. Register matching maintenance or ordered dispatch for that store.";
     // Scheduling is scoped to this DbContext even when several contexts share options.
     private (DbConnection? Connection, string? ConnectionString, string? Database) _schedulingTarget;
     private (bool Unordered, bool Ordered) _writerScheduling;
@@ -644,7 +649,7 @@ internal sealed class OutboxContext(DbContext context, OutboxConfiguration confi
 
         if ((_scheduled.Unordered && !unordered) || (_scheduled.Ordered && !ordered))
         {
-            throw new InvalidOperationException(SchedulingError);
+            throw new InvalidOperationException(Configuration.SchedulingError);
         }
     }
 
@@ -659,7 +664,7 @@ internal sealed class OutboxContext(DbContext context, OutboxConfiguration confi
 
         if (scheduled && !(record.Message.OrderingKey is not null ? SupportsOrderedScheduling : SupportsScheduling))
         {
-            throw new InvalidOperationException(SchedulingError);
+            throw new InvalidOperationException(Configuration.SchedulingError);
         }
 
         if (Configuration.TenantBinding is { } tenant)

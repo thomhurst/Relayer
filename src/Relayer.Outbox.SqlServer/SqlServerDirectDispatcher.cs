@@ -68,12 +68,14 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         if (!StringComparer.OrdinalIgnoreCase.Equals(writer.DataSource, _dataSource) ||
             !StringComparer.Ordinal.Equals(writer.Database, _database))
         {
-            throw new InvalidOperationException("The SQL Server outbox transaction and its direct dispatcher must use the same server and database.");
+            throw new InvalidOperationException("The SQL Server outbox transaction and its direct dispatcher must use the same server and database. " +
+                $"The transaction uses database '{writer.Database}' on '{writer.DataSource}'; the dispatcher uses '{_database}' on '{_dataSource}'. " +
+                "Set the same Data Source and Initial Catalog in both connection strings.");
         }
     }
 
     // Called only after durable commit. Queue pressure and shutdown cannot make a committed transaction fail.
-    internal void Committed(List<SqlServerBufferedMessage> rows, int count)
+    internal void Committed(List<BufferedOutboxMessage> rows, int count)
     {
         // Take moves unordered rows out of the source, so read ordered lanes first.
         _ordered?.Committed(rows, count);

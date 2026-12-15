@@ -108,6 +108,8 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D95](#d95-kafka-validation-reports-invalid-topic-names-without-topic-creation) | Kafka validation reports invalid topic names without topic creation | Accepted |
 | [D96](#d96-jetstream-validation-reads-consumer-limits-from-the-live-stream) | JetStream validation reads consumer limits from the live stream | Accepted |
 | [D97](#d97-retries-stop-at-the-failure-counter-limit) | Retries stop at the failure counter limit | Accepted |
+| [D99](#d99-kafka-batch-handlers-take-the-batches-dekaf-has-ready) | Kafka batch handlers take the batches Dekaf has ready | Accepted |
+| [D100](#d100-sql-server-ef-core-reuses-the-sql-server-write-path) | SQL Server EF Core reuses the SQL Server write path | Accepted |
 
 ---
 
@@ -1224,7 +1226,7 @@ buffer and dispose the uncommitted native transaction. A lost commit acknowledge
 outcome. Cancellation remains native: some server-side bulk-copy waits may require the server response or
 native timeout before returning ([SqlClient #4965](https://github.com/dotnet/SqlClient/issues/4965)).
 No parallel cancellation/retry engine is added. Completed Task read results and byte/character storage are reused after warmup at the streaming boundary. Benchmarks expose
-native allocations separately from owned-buffer copying. Enlistment does not add SQL Server EF Core,
+native allocations separately from owned-buffer copying. Enlistment does not add SQL Server EF Core (added by D100),
 inbox, workers, scheduling or maintenance; future scheduling through ISender fails until a matching
 worker exists. See the [SQL Server guide](../website/docs/reference/sqlserver-store.md).
 
@@ -2078,8 +2080,8 @@ Tenant-selected contexts retain delivery-scope validation before opening a trans
 
 **Pre-release compatibility.** PostgreSQL applications must replace their EF outbox package reference
 with `Relayer.Outbox.PostgreSql.EntityFrameworkCore` and rebuild because registration types move
-assemblies. Existing namespaces, option types and method call sites remain. SQL Server and MySQL EF
-support is still planned; the site's [support matrix](../website/docs/reference/outbox-stores.md#database-integration-support)
+assemblies. Existing namespaces, option types and method call sites remain. D100 adds SQL Server;
+MySQL EF support is still planned. The site's [support matrix](../website/docs/reference/outbox-stores.md#database-integration-support)
 is the source of truth for available combinations.
 
 ## D77. Batch items report their own failures
@@ -2318,3 +2320,17 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 **Consequences.** Key ordering stays the default, so a batch holds one key and topics with mostly unique keys get batches of one. Applications that want large batches choose the native partition ordering. A retried item runs after later items of its batch; handlers that need strict order also fail the later items with the same key.
 
 **Alternative rejected.** Accepting a positive wait as an upper bound that Dekaf always meets early would start the consumer, but silently ignore the setting.
+
+## D100. SQL Server EF Core reuses the SQL Server write path
+
+**Context.** D76 separated EF Core transaction coordination from PostgreSQL. #2203 adds SQL Server. SqlClient supplies the transaction, `SqlBulkCopy` and dispatch primitives that D47 and D49 already use. EF Core's SQL Server provider supplies savepoints and the retrying execution strategy.
+
+**Decision.** `Relayer.Outbox.SqlServer.EntityFrameworkCore` plugs SQL Server into the shared coordinator. It writes with D47's bulk copy on EF Core's native `SqlTransaction` and wakes the existing SQL Server workers after commit. It adds no writer, worker or retry engine.
+
+SQL Server buffers use the core's `BufferedOutboxMessage`, as PostgreSQL does, so the coordinator and the dispatcher exchange the same rows without a copy. The provider configuration prepares its batch for a native transaction; the shared batch contract has no provider types.
+
+Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayerSqlServerOutbox`). An application can then reference both provider packages without ambiguous calls. `EnlistRelayerOutbox` and `HasRelayerOutbox` apply to every provider, so they move to the neutral package. Type forwards and hidden members keep compiled callers working.
+
+Scheduled sends fail at enqueue, as they do in the SQL Server ADO.NET outbox. D46's trimming and Native AOT restriction applies.
+
+**Consequences.** PostgreSQL call sites do not change. Saga persistence and the EF Core consumer inbox remain PostgreSQL-only. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.

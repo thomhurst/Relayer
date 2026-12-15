@@ -22,6 +22,7 @@
     <Project Path="src/Relayer.AmazonSqs/Relayer.AmazonSqs.csproj" />
     <Project Path="src/Relayer.AmazonSqs.HealthChecks/Relayer.AmazonSqs.HealthChecks.csproj" />
     <Project Path="src/Relayer.Outbox.SqlServer/Relayer.Outbox.SqlServer.csproj" />
+    <Project Path="src/Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
     <Project Path="src/Relayer.RabbitMQ/Relayer.RabbitMQ.csproj" />
     <Project Path="src/Relayer.RabbitMQ.HealthChecks/Relayer.RabbitMQ.HealthChecks.csproj" />
     <Project Path="src/Relayer.Nats/Relayer.Nats.csproj" />

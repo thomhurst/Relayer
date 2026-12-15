@@ -1,25 +1,34 @@
-using System.Buffers;
 using System.Collections;
 using System.Data;
 using System.Data.Common;
-using System.Data.SqlTypes;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Microsoft.Data.SqlClient;
 
 namespace Relayer.Outbox.SqlServer;
 
 // SqlBulkCopy consumes this reusable DbDataReader directly. No DataTable, parameter-per-row SQL or private batching engine.
-internal sealed class SqlServerOutboxBatch : DbDataReader
+internal sealed class SqlServerOutboxBatch : DbDataReader, IOutboxBatch
 {
-    private SqlBulkCopy? _copy;
-    private List<SqlServerBufferedMessage>? _rows;
-    private int _count;
-    private int _index;
-    private SqlCommand? _reserve;
+    private const int SequenceColumn = 11;
+    private static readonly string[] s_columns = ["id", "lane", "ordering_key", "transport", "destination", "message_type", "headers", "body", "created_at", "deliver_at", "tenant_id"];
+
+    private readonly List<BufferedOutboxMessage> _rows = [];
+    private SqlTransaction? _transaction;
+    private string _table = "";
+    private string _sequenceName = "";
+    private bool _ordered;
+    private int _index = -1;
     private long _firstSequence;
+
+    // Bulk copy writes each value before it reads the next row, so one set of boxed fields serves every row.
+    private readonly byte[] _id = new byte[16];
+    private readonly object _lane = 0;
+    private readonly object _createdAt = default(DateTimeOffset);
+    private readonly object _deliverAt = default(DateTimeOffset);
     private readonly object _sequence = 0L;
-    private readonly string[] _columns = ["id", "lane", "ordering_key", "transport", "destination", "message_type", "headers", "body", "created_at", "deliver_at", "tenant_id"];
+    private char[] _key = [];
     private readonly PayloadTextReader _text;
     private readonly PayloadStream _stream;
 
@@ -30,45 +39,70 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
         _stream = new(reads);
     }
 
-    internal void Prepare(SqlTransaction transaction, string table, List<SqlServerBufferedMessage> rows, int count, string? sequence = null)
+    internal void Prepare(SqlTransaction transaction, string table, string sequence)
     {
-        _copy = new(transaction.Connection!, SqlBulkCopyOptions.CheckConstraints | SqlBulkCopyOptions.FireTriggers, transaction)
-        {
-            DestinationTableName = table,
-            EnableStreaming = true
-        };
-        // Explicit mappings omit server-owned defaults (attempts, status and fencing).
-        for (var i = 0; i < _columns.Length; i++)
-        {
-            _copy.ColumnMappings.Add(i, _columns[i]);
-        }
-        // sp_sequence_get_range is the native range allocator. Assign its values by the reader's
-        // send position, independent of the query planner or bulk-copy insertion order.
-        if (sequence is not null)
-        {
-            _copy.ColumnMappings.Add(11, "seq");
-            _reserve = new SqlCommand("sys.sp_sequence_get_range", transaction.Connection, transaction) { CommandType = CommandType.StoredProcedure };
-            _reserve.Parameters.Add("@sequence_name", SqlDbType.NVarChar, 776).Value = sequence;
-            _reserve.Parameters.Add("@range_size", SqlDbType.BigInt).Value = (long)count;
-            _reserve.Parameters.Add("@range_first_value", SqlDbType.Variant).Direction = ParameterDirection.Output;
-        }
-
-        _rows = rows;
-        _count = count;
-        _index = -1;
+        Clear();
+        _transaction = transaction;
+        _table = table;
+        _sequenceName = sequence;
     }
 
-    internal void Execute()
+    // Borrows the rows until execution finishes.
+    public void AddRange(ReadOnlySpan<BufferedOutboxMessage> rows)
+    {
+        foreach (var row in rows)
+        {
+            _rows.Add(row);
+            _ordered |= row.Lane is not null;
+        }
+    }
+
+    private SqlBulkCopy CreateCopy()
+    {
+        var copy = new SqlBulkCopy(_transaction!.Connection!, SqlBulkCopyOptions.CheckConstraints | SqlBulkCopyOptions.FireTriggers, _transaction)
+        {
+            DestinationTableName = _table,
+            EnableStreaming = true
+        };
+
+        // Explicit mappings omit server-owned defaults (attempts, status and fencing).
+        for (var i = 0; i < s_columns.Length; i++)
+        {
+            copy.ColumnMappings.Add(i, s_columns[i]);
+        }
+
+        if (_ordered)
+        {
+            copy.ColumnMappings.Add(SequenceColumn, "seq");
+        }
+
+        return copy;
+    }
+
+    // sp_sequence_get_range is the native range allocator. Assign its values by the reader's
+    // send position, independent of the query planner or bulk-copy insertion order.
+    private SqlCommand CreateReserve()
+    {
+        var reserve = new SqlCommand("sys.sp_sequence_get_range", _transaction!.Connection, _transaction) { CommandType = CommandType.StoredProcedure };
+        reserve.Parameters.Add("@sequence_name", SqlDbType.NVarChar, 776).Value = _sequenceName;
+        reserve.Parameters.Add("@range_size", SqlDbType.BigInt).Value = (long)_rows.Count;
+        reserve.Parameters.Add("@range_first_value", SqlDbType.Variant).Direction = ParameterDirection.Output;
+        return reserve;
+    }
+
+    public void Execute()
     {
         try
         {
-            if (_reserve is not null)
+            if (_ordered)
             {
-                _reserve.ExecuteNonQuery();
-                _firstSequence = (long)_reserve.Parameters["@range_first_value"].Value;
+                using var reserve = CreateReserve();
+                reserve.ExecuteNonQuery();
+                _firstSequence = (long)reserve.Parameters["@range_first_value"].Value;
             }
 
-            _copy!.WriteToServer(this);
+            using var copy = CreateCopy();
+            copy.WriteToServer(this);
         }
         finally
         {
@@ -78,17 +112,19 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ExecuteAsync(CancellationToken cancellationToken)
+    public async ValueTask ExecuteAsync(CancellationToken cancellationToken)
     {
         try
         {
-            if (_reserve is not null)
+            if (_ordered)
             {
-                await _reserve.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                _firstSequence = (long)_reserve.Parameters["@range_first_value"].Value;
+                using var reserve = CreateReserve();
+                await reserve.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                _firstSequence = (long)reserve.Parameters["@range_first_value"].Value;
             }
 
-            await _copy!.WriteToServerAsync(this, cancellationToken).ConfigureAwait(false);
+            using var copy = CreateCopy();
+            await copy.WriteToServerAsync(this, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -98,31 +134,65 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
 
     private void Clear()
     {
-        _reserve?.Dispose();
-        _reserve = null;
-        _copy?.Close();
-        _copy = null;
+        _transaction = null;
         _text.Reset(default);
         _stream.Reset(default);
-        _rows = null;
-        _count = 0;
+        _rows.Clear();
+        OutboxBufferRetention.Trim(_rows);
+        _ordered = false;
         _index = -1;
+
+        if (_key.Length > 4096)
+        {
+            _key = [];
+        }
     }
 
     public override bool Read()
     {
-        return ++_index < _count;
+        return ++_index < _rows.Count;
     }
 
     public override object GetValue(int i)
     {
-        if (i != 11)
-        {
-            return _rows![_index].GetValue(i);
-        }
+        var row = _rows[_index];
 
-        Unsafe.Unbox<long>(_sequence) = checked(_firstSequence + _index);
-        return _sequence;
+        switch (i)
+        {
+            case 0:
+                row.Id.TryWriteBytes(_id, bigEndian: true, out _);
+                return _id;
+            case 1:
+                return row.Lane is { } lane ? Box(_lane, lane) : DBNull.Value;
+            case 2:
+                return row.OrderingKey is null ? DBNull.Value : _text;
+            case 3:
+                return row.Transport;
+            case 4:
+                return row.Destination;
+            case 5:
+                return row.MessageType;
+            // Bulk copy streams the max-length columns through GetStream and GetTextReader.
+            case 6:
+            case 7:
+                return _stream;
+            case 8:
+                return Box(_createdAt, row.CreatedAt);
+            case 9:
+                return row.DeliverAt is { } deliverAt ? Box(_deliverAt, deliverAt) : DBNull.Value;
+            case 10:
+                return (object?)row.TenantId ?? DBNull.Value;
+            case SequenceColumn:
+                return Box(_sequence, checked(_firstSequence + _index));
+            default:
+                throw new ArgumentOutOfRangeException(nameof(i));
+        }
+    }
+
+    private static object Box<T>(object box, T value) where T : struct
+    {
+        Unsafe.Unbox<T>(box) = value;
+        return box;
     }
 
     public override bool IsDBNull(int i)
@@ -130,11 +200,11 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
         return GetValue(i) == DBNull.Value;
     }
 
-    public override int FieldCount => _reserve is null ? 11 : 12;
+    public override int FieldCount => _ordered ? 12 : 11;
 
     public override bool IsClosed => false;
 
-    public override bool HasRows => _count != 0;
+    public override bool HasRows => _rows.Count != 0;
 
     public override IEnumerator GetEnumerator()
     {
@@ -166,15 +236,25 @@ internal sealed class SqlServerOutboxBatch : DbDataReader
 
     public override Stream GetStream(int ordinal)
     {
-        _stream.Reset(((ArrayBufferWriter<byte>)GetValue(ordinal)).WrittenMemory);
+        _stream.Reset(ordinal == 6 ? _rows[_index].Headers : _rows[_index].Body);
         return _stream;
     }
 
     public override TextReader GetTextReader(int ordinal)
     {
-        var value = GetValue(ordinal);
-        _text.Reset(value is SqlChars chars ? chars.Buffer.AsMemory(0, checked((int)chars.Length)) : ((string)value).AsMemory());
+        _text.Reset(ordinal == 2 ? DecodeKey(_rows[_index].OrderingKey!.Value.Span) : ((string)GetValue(ordinal)).AsMemory());
         return _text;
+    }
+
+    private ReadOnlyMemory<char> DecodeKey(ReadOnlySpan<byte> utf8)
+    {
+        // UTF-8 never decodes to more UTF-16 code units than it has bytes.
+        if (_key.Length < utf8.Length)
+        {
+            _key = new char[utf8.Length];
+        }
+
+        return _key.AsMemory(0, Encoding.UTF8.GetChars(utf8, _key));
     }
 
     // Native bulk copy uses ordinal mappings, scalar GetValue and sequential streams for max-length columns.

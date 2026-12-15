@@ -10,6 +10,7 @@
     <Compile Include="../Shared/OutboxMaintenanceContractTests.cs" Link="OutboxMaintenanceContractTests.cs" />
     <Compile Include="../Shared/InboxContractTests.cs" Link="InboxContractTests.cs" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
+    <Compile Include="../Relayer.Outbox.PostgreSql.Tests/InitializeRelationalModel.cs" Link="InitializeRelationalModel.cs" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <PackageReference Include="Dapper" />
@@ -18,6 +19,7 @@
     <ProjectReference Include="../Relayer.Outbox.CrashProbe/Relayer.Outbox.CrashProbe.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
     <ProjectReference Include="../../src/Relayer.Outbox.SqlServer/Relayer.Outbox.SqlServer.csproj" />
+    <ProjectReference Include="../../src/Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
   </ItemGroup>
 </Project>

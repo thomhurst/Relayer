@@ -6,12 +6,12 @@ description: "Durable row reads, fenced claims, memory ownership and optional he
 The core package defines `IOutboxStore`, `OutboxRecord`, `OutboxReadRequest` and `OutboxClaim` for database
 integration authors. These contracts, the optional health adapter and [PostgreSQL schema scripts](postgres-schema.md)
 are implemented, together with [PostgreSQL durable reads and fenced claims](postgres-store.md)
-and [EF Core transaction enlistment for PostgreSQL](ef-core-outbox.md).
+and [EF Core transaction enlistment for PostgreSQL and SQL Server](ef-core-outbox.md).
 [SQL Server](sqlserver-store.md) and [MySQL](mysql-store.md) each provide a separate durable outbox package.
 Both support ADO.NET/Dapper enlistment, atomic consumer inbox, commit-triggered unordered dispatch,
 ordered dispatch with database-sequenced lanes and fenced leases, leased recovery, poison-row handling
 and bounded dead/inbox retention. Their provider pages describe explicit schema upgrades and integration
-boundaries; EF Core integration for these providers remains planned.
+boundaries. [SQL Server also supports EF Core writers](ef-core-outbox.md#sql-server); EF Core integration for MySQL remains planned.
 [Unordered PostgreSQL direct dispatch](direct-dispatch.md) is available after commit for both EF Core
 and ADO.NET/Dapper writers configured with a dispatch-store name.
 [Ordered PostgreSQL dispatch and lane leases](ordered-dispatch.md) are implemented separately.
@@ -24,11 +24,12 @@ through the EF Core consumer boundary, separately from the read/claim store cont
 | Database | EF Core outbox | EF Core inbox boundary | ADO.NET/Dapper outbox | ADO.NET/Dapper inbox boundary |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | Implemented | Implemented | Implemented | Planned |
-| SQL Server | Planned | Planned | Implemented | Implemented |
+| SQL Server | Implemented | Planned | Implemented | Implemented |
 | MySQL | Planned | Planned | Implemented | Implemented |
 
 PostgreSQL EF integration uses `Relayer.Outbox.PostgreSql.EntityFrameworkCore` and the native Npgsql EF
-provider. Its provider-neutral coordination dependency, `Relayer.Outbox.EntityFrameworkCore`, supplies
+provider. SQL Server EF integration uses `Relayer.Outbox.SqlServer.EntityFrameworkCore` and
+`Microsoft.EntityFrameworkCore.SqlServer`. Their provider-neutral coordination dependency, `Relayer.Outbox.EntityFrameworkCore`, supplies
 no database commands or provider registration on its own. The PostgreSQL ADO.NET integration uses
 `Relayer.Outbox.PostgreSql`; SQL Server uses `Relayer.Outbox.SqlServer`, and MySQL uses
 `Relayer.Outbox.MySql`. An inbox table in a schema script does not by itself provide a consumer boundary.

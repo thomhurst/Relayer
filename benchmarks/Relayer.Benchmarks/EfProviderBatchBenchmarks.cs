@@ -13,6 +13,7 @@ public class EfProviderBatchBenchmarks
     private NpgsqlConnection _connection = null!;
     private NpgsqlTransaction _transaction = null!;
     private PostgreSqlOutboxBatch _native = null!;
+    private PostgreSqlOutboxConfiguration _configuration = null!;
     private IOutboxBatch _provider = null!;
     private BufferedOutboxMessage _row = null!;
     private BufferedOutboxMessage[] _rows = null!;
@@ -31,10 +32,10 @@ public class EfProviderBatchBenchmarks
             ?? throw new InvalidOperationException("Set RELAYER_BENCHMARK_POSTGRES to a disposable PostgreSQL benchmark database."));
         await _connection.OpenAsync();
         _transaction = await _connection.BeginTransactionAsync();
-        var configuration = new PostgreSqlOutboxConfiguration(new());
-        _insert = configuration.InsertSql;
+        _configuration = new(new());
+        _insert = _configuration.InsertSql;
         _native = new();
-        _provider = configuration.CreateBatch();
+        _provider = _configuration.PrepareBatch(null, _transaction);
         _row = new();
         _row.Copy(new(Guid.CreateVersion7(), "events", "benchmark;v=1",
             new OutgoingMessage("orders", new byte[256], default), DateTimeOffset.UtcNow), 32);
@@ -58,7 +59,7 @@ public class EfProviderBatchBenchmarks
     [Benchmark]
     public void ProviderBuffer()
     {
-        _provider.Prepare(_transaction, _insert);
+        _configuration.PrepareBatch(_provider, _transaction);
         _provider.AddRange(_rows);
     }
 

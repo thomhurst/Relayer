@@ -51,7 +51,7 @@ internal sealed class PostgreSqlOutboxBatch : IOutboxBatch
         _command.Parameters.AddWithValue("tenants", NpgsqlDbType.Array | NpgsqlDbType.Text, _tenants);
     }
 
-    public void Prepare(DbTransaction transaction, string insertSql)
+    internal void Prepare(DbTransaction transaction, string insertSql)
     {
         Clear();
         _command.Connection = (NpgsqlConnection)transaction.Connection!;

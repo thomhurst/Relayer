@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Data;
 using BenchmarkDotNet.Attributes;
 using Microsoft.Data.SqlClient;
@@ -12,7 +11,7 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class SqlServerOutboxBufferBenchmarks
 {
-    private readonly SqlServerBufferedMessage _row = new();
+    private readonly BufferedOutboxMessage _row = new();
     private OutboxRecord _record;
 
     [Params(256, 4096)]
@@ -35,9 +34,9 @@ public class SqlServerOutboxBufferBenchmarks
     public int CopyAndRelease()
     {
         _row.Copy(_record, 32);
-        var size = ((ArrayBufferWriter<byte>)_row.GetValue(6)).WrittenCount + ((ArrayBufferWriter<byte>)_row.GetValue(7)).WrittenCount;
+        var size = _row.Headers.Length + _row.Body.Length;
         _row.Clear();
-        return checked((int)size);
+        return size;
     }
 }
 

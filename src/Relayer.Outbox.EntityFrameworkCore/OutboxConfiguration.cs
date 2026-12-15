@@ -72,6 +72,11 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract (bool Unordered, bool Ordered) GetScheduling(DbConnection writer);
 
+    internal abstract string SchedulingError
+    {
+        get;
+    }
+
     internal abstract void ValidateProvider(string? providerName);
 
     internal virtual void ValidateWriter(DbContext context)
@@ -85,24 +90,35 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract OutboxConfiguration? FindConfiguration(IDbContextOptions options);
 
-    internal abstract IOutboxBatch CreateBatch();
+    // Reuses the scope's batch when it belongs to this provider, otherwise returns a new one.
+    internal abstract IOutboxBatch PrepareBatch(IOutboxBatch? current, DbTransaction transaction);
 
     internal abstract bool HasTransactionEnded(DbTransaction transaction);
 
-    internal string InsertSql
-    {
-        get; init;
-    } = null!;
-
     internal abstract void Committed(List<BufferedOutboxMessage> rows, int count);
 
-    internal abstract IExecutionStrategy CreateConflictStrategy(DbContext context);
+    // The consumer boundary validates its provider before it uses these members.
+    internal virtual IExecutionStrategy CreateConflictStrategy(DbContext context)
+    {
+        throw ConsumerUnsupported();
+    }
 
-    internal abstract ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
-        DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken);
+    internal virtual ValueTask<(bool Inserted, ulong TransactionId)> InsertInboxAsync(SlotPool<DbCommand> commands, DbConnection connection,
+        DbTransaction transaction, string consumer, Guid id, bool captureTransactionId, CancellationToken cancellationToken)
+    {
+        throw ConsumerUnsupported();
+    }
 
-    internal abstract ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
-        ulong transactionId, CancellationToken cancellationToken);
+    internal virtual ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
+        ulong transactionId, CancellationToken cancellationToken)
+    {
+        throw ConsumerUnsupported();
+    }
+
+    private static NotSupportedException ConsumerUnsupported()
+    {
+        return new("The EF Core consumer inbox supports only PostgreSQL.");
+    }
 
     internal static EntityFrameworkCoreConsumerSettings ValidateConsumer(DbContext context, bool inbox,
         OutboxConfiguration fallback, bool explicitOptions, bool requireOutbox)

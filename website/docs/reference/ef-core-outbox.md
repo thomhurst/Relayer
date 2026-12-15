@@ -1,7 +1,11 @@
 ---
 title: EF Core transaction enlistment
-description: "Persist outgoing messages atomically with PostgreSQL business changes using EF Core interceptors."
+description: "Persist outgoing messages atomically with PostgreSQL or SQL Server business changes using EF Core interceptors."
 ---
+
+Relayer supports PostgreSQL and SQL Server. This page describes PostgreSQL first. Transactions, retries
+and several contexts work the same way on SQL Server; see [SQL Server](#sql-server) for its package,
+registration and differences.
 
 Reference `Relayer.Outbox.PostgreSql.EntityFrameworkCore` for the Npgsql EF Core integration.
 It depends on `Relayer.Outbox.EntityFrameworkCore` for provider-neutral transaction coordination and on
@@ -103,10 +107,8 @@ Named options and scoped snapshots each get their own instance, so configuring a
 preserves the default settings.
 
 Context pooling, concurrent use of one service scope and ambient
-`TransactionScope` enlistment are not supported. Relayer supports EF Core outbox enlistment only for
-PostgreSQL. For other providers, see [SQL Server schema tooling and ADO.NET enlistment](sqlserver-store.md)
-or [MySQL transactional enqueue with ADO.NET or Dapper](mysql-store.md#transactional-enqueue-with-adonet-or-dapper).
-EF Core integration for SQL Server and MySQL remains planned.
+`TransactionScope` enlistment are not supported. EF Core integration for MySQL remains planned; until then, use
+[MySQL transactional enqueue with ADO.NET or Dapper](mysql-store.md#transactional-enqueue-with-adonet-or-dapper).
 
 `AddDbContextPool` and `AddPooledDbContextFactory` reuse options and interceptors across application
 scopes. Relayer's interceptors must share the current `ISender` scope's outbox coordinator so sends,
@@ -272,7 +274,7 @@ applies the strategy to the complete handler automatically. It verifies an unkno
 the transaction that inserted the inbox row. The following manual pattern is for units of work
 outside that consumer boundary.
 
-When Npgsql uses `EnableRetryOnFailure()`, an implicit save with buffered messages fails before opening
+When the provider uses `EnableRetryOnFailure()`, an implicit save with buffered messages fails before opening
 a transaction, with a Relayer error explaining the required explicit transaction. Wrap the entire unit
 in EF's execution strategy. Creating a fresh DI scope and DbContext on each attempt avoids carrying
 tracked state between attempts:
@@ -301,6 +303,96 @@ attempts. Pass the token supplied to the delegate to the operations within each 
 Synchronous `Execute`, `SaveChanges` and transaction methods follow the same pattern. Do not carry
 tracked entities or buffered messages from a failed attempt into the next attempt. A connection failure
 during commit can leave the outcome unknown; retries still require application-level idempotency.
+
+## SQL Server
+
+Reference `Relayer.Outbox.SqlServer.EntityFrameworkCore`. It depends on `Relayer.Outbox.EntityFrameworkCore` for
+transaction coordination and on [`Relayer.Outbox.SqlServer`](sqlserver-store.md) for storage and dispatch.
+Use `Microsoft.EntityFrameworkCore.SqlServer` version 10 on .NET 10 or version 11 on .NET 11.
+[SQL Server's Native AOT and trimming restriction](sqlserver-store.md) applies to this package too.
+
+Deploy the schema with a [migration](#sql-server-migration) or your own tooling, then register the context and the store with the same connection string:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+using Relayer.Outbox.EntityFrameworkCore;
+
+services.AddDbContext<OrdersDbContext>(options => options.UseSqlServer(connectionString));
+services.AddRelayer(relayer =>
+{
+    relayer.UseSqlServerOutbox<OrdersDbContext>(connectionString);
+    // Register message types, transports, routes and consumers here.
+});
+```
+
+`UseSqlServerOutbox<TContext>` registers enlistment,
+[unordered direct dispatch](sqlserver-store.md#commit-triggered-unordered-dispatch),
+[ordered dispatch](sqlserver-store.md#ordered-dispatch) and
+[recovery and retention](sqlserver-store.md#recovery-poison-rows-and-retention) together. Select the context and
+send exactly as shown in [Save without an explicit transaction](#save-without-an-explicit-transaction) and
+[Explicit transactions](#explicit-transactions). At commit, Relayer writes all buffered messages with one native
+`SqlBulkCopy` on the same transaction as the business changes.
+
+Pass `EntityFrameworkCoreOutboxOptions` to set the store name, schema, table prefix, lanes, ordered lease duration
+and attempt limit. Without a `Schema`, the tables are in `dbo`. `SqlServerDirectDispatchOptions`,
+`SqlServerOrderedDispatchOptions` and `SqlServerMaintenanceOptions` tune the workers; leave their store settings
+unset. To classify retryable send failures, set `RetrySendFailure` to the same delegate on the ordered dispatch and
+maintenance options. Direct dispatch then uses it too. Call `UseSqlServerOutbox` once per context to share one store between several contexts.
+
+For separate writer and worker deployments, use the individual registrations. Enlistment alone stores messages
+without starting a worker:
+
+```csharp
+services.AddRelayerSqlServerEntityFrameworkCoreOutbox();
+services.AddDbContext<OrdersDbContext>((provider, options) =>
+    options.UseSqlServer(connectionString).AddRelayerSqlServerOutbox(provider));
+```
+
+`AddRelayerSqlServerEntityFrameworkCoreOutbox` also accepts an `IConfiguration` section. Add the
+[SQL Server workers](sqlserver-store.md#commit-triggered-unordered-dispatch) to the hosts that dispatch, and set
+`DispatchStoreName` on the context options to wake them after commit.
+
+The SQL Server integration differs from PostgreSQL in these ways:
+
+- The context and the workers must use the same server and database. The worker connection string must name the
+  database (`Initial Catalog`). When a worker is registered, Relayer compares the `Data Source` text and the
+  database name before it writes the messages. A mismatch fails the commit and rolls back the business changes.
+- Scheduled sends are not supported. A send with a delivery time fails when you enqueue it. Use
+  `SendWithoutOutboxAsync` with a transport that schedules natively.
+- EF Core does not create savepoints when the connection string enables `MultipleActiveResultSets`. A failed save in
+  an explicit transaction then requires a rollback of the complete transaction.
+- `SqlBulkCopy` has its own [30-second timeout](sqlserver-store.md#adonet-and-dapper-transactions). The EF Core command
+  timeout does not change it.
+- The [EF Core consumer inbox](ef-core-inbox.md) and [sagas](../guides/sagas.md) do not support SQL Server. For
+  consumer deduplication, use the [ADO.NET consumer inbox](sqlserver-store.md#atomic-consumer-inbox).
+
+### SQL Server migration
+
+Call `CreateRelayerSqlServerSchema` from a migration that your application owns. It runs the same idempotent script as
+`SqlServerOutboxSchema.CreateScript`:
+
+```csharp
+using Microsoft.EntityFrameworkCore.Migrations;
+using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Outbox.SqlServer;
+
+public partial class AddRelayerOutbox : Migration
+{
+    protected override void Up(MigrationBuilder migrationBuilder)
+    {
+        migrationBuilder.CreateRelayerSqlServerSchema(new SqlServerOutboxOptions
+        {
+            Schema = "messaging",
+            TablePrefix = "orders_"
+        });
+    }
+}
+```
+
+Use the schema and table prefix from your `EntityFrameworkCoreOutboxOptions`. The tables stay outside the EF model, so
+EF Core does not generate changes for them. There is no automatic `Down` operation, because it would delete undelivered messages.
 
 ## PostgreSQL Serializable isolation
 
@@ -368,13 +460,16 @@ when tenancy is registered.
 Header codec version 1 uses little-endian Int32 version and count, followed by name/value pairs, each
 with an Int32 byte length and UTF-8 bytes. Header order and duplicate names are preserved. Ordered rows
 use FNV-1a over the UTF-8 ordering key, modulo the configured lane count; unordered rows have a null lane.
-The writer passes reusable column lists to one `unnest` insert, with a fixed parameter count for large batches.
+The PostgreSQL writer passes reusable column lists to one `unnest` insert, with a fixed parameter count for large batches.
+The SQL Server writer streams the same rows to one `SqlBulkCopy`.
 
 The enlistment pipeline uses no reflection or runtime code generation. EF Core and its provider still
 require their own supported compiled-model/query setup for Native AOT; the database transaction tests
 run under the JIT and do not establish end-to-end EF Native AOT support.
 
 ### Declared scheduling requirements
+
+This section applies to PostgreSQL. The SQL Server integration does not support scheduled sends.
 
 For `SendRouteOptions.RequiredDeliveryDelay` fallback, register matching [maintenance](postgres-maintenance.md) or [ordered dispatch](ordered-dispatch.md) workers. Keep the global `EntityFrameworkCoreOutboxOptions` used by startup validation consistent with the participating DbContext's schema, prefix and lane count. A scheduled send requires a worker for the selected DbContext's PostgreSQL host, port, database, schema and table prefix. An ordered send also requires a worker with the same lane count. Relayer checks the writer when you enqueue the send and checks the committing connection before writing the buffered rows. Direct commit dispatch alone cannot deliver future schedules. See [send requirements](../guides/sending.md) for native limits and transaction guarantees.
 

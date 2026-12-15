@@ -28,7 +28,7 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
     private readonly string _acquire, _renew, _read, _highWater, _deleteDead, _deleteInbox, _depth;
     private readonly string _sweeperResource, _cleanupResource;
     private readonly OutboxRecord[] _rows;
-    private readonly List<SqlServerBufferedMessage> _buffers = [];
+    private readonly List<BufferedOutboxMessage> _buffers = [];
     private readonly OutboxDispatchBatch _batch = new();
     private readonly byte[] _after = new byte[16], _through = new byte[16];
     private bool _hasAfter, _hasThrough;

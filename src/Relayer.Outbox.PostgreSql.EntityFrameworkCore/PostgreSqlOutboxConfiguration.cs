@@ -18,6 +18,11 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         get;
     }
 
+    internal string InsertSql
+    {
+        get;
+    }
+
     internal string InboxInsertSql
     {
         get;
@@ -60,18 +65,8 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
 
     internal static void ValidateOptions(EntityFrameworkCoreOutboxOptions options)
     {
-        options.TenantBinding?.Validate();
+        OutboxOptionsValidator.ValidateCommon(options);
         PostgreSqlOutboxSchema.ValidateIdentifiers(options.Schema, options.TablePrefix);
-
-        if (options.Lanes <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "Lanes must be positive.");
-        }
-
-        if (options.DispatchStoreName is not null)
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(options.DispatchStoreName);
-        }
     }
 
     // Bound retention even when applications supply a different schema for every tenant.
@@ -143,7 +138,7 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
     {
         if (providerName != "Npgsql.EntityFrameworkCore.PostgreSQL")
         {
-            throw new InvalidOperationException($"Relayer.Outbox.PostgreSql.EntityFrameworkCore requires the Npgsql.EntityFrameworkCore.PostgreSQL provider; configured provider: '{providerName ?? "none"}'. Configure UseNpgsql on this DbContext. SQL Server and MySQL EF Core integrations are planned; use their ADO.NET integrations instead.");
+            throw new InvalidOperationException($"Relayer.Outbox.PostgreSql.EntityFrameworkCore requires the Npgsql.EntityFrameworkCore.PostgreSQL provider; configured provider: '{providerName ?? "none"}'. Configure UseNpgsql on this DbContext. For a SQL Server outbox, use Relayer.Outbox.SqlServer.EntityFrameworkCore. MySQL EF Core integration is planned; use its ADO.NET integration instead.");
         }
     }
 
@@ -171,6 +166,8 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         return options.FindExtension<PostgreSqlOutboxConfiguration>();
     }
 
+    internal override string SchedulingError => "Scheduled EF Core outbox sends require a matching due-row dispatch worker for the selected DbContext database, schema, table prefix and ordered lane count. Register matching maintenance or ordered dispatch for that store.";
+
     internal override (bool Unordered, bool Ordered) GetScheduling(DbConnection writer)
     {
         if (RegisteredScheduling == default)
@@ -191,9 +188,11 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         Dispatcher?.ValidateConnection(((NpgsqlTransaction)transaction).Connection!);
     }
 
-    internal override IOutboxBatch CreateBatch()
+    internal override IOutboxBatch PrepareBatch(IOutboxBatch? current, DbTransaction transaction)
     {
-        return new PostgreSqlOutboxBatch();
+        var batch = current as PostgreSqlOutboxBatch ?? new();
+        batch.Prepare(transaction, InsertSql);
+        return batch;
     }
 
     internal override IExecutionStrategy CreateConflictStrategy(DbContext context)

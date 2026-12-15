@@ -71,7 +71,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
     }
 
     // Called only after durable commit. Wakes an idle scan when a ready keyed row lands on a lane this instance owns.
-    internal void Committed(List<SqlServerBufferedMessage> rows, int count)
+    internal void Committed(List<BufferedOutboxMessage> rows, int count)
     {
         var assigned = _coordinator.Assigned;
 

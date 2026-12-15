@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using Relayer.Outbox;
@@ -12,7 +13,7 @@ namespace Relayer.Outbox.SqlServer;
 /// <remarks>Use one unit at a time in a scope. Commit through the returned transaction, and use its Connection for Dapper commands.</remarks>
 public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisposable
 {
-    private readonly List<SqlServerBufferedMessage> _rows = [];
+    private readonly List<BufferedOutboxMessage> _rows = [];
     private readonly SqlServerOutboxBatch.CompletedReads? _reads;
     private SqlServerOutboxBatch? _batch;
     private readonly string _table;
@@ -22,7 +23,6 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
     private readonly SqlServerDirectDispatcher? _dispatcher;
     private SqlServerOutboxTransaction? _transaction;
     private int _count;
-    private bool _ordered;
     private bool _disposed;
 
     /// <summary>Creates a scoped SQL Server enlistment using validated options.</summary>
@@ -120,7 +120,7 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
             throw new InvalidOperationException("Begin a SQL Server outbox transaction before sending via the outbox.");
         }
 
-        SqlServerBufferedMessage.Validate(record);
+        BufferedOutboxMessage.Validate(record);
 
         if (_count == _rows.Count)
         {
@@ -128,7 +128,6 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         }
 
         _rows[_count].Copy(record, _lanes);
-        _ordered |= record.Message.OrderingKey is not null;
         _count++;
         return ValueTask.CompletedTask;
     }
@@ -141,13 +140,14 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
         }
 
         _batch ??= new(_reads);
-        _batch.Prepare(transaction, _table, _rows, _count, _ordered ? _sequence : null);
+        _batch.Prepare(transaction, _table, _sequence);
+        _batch.AddRange(CollectionsMarshal.AsSpan(_rows)[.._count]);
         return _batch;
     }
 
     internal OutboxCommitObservation? ObserveCommit()
     {
-        return _instrumentation?.ObserveOutboxCommit(_rows, _count, static row => row.Id);
+        return _instrumentation?.ObserveOutboxCommit(_rows, _count);
     }
 
     internal void Committed()
@@ -175,7 +175,6 @@ public sealed class SqlServerOutbox : IOutboxEnlistment, IDisposable, IAsyncDisp
 
         OutboxBufferRetention.Trim(_rows);
         _count = 0;
-        _ordered = false;
         _transaction = null;
     }
 
