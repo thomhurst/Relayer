@@ -144,7 +144,7 @@ pass `inbox: true`. The handler, redelivery, failure and retry rules on this pag
   for each attempt.
 - The inbox insert locks only the row of its own message, so handlers for different messages can run at the same time.
 - [SQL Server maintenance](sqlserver-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
-- [Sagas](../guides/sagas.md) require PostgreSQL. The [trimming and Native AOT restriction](sqlserver-store.md) of the
+- [Sagas](../guides/sagas.md#sql-server) use this boundary through `SqlServerSaga`. The [trimming and Native AOT restriction](sqlserver-store.md) of the
   SQL Server packages applies.
 
 ## Redelivery and failure

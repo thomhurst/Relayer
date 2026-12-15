@@ -21,6 +21,7 @@
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
     <ProjectReference Include="../../src/Relayer.Outbox.SqlServer/Relayer.Outbox.SqlServer.csproj" />
     <ProjectReference Include="../../src/Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="../../src/Relayer.Sagas.SqlServer.EntityFrameworkCore/Relayer.Sagas.SqlServer.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
   </ItemGroup>
 </Project>

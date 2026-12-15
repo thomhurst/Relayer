@@ -92,7 +92,10 @@ public class KafkaReceiveBenchmarks
         _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var tracing = _provider.GetRequiredService<MessageTracing>();
         var health = HealthEnabled ? new KafkaWorkerHealth(TimeProvider.System) : null;
-        _adapter = new(() => _native, tracing, _topic, _topic + "relayer", KafkaProcessing.Defaults(1), 1, health) { Receive = ReceiveAsync };
+        _adapter = new(() => _native, tracing, _topic, _topic + "relayer", KafkaProcessing.Defaults(1), 1, health)
+        {
+            Receive = ReceiveAsync
+        };
         var endpoint = _adapter.Endpoint;
         var telemetry = _provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
         {

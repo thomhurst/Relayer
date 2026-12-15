@@ -74,7 +74,7 @@ public sealed class ExpireOrderWait(OrdersDbContext db)
 ```
 
 `OrdersDbContext.Orders` is a tracked `DbSet<OrderState>`. Configure its explicit key and native
-`xmin` row version as shown in the [state model](sagas.md#explicit-registration). Use
+row version as shown in the [state model](sagas.md#explicit-registration). Use
 application-owned migrations for the wait fields. A process that supports several simultaneous
 waits needs an explicit identity for each wait; the runtime does not infer correlation or state
 from message names.
@@ -126,6 +126,10 @@ services.AddRelayer(relayer =>
 });
 ```
 
+On SQL Server, derive the state from `SqlServerSagaData` and use `SqlServerSaga` instead of `Saga`, as the
+[saga guide](sagas.md#sql-server) shows. Register `AddRelayerSqlServerMaintenance` for the same database as the
+[due-row worker](../reference/sqlserver-store.md#scheduled-sends).
+
 The Kafka consumer declarations register both handlers and configure the existing saga receive pipeline at startup. Other transports use the same consumer handler and pipeline callbacks with their native registration.
 
 Native acknowledgement follows the saga transaction commit.
@@ -141,7 +145,7 @@ scheduling cannot atomically commit the process state with the timeout.
 
 Delivery is at least once and no earlier than `DeliverAt`; it is not an exact deadline. Worker
 polling, recovery delay, broker availability and consumer load can delay processing. The worker
-uses PostgreSQL time for eligibility. Use UTC and keep application and database clocks aligned.
+uses database time for eligibility. Use UTC and keep application and database clocks aligned.
 If the process must distinguish late delivery from a business deadline, persist that deadline
 in its state and evaluate it explicitly.
 

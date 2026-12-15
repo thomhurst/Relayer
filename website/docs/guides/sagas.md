@@ -1,6 +1,6 @@
 ---
 title: Saga state transitions
-description: "Explicit PostgreSQL process state using the EF Core consumer inbox and outbox."
+description: "Explicit PostgreSQL or SQL Server process state using the EF Core consumer inbox and outbox."
 ---
 
 :::warning Preview
@@ -8,9 +8,10 @@ Sagas is preview and outside the first stable release compatibility promise. Usi
 :::
 
 
-`Relayer.Sagas` supplies typed process execution. Install `Relayer.Sagas.EntityFrameworkCore`
-to persist explicit PostgreSQL process managers inside the existing
-[EF Core consumer transaction](../reference/ef-core-inbox.md). A process is an ordinary state
+`Relayer.Sagas` supplies typed process execution. Install `Relayer.Sagas.EntityFrameworkCore` for
+PostgreSQL or `Relayer.Sagas.SqlServer.EntityFrameworkCore` for SQL Server to persist explicit process
+managers inside the existing [EF Core consumer transaction](../reference/ef-core-inbox.md). The examples
+use PostgreSQL; [SQL Server](#sql-server) lists the differences. A process is an ordinary state
 class and a generated `IHandler<T>` dispatcher. There is no scanning, independent transaction,
 lock provider, second inbox or second outbox.
 
@@ -129,8 +130,7 @@ services.AddRelayer(relayer =>
 The `Relayer.Sagas.EntityFrameworkCore` package is PostgreSQL-only and transitively references
 `Relayer.Outbox.PostgreSql.EntityFrameworkCore`, which owns the outbox registration extensions.
 Import their namespace, `Relayer.Outbox.EntityFrameworkCore`, for outbox registration.
-The provider-neutral transaction coordinator does not make saga persistence portable: the state
-contract requires PostgreSQL `xmin`. SQL Server and MySQL saga persistence are not implemented.
+MySQL saga persistence is not implemented.
 
 `Saga<TContext,TState>` is the first middleware, replaces the ordinary `EntityFrameworkCore<TContext>` declaration, and
 validates the state key, native row version and selected outbox at composition. Use one state type
@@ -141,10 +141,76 @@ consumer boundary commits. Errors, cancellation and retry/dead-letter requests r
 inbox identity and outgoing messages together. Native acknowledgement occurs after commit.
 Redelivery of the same UUIDv7 message ID skips the transition through the existing inbox.
 
+## SQL Server
+
+Install `Relayer.Sagas.SqlServer.EntityFrameworkCore`. It does not reference Npgsql. Handlers derive from the
+same `EntityFrameworkCoreSaga` class, so the process code above does not change. Three things differ:
+
+| | PostgreSQL | SQL Server |
+| --- | --- | --- |
+| State base class | `EntityFrameworkCoreSagaData` | `SqlServerSagaData` |
+| `Version` | `uint`, mapped to `xmin` | `byte[]`, mapped to `rowversion` |
+| Consumer registration | `Saga<TContext, TState>` | `SqlServerSaga<TContext, TState>` |
+
+Derive the state from `SqlServerSagaData`:
+
+```csharp
+using Relayer.Sagas.EntityFrameworkCore;
+
+#pragma warning disable RLYEXP001
+public sealed class OrderState : SqlServerSagaData
+{
+    public int ItemsReceived { get; set; }
+}
+#pragma warning restore RLYEXP001
+```
+
+Keep the model configuration from [Explicit registration](#explicit-registration). With `UseSqlServer`,
+`IsRowVersion()` maps `Version` to a `rowversion` column, and an EF Core migration creates it. Create the
+[SQL Server schema](../reference/sqlserver-store.md) for the inbox and outbox tables, then register:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+using Relayer.Kafka;
+using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Sagas.EntityFrameworkCore;
+
+services.AddRelayerSqlServerEntityFrameworkCoreOutbox();
+services.AddDbContext<OrdersDbContext>((services, options) => options
+    .UseSqlServer(connectionString, sql => sql.EnableRetryOnFailure())
+    .AddRelayerSqlServerOutbox(services));
+services.AddRelayer(relayer =>
+{
+    relayer.AddMessageTypesFromThisAssembly();
+    relayer.Kafka("events", kafka =>
+    {
+        kafka.Options.Configure(o => o.BootstrapServers.Add("localhost:9092"));
+        kafka.Send<OrderReady>("orders.ready");
+        kafka.Consume("orders.item-received", consumer =>
+        {
+            consumer.Options.Group = "order-process";
+#pragma warning disable RLYEXP001
+            consumer.SqlServerSaga<OrdersDbContext, OrderState>("orders.process");
+#pragma warning restore RLYEXP001
+            consumer.Handler<OrderProcess>();
+        });
+    });
+});
+```
+
+`SqlServerSaga` replaces the `SqlServerEntityFrameworkCore<TContext>` declaration. It fails at startup when the
+context does not use `UseSqlServer` with `AddRelayerSqlServerOutbox`, when `Id` is not the only key with
+`ValueGeneratedNever()`, or when `Version` is not mapped as a `rowversion` column. These checks read the EF Core
+model, not the deployed table. One application can reference both saga packages.
+
+[Durable process timeouts](saga-timeouts.md#registration-and-delivery) need the SQL Server maintenance worker. The [trimming and Native AOT restriction](../reference/sqlserver-store.md) of the SQL Server packages applies.
+
 ## Concurrency and retries
 
 Configure the existing `FailurePipeline` with a bounded retry policy. Both
-`DbUpdateConcurrencyException` on updates and PostgreSQL unique-key errors on concurrent creation
+`DbUpdateConcurrencyException` on updates and the database's unique-key errors on concurrent creation
 must be classified as `FailureAction.Retry` (the default classifier already does this). Do not
 catch these errors inside the transition. Each retry reloads state and executes the whole transition
 in a fresh delivery scope. EF's `EnableRetryOnFailure` is also supported: the
@@ -158,7 +224,7 @@ runtime and generated dispatch support Native AOT without reflection or runtime 
 The EF integration inherits EF Core's own trimming and Native AOT restrictions; the runtime does
 not make the provider AOT-compatible. EF applications need their provider's supported compiled
 model and precompiled-query setup. Native AOT smoke coverage exercises typed execution separately
-from EF persistence; PostgreSQL integration tests cover the transaction and concurrency behavior.
+from EF persistence; PostgreSQL and SQL Server integration tests cover the transaction and concurrency behavior.
 
 Use the existing [process diagram API](saga-diagrams.md) for declarations and export. Diagram
 `SagaState` metadata and persisted `SagaData` are separate: diagrams do not generate or enforce

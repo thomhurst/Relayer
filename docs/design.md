@@ -737,7 +737,10 @@ benchmarks per transport, described on the same page.
 | `Relayer.RabbitMQ.Streams` | RabbitMQ Streams native lifecycle (see roadmap for execution support) | `RabbitMQ.Stream.Client` (1.x) |
 | `Relayer.Nats` | NATS JetStream native execution | `NATS.Client.JetStream` (3.x) |
 | `Relayer.GooglePubSub` | Native publishing, streaming pull, durable failure copies and topology | `Google.Cloud.PubSub.V1` (3.x), generated Protobuf messages |
-| `Relayer.Sagas` / `.EntityFrameworkCore` | Saga state transitions and optional EF Core persistence | `Relayer`; EF package adds PostgreSQL EF inbox/outbox integration |
+| `Relayer.Sagas` | Saga state transitions and process diagrams | `Relayer` |
+| `Relayer.Sagas.EntityFrameworkCore.Relational` | Provider-neutral EF Core saga base and state model checks (D104) | `Relayer.Sagas`, `Microsoft.EntityFrameworkCore.Relational` |
+| `Relayer.Sagas.EntityFrameworkCore` | PostgreSQL saga state and registration | Provider-neutral saga package and PostgreSQL EF Core outbox package |
+| `Relayer.Sagas.SqlServer.EntityFrameworkCore` | SQL Server saga state and registration (D104) | Provider-neutral saga package and SQL Server EF Core outbox package |
 | `Relayer.Outbox.EntityFrameworkCore` | Provider-neutral EF Core transaction coordination | `Microsoft.EntityFrameworkCore.Relational` |
 | `Relayer.Outbox.PostgreSql.EntityFrameworkCore` | PostgreSQL EF Core outbox/inbox registrations and native operations | EF coordination and PostgreSQL outbox packages |
 | `Relayer.Outbox.SqlServer.EntityFrameworkCore` | SQL Server EF Core outbox/inbox registrations and native operations (D100, D103) | EF coordination and SQL Server outbox packages |

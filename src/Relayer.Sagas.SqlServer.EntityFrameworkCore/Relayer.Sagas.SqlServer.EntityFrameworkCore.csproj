@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Transactional SQL Server saga persistence on Relayer's EF Core inbox and outbox.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Relayer.Sagas.EntityFrameworkCore.Relational/Relayer.Sagas.EntityFrameworkCore.Relational.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+</Project>

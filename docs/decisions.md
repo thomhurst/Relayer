@@ -113,6 +113,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a-prefetch-of-one) | The RabbitMQ circuit cancels the consumer and probes with a prefetch of one | Accepted |
 | [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once) | The SQS circuit stops polling and returns messages at once | Accepted |
 | [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-transaction) | SQL Server EF Core consumers reuse the shared consumer transaction | Accepted |
+| [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) | Saga persistence has one package per EF Core provider | Accepted |
 
 ---
 
@@ -2092,6 +2093,7 @@ commands, conflict classification and public registration/migration extensions i
 The PostgreSQL integration continues to use the existing Npgsql batch, dispatcher, SQL schema and
 EF execution strategies/interceptors; the provider seam does not introduce a transaction or retry engine.
 Other providers can supply their native operations without adding reverse dependencies to coordination.
+D104 adds SQL Server saga persistence in its own package.
 `Relayer.Sagas.EntityFrameworkCore` remains intentionally PostgreSQL-only: its state contract uses
 PostgreSQL `xmin`, and its consumer composes the PostgreSQL inbox/outbox registration. It therefore
 depends on `Relayer.Outbox.PostgreSql.EntityFrameworkCore`; making saga persistence portable is
@@ -2354,7 +2356,7 @@ Registration method names include `SqlServer` (`UseSqlServerOutbox`, `AddRelayer
 
 Scheduled sends follow the PostgreSQL rule on every store (#2212). The outbox accepts `DeliverAt` only when the service provider also registers a due-row worker for the writer's server, database and tables: maintenance for unordered rows, or ordered dispatch with the writer's lane count. Otherwise the send fails at enqueue and the error names the registration. The existing workers deliver due rows, because SQL Server Agent and the MySQL Event Scheduler cannot call application transports. D46's trimming and Native AOT restriction applies.
 
-**Consequences.** PostgreSQL call sites do not change. Saga persistence remains PostgreSQL-only; D103 adds the EF Core consumer inbox. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
+**Consequences.** PostgreSQL call sites do not change. D103 adds the EF Core consumer inbox and D104 adds saga persistence. The writer and the dispatcher must use the same server and database; Relayer checks this before it writes the messages.
 
 ## D101. The RabbitMQ circuit cancels the consumer and probes with a prefetch of one
 
@@ -2405,3 +2407,20 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to SQS queues (#2204).
 **Alternatives rejected.** A new inbox column for an attempt ID needs a schema upgrade on deployed databases. `CURRENT_TRANSACTION_ID()` is not stored with the row, and reading the transaction log needs elevated permissions.
 
 **Consequences.** The schema does not change. `processed_at` can be up to 1.7 seconds in the future, which does not affect retention.
+
+## D104. Saga persistence has one package per EF Core provider
+
+Extends [D43](#d43-saga-transitions-share-the-consumer-transaction-and-retain-completed-state) to SQL Server (#2228).
+
+**Context.** `Relayer.Sagas.EntityFrameworkCore` references Npgsql, and its state class has a `uint` version for PostgreSQL's `xmin`. SQL Server's native token is an eight-byte `rowversion`, which EF Core already maps and checks. The class that loads and saves state has no PostgreSQL code. The PostgreSQL package is published, so its callers must keep compiling.
+
+**Decision.** Keep the PostgreSQL package and add two:
+
+- `Relayer.Sagas.EntityFrameworkCore.Relational` holds `EntityFrameworkCoreSaga` and the shared key and version checks. Applications get it through a provider package. The PostgreSQL package forwards the moved type, so compiled callers keep working.
+- `Relayer.Sagas.SqlServer.EntityFrameworkCore` holds `SqlServerSagaData`, with a `byte[]` version, and `SqlServerSaga<TContext, TState>`. The names follow D100, so one application can use both providers. It composes D103's consumer transaction and requires the outbox, as PostgreSQL does.
+
+`EntityFrameworkCoreSaga` now accepts any `SagaData` state. The registration methods still require the provider's state class, and startup rejects a version that the database does not generate.
+
+**Alternatives rejected.** Making `Relayer.Sagas.EntityFrameworkCore` provider-neutral, as D76 did for the outbox, needs one fewer package but removes the PostgreSQL registration from a published package. One package for both providers makes every SQL Server application install Npgsql. A `ulong` version with a value converter avoids one small array per loaded state but hides the native type.
+
+**Consequences.** D43's transaction, retry and retention rules apply unchanged. Startup checks the EF Core model, not the deployed table. Timeouts use the scheduled sends that D100 describes.
