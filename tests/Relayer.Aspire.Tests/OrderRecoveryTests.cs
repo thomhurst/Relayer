@@ -98,14 +98,13 @@ public sealed class OrderRecoveryFixture : IAsyncInitializer, IAsyncDisposable
         var token = timeout.Token;
         var builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.RelayerSample_AppHost>(token);
 
-        // CI uses IPv4 kernel forwarding. Give both health checks and the sample the same direct,
-        // dynamically allocated PostgreSQL endpoint without an extra TCP proxy.
-        builder.CreateResourceBuilder<PostgresServerResource>("postgres")
-            .WithEndpoint("tcp", endpoint =>
-            {
-                endpoint.IsProxied = false;
-                endpoint.TargetHost = IPAddress.Loopback.ToString();
-            });
+        // Aspire's TCP proxy can accept a connection without forwarding it, which stalls a health check until the
+        // deadline (#2179). Connect every client directly. Ports stay dynamic.
+        foreach (var endpoint in builder.Resources.SelectMany(resource => resource.Annotations.OfType<EndpointAnnotation>()))
+        {
+            endpoint.IsProxied = false;
+            endpoint.TargetHost = IPAddress.Loopback.ToString();
+        }
 
         builder.CreateResourceBuilder<DotnetProjectResource>("dispatcher").WithExplicitStart();
         builder.CreateResourceBuilder<DotnetProjectResource>("billing")
