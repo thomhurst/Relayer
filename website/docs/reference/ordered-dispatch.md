@@ -4,6 +4,7 @@ description: "Dispatch ordered outbox rows with lane leases, heartbeats and fair
 ---
 
 SQL Server users: see [SQL Server ordered dispatch](sqlserver-store.md#ordered-dispatch) for registration, upgrades and [dead-row management](sqlserver-store.md#inspect-redrive-and-purge-dead-rows).
+MySQL users: see [MySQL ordered dispatch](mysql-store.md#ordered-dispatch) and [dead-row management](mysql-store.md#inspect-redrive-and-purge-dead-rows).
 
 `Relayer.Outbox.PostgreSql` supplies a hosted dispatcher for ordered rows written by
 [EF Core outbox enlistment](ef-core-outbox.md) or [ADO.NET/Dapper transactions](postgres-outbox.md).

@@ -577,7 +577,7 @@ public sealed class OrderedDispatchTests
         }, [transport], NullLogger<MySqlOrderedDispatcher>.Instance);
     }
 
-    private static Guid Id(int value)
+    internal static Guid Id(int value)
     {
         return Guid.Parse($"01900000-0000-7000-8000-{value:x12}");
     }
@@ -588,7 +588,7 @@ public sealed class OrderedDispatchTests
                 new OutgoingMessage("orders", new byte[] { 1 }, new KeyValuePair<string, WireString>[] { new("ce_id", new(id.ToString())) }, new WireString(key)), DateTimeOffset.UtcNow);
     }
 
-    private static async Task Insert(MySqlFixture database, Guid id, string key = "key")
+    internal static async Task Insert(MySqlFixture database, Guid id, string key = "key")
     {
         var record = Record(id, key);
         var headers = new ArrayBufferWriter<byte>();
@@ -603,13 +603,13 @@ public sealed class OrderedDispatchTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task<long> Scalar(MySqlFixture database, string sql)
+    internal static async Task<long> Scalar(MySqlFixture database, string sql)
     {
         await using var command = database.Source.CreateCommand(sql);
         return Convert.ToInt64(await command.ExecuteScalarAsync());
     }
 
-    private sealed class RecordingTransport(Func<OutgoingMessage, CancellationToken, ValueTask>? send = null) : ITransport
+    internal sealed class RecordingTransport(Func<OutgoingMessage, CancellationToken, ValueTask>? send = null) : ITransport
     {
         public string Name => "events";
 

@@ -1763,8 +1763,9 @@ count when resolving reloaded writer options.
 **Consequences.** Live lanes are fenced across workers, including slow or cancelling sends.
 Native statement-level auto-increment locking remains unchanged; no per-key writer lock is added.
 The explicit upgrade preserves former UUID order for old rows and documents implicit DDL commits.
-Exhausted rows park in place, preserving their sequence and key barrier. Unordered recovery and
-maintenance are provided by D65; parked-row repair remains application-owned SQL. Ordered polling
+Exhausted rows park in place, preserving their sequence and key barrier. The parking transaction also
+writes the dead copy, as in D34, so `IDeadLetterManager` lists ordered rows. Redrive and purge follow
+D34 and D50. Unordered recovery and maintenance are provided by D65. Ordered polling
 does not enable writer scheduling until registration can validate a matching scheduling worker.
 
 

@@ -79,9 +79,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         _retry = new(MySqlRetrySql.Update(table, dispatchFence, dispatchNow) + MySqlDispatchMutations.AutocommitFence);
         _fail = new($"UPDATE {table} SET attempts=attempts+1,last_error=@error WHERE {dispatchFence}");
         _failureSql = $"""
-            REPLACE INTO {dead} (id,lane,ordering_key,transport,destination,message_type,headers,body,created_at,deliver_at,attempts,last_error,tenant_id,failed_at)
-            SELECT id,lane,ordering_key,transport,destination,message_type,headers,body,created_at,deliver_at,attempts,last_error,tenant_id,UTC_TIMESTAMP(6)
-            FROM {table} WHERE id=@id AND attempts>=@limit;
+            {MySqlDeadSql.Copy(table, dead, "attempts>=@limit")};
             DELETE FROM {table} WHERE id=@id AND attempts>=@limit AND lane IS NULL;
             UPDATE {table} SET status=IF(attempts>=@limit,'parked',status),claim_token=NULL,claim_expires_at=NULL WHERE id=@id;
             SELECT NOT EXISTS (SELECT 1 FROM {table} WHERE id=@id);
@@ -525,7 +523,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         }
     }
 
-    private static DateTimeOffset Utc(DateTime value)
+    internal static DateTimeOffset Utc(DateTime value)
     {
         return new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
     }
@@ -533,11 +531,16 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
     private void EnsureAvailable(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckOperation(cancellationToken);
+    }
+
+    internal static void CheckOperation(CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (Transaction.Current is not null)
         {
-            throw new InvalidOperationException("MySQL outbox store operations require autocommit. Call outside an ambient TransactionScope.");
+            throw new InvalidOperationException("MySQL outbox operations cannot join an ambient transaction. Call outside an ambient TransactionScope.");
         }
     }
 
