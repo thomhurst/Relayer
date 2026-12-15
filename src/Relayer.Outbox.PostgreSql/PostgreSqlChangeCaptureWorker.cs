@@ -143,9 +143,29 @@ internal sealed partial class PostgreSqlChangeCaptureWorker : BackgroundService
     private async Task ReadReplicationAsync(LogicalReplicationConnection connection, CancellationToken cancellationToken)
     {
         var changed = false;
+        var messages = connection.StartReplication(_options.Slot, _options.Replication, cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var enumeration = messages.ConfigureAwait(false);
 
-        await foreach (var message in connection.StartReplication(_options.Slot, _options.Replication, cancellationToken).ConfigureAwait(false))
+        while (true)
         {
+            try
+            {
+                if (!await messages.MoveNextAsync().ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+            catch (Exception error) when (error is NullReferenceException or NpgsqlException { InnerException: ObjectDisposedException })
+            {
+                // If the connection breaks while this loop holds a message, Npgsql clears its buffers and the next read
+                // fails with one of these instead of a transient error. Remove this once the pinned Npgsql versions
+                // include the fix for https://github.com/npgsql/npgsql/issues/6700.
+                const string Broken = "The replication connection broke while a message was being processed.";
+                throw new NpgsqlException(Broken, new IOException(Broken, error));
+            }
+
+            var message = messages.Current;
+
             if (message is InsertMessage insert && insert.Relation.Namespace == _schema &&
                 insert.Relation.RelationName == _table)
             {

@@ -631,6 +631,133 @@ public class ChangeCaptureTests
         }
     }
 
+    [Test]
+    public async Task Connection_broken_while_a_message_is_held_reconnects_and_captures_later_commits()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        await Provision(source, fixture.ConnectionString);
+        var pooled = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Pooling = true, MaxPoolSize = 1 };
+        await using var workerSource = NpgsqlDataSource.Create(pooled.ConnectionString);
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new RecordingTransport(async (_, token) =>
+        {
+            sending.TrySetResult();
+            await release.Task.WaitAsync(token);
+        });
+        var clock = new RecordingTimerProvider();
+        var connections = new ConcurrentQueue<LogicalReplicationConnection>();
+        using var worker = new PostgreSqlChangeCaptureWorker(workerSource,
+            () =>
+            {
+                // The test breaks the first connection itself. Only the replacement acknowledges WAL on a timer.
+                var connection = new LogicalReplicationConnection(fixture.ConnectionString)
+                {
+                    WalReceiverStatusInterval = connections.IsEmpty ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(25)
+                };
+                connections.Enqueue(connection);
+                return connection;
+            },
+            Options(), [transport], NullLogger<PostgreSqlChangeCaptureWorker>.Instance,
+            NullLogger<PostgreSqlMaintenanceWorker>.Instance, NullLogger<PostgreSqlDirectDispatcher>.Instance, timeProvider: clock);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await worker.StartAsync(timeout.Token);
+
+        try
+        {
+            await Streaming(source, timeout.Token);
+            await InsertVisibleToWorker(source, workerSource, Id(1), timeout.Token);
+            // Dispatch runs inside the read loop, so the reader holds the commit message until the send returns.
+            await sending.Task.WaitAsync(timeout.Token);
+            await Sql(source, $"SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '{Slot}'");
+            await WaitForSlotReleaseAsync(source, timeout.Token);
+            await BreakByStatusUpdate(connections.Single(), timeout.Token);
+            release.SetResult();
+
+            // A faulted worker completes first and rethrows its failure here.
+            await (await Task.WhenAny(worker.ExecuteTask!, clock.ReconnectDelay.Task).WaitAsync(timeout.Token));
+            await Assert.That(clock.ReconnectDelay.Task.IsCompleted).IsTrue();
+
+            // Wait for the replacement stream so startup recovery cannot dispatch the new row.
+            await Streaming(source, timeout.Token);
+            var position = await InsertVisibleToWorker(source, workerSource, Id(2), timeout.Token);
+            await Acknowledged(source, position, timeout.Token);
+            await Assert.That(transport.Ids.SequenceEqual([Id(1), Id(2)])).IsTrue();
+            await Assert.That(connections.Count).IsEqualTo(2);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await StopAndWaitForSlotReleaseAsync(worker, source);
+        }
+    }
+
+    [Test]
+    public async Task Null_reference_while_dispatching_faults_worker()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        await Provision(source, fixture.ConnectionString);
+        var failure = new NullReferenceException("dispatch failure");
+        var failing = false;
+        var builder = new NpgsqlDataSourceBuilder(fixture.ConnectionString);
+        // The source is unpooled, so every dispatch opens a physical connection.
+        builder.UsePhysicalConnectionInitializer(static _ =>
+        {
+        },
+            _ => Volatile.Read(ref failing) ? Task.FromException(failure) : Task.CompletedTask);
+        await using var workerSource = builder.Build();
+        using var worker = Worker(workerSource, fixture.ConnectionString, new RecordingTransport());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await worker.StartAsync(timeout.Token);
+
+        try
+        {
+            await Streaming(source, timeout.Token);
+            Volatile.Write(ref failing, true);
+            await Insert(source, Id(1));
+            var error = await Assert.That(async () => await worker.ExecuteTask!.WaitAsync(timeout.Token)).Throws<NullReferenceException>();
+            await Assert.That(error).IsSameReferenceAs(failure);
+            await Assert.That(await Count(source)).IsEqualTo(1L);
+        }
+        finally
+        {
+            await worker.StopAsync(timeout.Token);
+        }
+    }
+
+    // Logical decoding can deliver a commit before a SQL snapshot sees its rows. Holding the
+    // worker's only SQL connection delays its dispatch pass until the commit is visible.
+    private static async Task<NpgsqlLogSequenceNumber> InsertVisibleToWorker(NpgsqlDataSource source,
+        NpgsqlDataSource workerSource, Guid id, CancellationToken token)
+    {
+        await using var held = await workerSource.OpenConnectionAsync(token);
+        return await Insert(source, id);
+    }
+
+    // Npgsql logs a failed status update instead of throwing, then rejects the next one because the connection is broken.
+    private static async Task BreakByStatusUpdate(LogicalReplicationConnection connection, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+
+            try
+            {
+                await connection.SendStatusUpdate(token);
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
+        }
+    }
+
     private sealed class RecordingTimerProvider : TimeProvider
     {
         internal TaskCompletionSource<TimeSpan> CheckpointPeriod
