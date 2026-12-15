@@ -526,8 +526,8 @@ internal sealed class RabbitMqStreamsTransport : ITransport, ITransportSendTraci
         }
         catch (Exception)
         {
-            // The client completes its socket reader from two threads, and the loser can throw before it closes
-            // the socket. A second close skips the completed reader and closes the socket.
+            // The client completes its socket reader from two threads, and the loser can throw before it closes the socket
+            // (rabbitmq/rabbitmq-stream-dotnet-client#514). A second close skips the completed reader and closes the socket.
             await system.DisposeAsync().ConfigureAwait(false);
         }
     }

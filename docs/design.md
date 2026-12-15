@@ -734,7 +734,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.AzureServiceBus` | ASB transport | `Azure.Messaging.ServiceBus` |
 | `Relayer.AmazonSqs` | SQS and SNS transport | `AWSSDK.SQS`, `AWSSDK.SimpleNotificationService` (v4) |
 | `Relayer.RabbitMQ` | RabbitMQ transport | `RabbitMQ.Client` (7.x) |
-| `Relayer.RabbitMQ.Streams` | RabbitMQ Streams native lifecycle (see roadmap for execution support) | `RabbitMQ.Stream.Client` (1.x) |
+| `Relayer.RabbitMQ.Streams` | RabbitMQ Streams and super streams | `RabbitMQ.Stream.Client` (1.x) |
 | `Relayer.Nats` | NATS JetStream native execution | `NATS.Client.JetStream` (3.x) |
 | `Relayer.GooglePubSub` | Native publishing, streaming pull, durable failure copies and topology | `Google.Cloud.PubSub.V1` (3.x), generated Protobuf messages |
 | `Relayer.Sagas` / `.EntityFrameworkCore` | Saga state transitions and optional EF Core persistence | `Relayer`; EF package adds PostgreSQL EF inbox/outbox integration |
@@ -814,5 +814,5 @@ A **transport conformance test suite** (send, receive, settle, retry, DLQ, delay
 
 1. **Handler signature:** `IHandler<T>` only; no method-based handlers (D5).
 2. **Settlement override:** handlers can settle manually through a transport-neutral `ISettlementFeature`, with native extras on the transport features (D11).
-3. **Post-v1 release scope:** [D81](decisions.md#d81-post-v1-features-require-explicit-preview-opt-in) keeps sagas, PostgreSQL local transport, change capture and tenant catalog dispatch as explicit compile-time preview opt-ins, outside the first stable compatibility promise. Terraform/Bicep export stays stable in transport packages. RabbitMQ Streams is not published until it supports send and receive (#316).
+3. **Post-v1 release scope:** [D81](decisions.md#d81-post-v1-features-require-explicit-preview-opt-in) keeps sagas, PostgreSQL local transport, change capture and tenant catalog dispatch as explicit compile-time preview opt-ins, outside the first stable compatibility promise. Terraform/Bicep export stays stable in transport packages.
 4. **Minimum native client versions:** the latest major only (D19).

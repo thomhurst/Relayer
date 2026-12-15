@@ -192,7 +192,7 @@ internal sealed partial class RabbitMqStreamConsumerRun(ConsumerDefinition<Rabbi
 
             if (config.IsSingleActiveConsumer)
             {
-                throw Invalid("cannot enable IsSingleActiveConsumer yet; run one application instance per Reference");
+                throw Invalid("cannot enable IsSingleActiveConsumer yet (https://github.com/thomhurst/Relayer/issues/2187); run one application instance per Reference");
             }
 
             if (config.FlowControl?.Strategy == ConsumerFlowStrategy.ConsumerCredits)

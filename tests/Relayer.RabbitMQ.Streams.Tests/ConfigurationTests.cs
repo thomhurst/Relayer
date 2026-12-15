@@ -102,6 +102,33 @@ public class ConfigurationTests
     }
 
     [Test]
+    public async Task Binding_reads_text_and_byte_headers_and_ignores_other_native_values()
+    {
+        var message = new Message("body"u8.ToArray())
+        {
+            Properties = new()
+            {
+                ContentType = "application/json"
+            },
+            ApplicationProperties = new()
+            {
+                ["text"] = "a",
+                ["bytes"] = "b"u8.ToArray(),
+                ["number"] = 7
+            },
+        };
+        var delivery = new RabbitMqStreamDelivery("orders", null!, new(42, default, 1, 0), message);
+        await Assert.That(RabbitMqStreamBinding.TryGetHeader(delivery, "content-type", out var contentType) && contentType.ToString() == "application/json").IsTrue();
+        await Assert.That(RabbitMqStreamBinding.TryGetHeader(delivery, "text", out var text) && text.ToString() == "a").IsTrue();
+        await Assert.That(RabbitMqStreamBinding.TryGetHeader(delivery, "bytes", out var bytes) && bytes.ToString() == "b").IsTrue();
+        await Assert.That(RabbitMqStreamBinding.TryGetHeader(delivery, "number", out _)).IsFalse();
+        await Assert.That(RabbitMqStreamBinding.TryGetHeader(delivery, "missing", out _)).IsFalse();
+        using var activity = new System.Diagnostics.Activity("process");
+        RabbitMqStreamBinding.EnrichActivity(activity, delivery);
+        await Assert.That(activity.GetTagItem("relayer.rabbitmq.stream.offset")).IsEqualTo(42L);
+    }
+
+    [Test]
     public async Task Two_consumers_cannot_share_a_reference_on_one_stream()
     {
         var services = new ServiceCollection();

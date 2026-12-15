@@ -152,6 +152,46 @@ public class RabbitMqStreamsExecutionTests
     }
 
     [Test]
+    public async Task Concurrent_sends_keep_every_body_intact_across_buffer_reuse()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var stream = await TestStream.CreateAsync(0, deadline.Token);
+        var received = Channel.CreateUnbounded<byte[]>();
+        stream.Consume((delivery, _) =>
+        {
+            received.Writer.TryWrite(delivery.Message.Data.Contents.ToArray());
+            return new(Disposition.Complete);
+        });
+        await stream.Transport.StartAsync(deadline.Token);
+        // Sizes on both sides of the retained buffer limit, in rounds so confirmed operations are reused.
+        int[] sizes = [1, 100, 4096, 5000, 60_000];
+
+        for (var round = 0; round < 10; round++)
+        {
+            await Task.WhenAll(Enumerable.Range(0, 50).Select(async i =>
+            {
+                var body = new byte[sizes[i % sizes.Length]];
+                Array.Fill(body, (byte)i);
+                await stream.Transport.SendAsync(new(stream.Name, body), deadline.Token);
+                // The adapter must not read the caller's buffer after the send completes.
+                Array.Clear(body);
+            }));
+        }
+
+        var counts = new int[50];
+
+        for (var i = 0; i < 500; i++)
+        {
+            var body = await received.Reader.ReadAsync(deadline.Token);
+            await Assert.That(body.Length).IsEqualTo(sizes[body[0] % sizes.Length]);
+            await Assert.That(body.AsSpan().ContainsAnyExcept(body[0])).IsFalse();
+            counts[body[0]]++;
+        }
+
+        await Assert.That(counts.All(count => count == 10)).IsTrue();
+    }
+
+    [Test]
     public async Task Unconfirmed_send_fails_and_later_sends_do_not_reuse_its_message()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
