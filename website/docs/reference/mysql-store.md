@@ -8,7 +8,8 @@ See the [database integration support matrix](outbox-stores.md#database-integrat
 `Relayer.Outbox.MySql` implements the [durable store contract](outbox-stores.md) using
 MySqlConnector and MySQL 8.4+ InnoDB. It supplies bounded reads, atomic claims, renewal,
 completion, failure persistence, leased recovery, bounded retention and eligible backlog counts. Scoped ADO.NET transactions
-commit business writes and buffered sends together. An optional hosted worker dispatches due unordered messages after commit.
+commit business writes and buffered sends together. To send through a `DbContext`, add
+`Relayer.Outbox.MySql.EntityFrameworkCore`; see [EF Core on MySQL](ef-core-outbox.md#mysql). An optional hosted worker dispatches due unordered messages after commit.
 
 ## Deployment and registration
 
@@ -237,7 +238,7 @@ Pass an optional native `IsolationLevel` to `MySql`. InnoDB lock timeouts, deadl
 native errors propagate to the ordinary failure policy. The same InnoDB, implicit-commit,
 ambient-transaction and command-connection restrictions as transactional enqueue apply.
 The boundary supports single-message ADO.NET/Dapper handlers, with optional unordered commit
-dispatch; it does not provide EF Core integration, saga persistence, batch consumers or inbox retention jobs. With `inbox: false` it still owns the atomic business/outbox
+dispatch; it does not support EF Core handlers, saga persistence, batch consumers or inbox retention jobs. With `inbox: false` it still owns the atomic business/outbox
 transaction, but every redelivery runs the handler.
 
 ## Commit-triggered unordered dispatch

@@ -10,6 +10,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Benchmarks" />
+    <InternalsVisibleTo Include="Relayer.Outbox.MySql.EntityFrameworkCore" />
+    <InternalsVisibleTo Include="Relayer.Outbox.MySql.Tests" />
     <InternalsVisibleTo Include="Relayer.Outbox.PostgreSql.EntityFrameworkCore" />
     <InternalsVisibleTo Include="Relayer.Outbox.PostgreSql.Tests" />
     <InternalsVisibleTo Include="Relayer.Outbox.SqlServer.EntityFrameworkCore" />

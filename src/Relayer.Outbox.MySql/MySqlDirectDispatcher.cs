@@ -61,7 +61,9 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
     {
         if (!_target.Matches(connection))
         {
-            throw new InvalidOperationException("The MySQL outbox transaction and its direct dispatcher must use the same server, port and database.");
+            throw new InvalidOperationException("The MySQL outbox transaction and its direct dispatcher must use the same server, port and database. " +
+                $"The transaction uses {MySqlDatabaseTarget.Describe(connection)}; the dispatcher uses {_target}. " +
+                "Set the same Server, Port and Database in both connection strings.");
         }
     }
 

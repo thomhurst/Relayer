@@ -10,13 +10,17 @@
     <Compile Include="../Shared/OutboxSchedulingContractTests.cs" Link="OutboxSchedulingContractTests.cs" />
     <Compile Include="../Shared/OutboxStoreContractTests.cs" Link="OutboxStoreContractTests.cs" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
+    <Compile Include="../Relayer.Outbox.PostgreSql.Tests/InitializeRelationalModel.cs" Link="InitializeRelationalModel.cs" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <PackageReference Include="Dapper" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <PackageReference Include="Microting.EntityFrameworkCore.MySql" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
     <ProjectReference Include="../../src/Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
+    <ProjectReference Include="../../src/Relayer.Outbox.MySql.EntityFrameworkCore/Relayer.Outbox.MySql.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.Cli/Relayer.Cli.csproj" />
   </ItemGroup>

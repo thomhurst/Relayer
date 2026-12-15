@@ -116,6 +116,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) | Saga persistence has one package per EF Core provider | Accepted |
 | [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-with-a-pull-of-one) | The NATS circuit drains the pull enumeration and probes with a pull of one | Accepted |
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
+| [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 
 ---
 
@@ -2113,8 +2114,8 @@ Tenant-selected contexts retain delivery-scope validation before opening a trans
 
 **Pre-release compatibility.** PostgreSQL applications must replace their EF outbox package reference
 with `Relayer.Outbox.PostgreSql.EntityFrameworkCore` and rebuild because registration types move
-assemblies. Existing namespaces, option types and method call sites remain. D100 adds SQL Server;
-MySQL EF support is still planned. The site's [support matrix](../website/docs/reference/outbox-stores.md#database-integration-support)
+assemblies. Existing namespaces, option types and method call sites remain. D100 adds SQL Server
+and D108 adds MySQL. The site's [support matrix](../website/docs/reference/outbox-stores.md#database-integration-support)
 is the source of truth for available combinations.
 
 ## D77. Batch items report their own failures
@@ -2471,3 +2472,21 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to Google Pub/Sub subscrip
 **Consequences.** Opening the circuit returns at most the messages that the client holds, which the service limits to the consumer's concurrency. Each failed probe returns one. A handler that outlasts the break delays recovery. Pub/Sub can send a message just as the stream closes; it is delivered again after the acknowledgement deadline. A subscriber that fails permanently after the break faults the consumer, as at any other time. Consumers without a circuit breaker make the same native calls as before, except for the stop timeout above.
 
 **Alternative rejected.** Holding callbacks during the break would keep the native subscriber and return nothing. The client would extend those leases until `MaxTotalAckExtension`, which hides the messages from healthy consumers, and a message held for a key would have to wait for an earlier one that was already returned.
+
+## D108. MySQL EF Core accepts any provider that uses MySqlConnector
+
+**Context.** #2234 adds MySQL to the shared EF Core coordinator. MySQL has no EF Core provider from Microsoft, and the MySQL outbox already uses MySqlConnector 3. In December 2026 the choices are:
+
+- `Pomelo.EntityFrameworkCore.MySql` uses MySqlConnector, but its latest release supports only EF Core 9.
+- `Microting.EntityFrameworkCore.MySql` is a maintained fork of Pomelo. Version 10 supports EF Core 10 and version 11 supports EF Core 11.
+- `MySql.EntityFrameworkCore` uses Oracle's MySql.Data driver, whose transactions the MySQL outbox cannot use.
+
+**Decision.** `Relayer.Outbox.MySql.EntityFrameworkCore` depends on EF Core's relational package and MySqlConnector, not on a provider. The application installs the provider. Relayer checks that the context's connection is a `MySqlConnection`, not the provider's name, so another provider that uses MySqlConnector works without a Relayer release. Tests run with the Microting provider, which is the only one that supports both target frameworks with MySqlConnector.
+
+The package follows D100. It writes with the MySQL outbox's existing `MySqlBatch` on EF Core's native `MySqlTransaction`, wakes the existing MySQL workers after commit and adds no writer, worker or retry engine. Method names include `MySql`. `UseMySqlOutbox` takes a `MySqlDataSource`, as the MySQL worker registrations do.
+
+`EntityFrameworkCoreOutboxOptions.Schema` is rejected, because a MySQL schema is a database and the connection selects it.
+
+**Alternative rejected.** A dependency on the Microting provider would permit the driver check at configuration, but would tie every application and Relayer release to one fork.
+
+**Consequences.** When the context has a connection string, the driver is known only after the provider creates the connection. A wrong driver therefore fails when the context first enlists, saves or begins a transaction, not when its options are built. The EF Core consumer inbox and sagas for MySQL are separate work.

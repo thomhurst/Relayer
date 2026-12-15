@@ -6,11 +6,13 @@ using MySqlConnector;
 namespace Relayer.Outbox.MySql;
 
 // Reuse native batching and parameter storage; MySqlConnector owns packet sizing and execution.
-internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
+internal sealed class MySqlOutboxBatch(string insertSql) : IOutboxBatch
 {
     private readonly MySqlBatch _batch = new();
     private readonly List<Row> _rows = [];
     private int _count;
+
+    internal string InsertSql => insertSql;
 
     internal static string CreateInsertSql(string table)
     {
@@ -22,16 +24,19 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
         """;
     }
 
-    internal void Prepare(MySqlTransaction transaction, List<BufferedOutboxMessage> messages, int count)
+    internal void Prepare(MySqlTransaction transaction)
     {
         _batch.Connection = transaction.Connection;
         _batch.Transaction = transaction;
+    }
 
+    public void AddRange(ReadOnlySpan<BufferedOutboxMessage> rows)
+    {
         try
         {
-            for (var i = 0; i < count; i++)
+            foreach (var row in rows)
             {
-                Add(messages[i]);
+                Add(row);
             }
         }
         catch
@@ -45,7 +50,7 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
     {
         if (_count == _rows.Count)
         {
-            _rows.Add(new(insertSql));
+            _rows.Add(new(InsertSql));
         }
 
         var row = _rows[_count++];
@@ -53,7 +58,7 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
         _batch.BatchCommands.Add(row.Command);
     }
 
-    internal void Execute()
+    public void Execute()
     {
         try
         {
@@ -67,7 +72,7 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IDisposable
 
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ExecuteAsync(CancellationToken cancellationToken)
+    public async ValueTask ExecuteAsync(CancellationToken cancellationToken)
     {
         try
         {

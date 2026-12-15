@@ -744,6 +744,7 @@ benchmarks per transport, described on the same page.
 | `Relayer.Outbox.EntityFrameworkCore` | Provider-neutral EF Core transaction coordination | `Microsoft.EntityFrameworkCore.Relational` |
 | `Relayer.Outbox.PostgreSql.EntityFrameworkCore` | PostgreSQL EF Core outbox/inbox registrations and native operations | EF coordination and PostgreSQL outbox packages |
 | `Relayer.Outbox.SqlServer.EntityFrameworkCore` | SQL Server EF Core outbox/inbox registrations and native operations (D100, D103) | EF coordination and SQL Server outbox packages |
+| `Relayer.Outbox.MySql.EntityFrameworkCore` | MySQL EF Core outbox registrations and native operations, for providers that use MySqlConnector (D108) | EF coordination and MySQL outbox packages |
 | `Relayer.Outbox.PostgreSql` / `.SqlServer` / `.MySql` | ADO.NET outbox and inbox (`NpgsqlDataSource` supported) | The provider's driver |
 | `Relayer.Outbox.MongoDB` (planned) | MongoDB outbox and inbox | `MongoDB.Driver` |
 | `Relayer.Serialization.Protobuf` / `.MessagePack`, `Relayer.Kafka.Serialization.Avro`, `Relayer.Kafka.SchemaRegistry` | Optional serializers and schema registry integration | The respective library |
