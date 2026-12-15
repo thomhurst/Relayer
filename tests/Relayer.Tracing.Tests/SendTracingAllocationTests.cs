@@ -16,6 +16,7 @@ public class SendTracingAllocationTests
             fixture.Sender.SendWithoutOutboxAsync(fixture.Message).GetAwaiter().GetResult();
         }
 
+        TimerQueueWarmup.WarmContention();
         var before = GC.GetAllocatedBytesForCurrentThread();
 
         for (var i = 0; i < 1000; i++)

@@ -15,5 +15,6 @@
   <ItemGroup>
     <Compile Include="../Shared/SendTracingCompletionFixture.cs" Link="Fixtures/SendTracingCompletionFixture.cs" />
     <Compile Include="../Shared/InMemoryFixture.cs" Link="Fixtures/InMemoryFixture.cs" />
+    <Compile Include="../Shared/TimerQueueWarmup.cs" Link="Fixtures/TimerQueueWarmup.cs" />
   </ItemGroup>
 </Project>
