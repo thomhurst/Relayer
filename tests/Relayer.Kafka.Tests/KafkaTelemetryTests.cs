@@ -249,9 +249,29 @@ public class KafkaTelemetryTests
             }
         }
 
-        internal void CollectLag()
+        /// <summary>
+        /// Collects the lag gauge until it reports zero, or returns the last value after 30 seconds.
+        /// Dekaf updates the position behind the gauge when its consume loop moves past a fetched batch,
+        /// which can happen after the handler for the last record has finished.
+        /// </summary>
+        internal async Task<ConformanceMeasurement> WaitForZeroLagAsync(CancellationToken cancellationToken)
         {
-            _metrics.RecordObservableInstruments();
+            var started = Stopwatch.GetTimestamp();
+            var collected = 0;
+
+            while (true)
+            {
+                _metrics.RecordObservableInstruments();
+                // Single checks that each collection reports the partition exactly once.
+                var lag = Points.Where(point => point.Instrument.Name == "dekaf.consumer.lag").Skip(collected++).Single();
+
+                if (lag.Value == 0d || Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(30))
+                {
+                    return lag;
+                }
+
+                await Task.Delay(20, cancellationToken);
+            }
         }
 
         public void Dispose()
