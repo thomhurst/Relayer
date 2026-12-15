@@ -299,7 +299,7 @@ After `BreakDuration`, Relayer subscribes again with a prefetch of one and lets 
 
 Check these broker settings before you enable the circuit:
 
-- **Quorum queues count returned messages.** Opening the circuit returns each prefetched message once, and each failed probe returns one message. RabbitMQ 4 drops or dead-letters a message that exceeds the queue's `x-delivery-limit`, which is 20 by default. Set the limit and `BreakDuration` for the longest outage you expect. A quorum queue can also deliver returned messages in a different order.
+- **Quorum queues count returned messages.** Opening the circuit returns each prefetched message once, and each failed probe returns one message. Recovery can return one more message, when the broker assigns it to the probe subscription just before that subscription is replaced. RabbitMQ 4 drops or dead-letters a message that exceeds the queue's `x-delivery-limit`, which is 20 by default. Set the limit and `BreakDuration` for the longest outage you expect. A quorum queue can also deliver returned messages in a different order.
 - **Queues that depend on a consumer.** The broker deletes an auto-delete queue when its last consumer is cancelled, so startup rejects a circuit breaker on a queue that the transport declares with `AutoDelete = true`. Relayer cannot check a queue that it does not declare. Set `x-expires`, if you use it, to longer than `BreakDuration`.
 - **`Exclusive` consumers.** Another application can take the queue during the pause. The consumer then cannot resume, and the host stops.
 

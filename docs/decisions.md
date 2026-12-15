@@ -2355,7 +2355,7 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to RabbitMQ queues (#2194)
 - Only retryable failures count, as on Kafka. Classic queues have no delivery limit, so a permanent failure at the head of the queue would fail every probe.
 - Startup rejects the circuit on a queue declared with `AutoDelete`, because the broker deletes that queue on cancel.
 
-**Consequences.** Consumers without a circuit breaker keep one subscription. Closing the circuit costs one extra cancel and consume. A resume that fails while the connection is open faults the consumer, as other native channel errors do.
+**Consequences.** Consumers without a circuit breaker keep one subscription. Closing the circuit costs one extra cancel and consume. On a quorum queue it can also cost one message a delivery attempt: the broker can assign a message to the probe subscription after the probe is acknowledged, then return it when the cancel takes effect. A resume that fails while the connection is open faults the consumer, as other native channel errors do.
 
 **Alternative rejected.** Holding deliveries unacknowledged during the break, as the Kafka adapter does, hides them from other consumers of the queue and is bounded by the broker's consumer acknowledgement timeout.
 

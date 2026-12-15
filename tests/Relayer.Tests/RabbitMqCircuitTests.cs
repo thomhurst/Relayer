@@ -51,6 +51,8 @@ public sealed class RabbitMqCircuitTests
             await channel.BasicPublishAsync("", "orders", true, Properties(), Payload(value), token);
         }
 
+        // A publish returns before the queue has the message.
+        await WaitForQueueAsync(channel, messages: Count, consumers: 0, token);
         await host.StartAsync(token);
 
         // The failure that opens the circuit, then two failed probes.
@@ -95,7 +97,9 @@ public sealed class RabbitMqCircuitTests
         {
             // Opening returned every prefetched message once. Each failed probe returned only its own message,
             // so probes do not use up the broker's delivery limit for the messages behind them.
-            await Assert.That(deliveryCounts.TakeLast(Count).Sum()).IsEqualTo(Count + 2);
+            // After the successful probe, the broker can assign one more message to that subscription before the
+            // cancel takes effect. It then returns the message itself and counts the return.
+            await Assert.That(deliveryCounts.TakeLast(Count).Sum()).IsBetween(Count + 2, Count + 3);
         }
     }
 
