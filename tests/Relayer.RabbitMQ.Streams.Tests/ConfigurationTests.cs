@@ -33,7 +33,7 @@ public class ConfigurationTests
         var capabilities = transports[0].GetCapabilities("orders");
         await Assert.That(capabilities.ConsumptionModel).IsEqualTo(ConsumptionModel.Log);
         await Assert.That(capabilities.DeadLetter).IsFalse();
-        await Assert.That(capabilities.OrderedByKey).IsFalse();
+        await Assert.That(capabilities.OrderedByKey).IsTrue();
         await Assert.That(capabilities.Replay).IsFalse();
         await Assert.That(capabilities.MaxDeliveryDelay).IsNull();
         await Assert.That(capabilities.MaxRedeliveryDelay).IsNull();
@@ -62,23 +62,63 @@ public class ConfigurationTests
     }
 
     [Test]
-    public async Task Message_execution_fails_before_connecting()
+    public async Task Sends_need_a_declared_destination_and_a_started_transport()
     {
         var services = new ServiceCollection();
         services.AddRelayer(builder => builder.RabbitMQStreams("streams", streams => streams.Send<Sample>("orders")));
         await using var provider = services.BuildServiceProvider();
-        var error = await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<NotSupportedException>();
-        await Assert.That(error!.Message).Contains("Relayer #316");
-        var consumers = new ServiceCollection();
-        consumers.AddRelayer(builder => builder.RabbitMQStreams("streams", streams => streams.Consume("orders", consumer => consumer.Handler<SampleHandler>())));
-        await using var consumerProvider = consumers.BuildServiceProvider();
-        await Assert.That(() => consumerProvider.GetRequiredService<ITransport>()).Throws<NotSupportedException>();
-        await using var native = Provider(_ =>
+        var transport = provider.GetRequiredService<ITransport>();
+        var undeclared = await Assert.That(async () => await transport.SendAsync(new("payments", default), default)).Throws<InvalidOperationException>();
+        await Assert.That(undeclared!.Message).Contains("declare a Send route for stream 'payments'");
+        var stopped = await Assert.That(async () => await transport.SendAsync(new("orders", default), default)).Throws<InvalidOperationException>();
+        await Assert.That(stopped!.Message).Contains("Start the RabbitMQ Streams transport");
+        await transport.SendBatchAsync(ReadOnlyMemory<OutgoingMessage>.Empty, default);
+        await Assert.That(async () => await transport.SendAsync(new("orders", default, deliverAt: DateTimeOffset.UtcNow.AddHours(1)), default)).Throws<NotSupportedException>();
+        await Assert.That(async () => await transport.SendAsync(new("orders", default, isTombstone: true), default)).Throws<NotSupportedException>();
+    }
+
+    [Test]
+    [Arguments(0, "set Options.Reference")]
+    [Arguments(1, "CheckpointInterval must be positive")]
+    [Arguments(2, "cannot redeliver one message")]
+    [Arguments(3, "DeadLetterEndpoint must differ")]
+    public async Task Invalid_consumer_options_fail_before_connecting(int scenario, string expected)
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.RabbitMQStreams("streams", streams => streams.Consume("orders", consumer =>
         {
-        });
-        var transport = native.GetRequiredService<ITransport>();
-        await Assert.That(async () => await transport.SendAsync(new("orders", default), default)).Throws<NotSupportedException>();
-        await Assert.That(async () => await transport.SendBatchAsync(ReadOnlyMemory<OutgoingMessage>.Empty, default)).Throws<NotSupportedException>();
+            consumer.Options.Reference = scenario == 0 ? " " : "billing";
+            consumer.Options.CheckpointInterval = TimeSpan.FromSeconds(scenario == 1 ? 0 : 1);
+            consumer.Failures(new()
+            {
+                RedeliveryDelays = scenario == 2 ? [TimeSpan.FromSeconds(1)] : [],
+                DeadLetterEndpoint = scenario == 3 ? "orders" : null,
+            });
+            consumer.Handler<SampleHandler>();
+        })));
+        await using var provider = services.BuildServiceProvider();
+        var error = await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<Exception>();
+        await Assert.That(error!.Message).Contains(expected);
+    }
+
+    [Test]
+    public async Task Two_consumers_cannot_share_a_reference_on_one_stream()
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.RabbitMQStreams("streams", streams =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                streams.Consume("orders", consumer =>
+                {
+                    consumer.Options.Reference = "billing";
+                    consumer.Handler<SampleHandler>();
+                });
+            }
+        }));
+        await using var provider = services.BuildServiceProvider();
+        var error = await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<InvalidOperationException>();
+        await Assert.That(error!.Message).Contains("already used for this stream");
     }
 
     [Test]
