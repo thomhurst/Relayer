@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -6,6 +7,8 @@ namespace Relayer.TestFixtures;
 
 public abstract class OutboxOrderedDispatchContractTests
 {
+    protected static DateTimeOffset EnqueuedAt => new(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
     protected abstract Task<OrderedFixture> CreateFixtureAsync();
 
     public enum HeadState
@@ -19,7 +22,8 @@ public abstract class OutboxOrderedDispatchContractTests
 
     protected abstract class OrderedFixture : IAsyncDisposable
     {
-        public abstract OrderedWorker Worker(RecordingTransport transport);
+        public abstract OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
+            RelayerInstrumentation? instrumentation = null);
 
         public abstract Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©");
 
@@ -39,6 +43,60 @@ public abstract class OutboxOrderedDispatchContractTests
         public abstract ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default);
 
         public abstract void Dispose();
+    }
+
+    [Test]
+    public async Task Dispatch_lag_measures_each_send_from_enqueue_and_excludes_preparation_failures()
+    {
+        await using var fixture = await CreateFixtureAsync();
+        await fixture.Insert(Id(1), 0);
+        using var instrumentation = new RelayerInstrumentation();
+        using var listener = new MeterListener();
+        var seconds = new List<double>();
+        listener.EnableMeasurementEvents(instrumentation.DispatchLag);
+        listener.SetMeasurementEventCallback<double>((_, value, _, _) => seconds.Add(value));
+        listener.Start();
+
+        var clock = new DispatchClock(EnqueuedAt.AddSeconds(2.5));
+        var attempts = 0;
+        var transport = new RecordingTransport((_, _) =>
+        {
+            // Time spent sending must not contribute to lag.
+            clock.Now = clock.Now.AddSeconds(1);
+            return ++attempts == 1 ? ValueTask.FromException(new IOException("broker offline")) : ValueTask.CompletedTask;
+        });
+        using var worker = fixture.Worker(transport, clock, instrumentation);
+        await Assert.That(instrumentation.DispatchLag.Name).IsEqualTo("relayer.outbox.dispatch_lag");
+        await Assert.That(instrumentation.DispatchLag.Unit).IsEqualTo("s");
+        await Assert.That(await worker.DispatchLaneAsync(0)).IsEqualTo(0);
+        await Assert.That(attempts).IsEqualTo(1);
+        await Assert.That(seconds).IsEquivalentTo(new[] { 2.5 }, CollectionOrdering.Matching);
+
+        await fixture.MakeReady(Id(1));
+        clock.Now = EnqueuedAt.AddSeconds(9.25);
+        await Assert.That(await worker.DispatchLaneAsync(0)).IsEqualTo(1);
+        await Assert.That(transport.Ids.Single()).IsEqualTo(Id(1));
+        await Assert.That(seconds).IsEquivalentTo(new[] { 2.5, 9.25 }, CollectionOrdering.Matching);
+
+        await fixture.Insert(Id(2), 0);
+        await fixture.SetRouting(Id(2), transport: "missing");
+        await Assert.That(await worker.DispatchLaneAsync(0)).IsEqualTo(0);
+        await Assert.That((await fixture.ReadRows()).Single().Attempts).IsEqualTo(1);
+        await Assert.That(attempts).IsEqualTo(2);
+        await Assert.That(seconds.Count).IsEqualTo(2);
+    }
+
+    private sealed class DispatchClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now
+        {
+            get; set;
+        } = now;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            return Now;
+        }
     }
 
     [Test]

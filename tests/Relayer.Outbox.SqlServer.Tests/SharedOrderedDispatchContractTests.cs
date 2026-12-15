@@ -3,6 +3,7 @@ using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Relayer.TestFixtures;
+using Relayer.Transports;
 
 namespace Relayer.Outbox.SqlServer.Tests;
 
@@ -35,14 +36,16 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
             await _data.Create();
         }
 
-        public override OrderedWorker Worker(RecordingTransport transport)
+        public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
+            RelayerInstrumentation? instrumentation = null)
         {
             return new WorkerAdapter(
                         new(database.ConnectionString, new()
                         {
                             Lanes = 1,
-                            TablePrefix = _data.Options.TablePrefix
-                        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance));
+                            TablePrefix = _data.Options.TablePrefix,
+                            RetrySendFailure = static error => error is IOException
+                        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance, clock, instrumentation));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -64,8 +67,9 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
             await connection.OpenAsync();
             await using var command = new SqlCommand($"""
                 INSERT INTO {_data.Table} (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at)
-                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, SYSUTCDATETIME(), SYSUTCDATETIME())
+                VALUES (@id, @lane, @key, 'events', 'orders', 'order.placed;v=1', @headers, @body, @created, SYSUTCDATETIME())
                 """, connection);
+            command.Parameters.Add("@created", SqlDbType.DateTimeOffset).Value = EnqueuedAt;
             command.Parameters.Add("@id", SqlDbType.Binary, 16).Value = id.ToByteArray(bigEndian: true);
             command.Parameters.Add("@lane", SqlDbType.Int).Value = (object?)lane ?? DBNull.Value;
             command.Parameters.AddWithValue("key", orderingKey);
