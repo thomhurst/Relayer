@@ -8,6 +8,8 @@ public class PreviewApiTests
     [Test]
     [Arguments("Relayer.Sagas.SagaData", "RLYEXP001")]
     [Arguments("Relayer.Sagas.EntityFrameworkCore.EntityFrameworkCoreSagaData", "RLYEXP001")]
+    [Arguments("Relayer.Sagas.EntityFrameworkCore.EntityFrameworkCoreSaga<,,>", "RLYEXP001")]
+    [Arguments("Relayer.Sagas.EntityFrameworkCore.SqlServerSagaData", "RLYEXP001")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalOptions", "RLYEXP002")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalConsumerOptions", "RLYEXP002")]
     [Arguments("Relayer.Outbox.PostgreSql.PostgreSqlLocalCompletion", "RLYEXP002")]
@@ -79,6 +81,31 @@ public class PreviewApiTests
         GeneratorDriver driver = CSharpGeneratorDriver.Create(new HandlerGenerator());
         driver.RunGeneratorsAndUpdateCompilation(compilation, out var output, out var diagnostics);
         var errors = diagnostics.Concat(output.GetDiagnostics()).Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+        await Assert.That(string.Join(Environment.NewLine, errors.Select(static d => d.ToString()))).IsEqualTo("");
+    }
+
+    [Test]
+    public async Task PostgreSql_and_SqlServer_sagas_register_in_one_application_without_ambiguous_calls()
+    {
+        var compilation = Compile("""
+            #pragma warning disable RLYEXP001, IL2026, IL3050
+            using Relayer;
+            using Relayer.Sagas.EntityFrameworkCore;
+
+            public sealed class Database : Microsoft.EntityFrameworkCore.DbContext { }
+            public sealed class PostgreSqlState : EntityFrameworkCoreSagaData { }
+            public sealed class SqlServerState : SqlServerSagaData { }
+
+            static class Consumer
+            {
+                static void Register(IConsumerBuilder postgreSql, IConsumerBuilder sqlServer)
+                {
+                    postgreSql.Saga<Database, PostgreSqlState>("orders");
+                    sqlServer.SqlServerSaga<Database, SqlServerState>("orders");
+                }
+            }
+            """);
+        var errors = compilation.GetDiagnostics().Where(static d => d.Severity == DiagnosticSeverity.Error);
         await Assert.That(string.Join(Environment.NewLine, errors.Select(static d => d.ToString()))).IsEqualTo("");
     }
 

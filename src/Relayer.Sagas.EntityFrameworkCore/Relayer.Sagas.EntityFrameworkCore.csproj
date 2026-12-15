@@ -3,7 +3,7 @@
     <Description>Transactional PostgreSQL saga persistence on Relayer's EF Core inbox and outbox.</Description>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Relayer.Sagas/Relayer.Sagas.csproj" />
+    <ProjectReference Include="../Relayer.Sagas.EntityFrameworkCore.Relational/Relayer.Sagas.EntityFrameworkCore.Relational.csproj" />
     <ProjectReference Include="../Relayer.Outbox.PostgreSql.EntityFrameworkCore/Relayer.Outbox.PostgreSql.EntityFrameworkCore.csproj" />
   </ItemGroup>
 </Project>

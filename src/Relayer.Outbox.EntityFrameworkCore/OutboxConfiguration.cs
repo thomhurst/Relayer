@@ -130,7 +130,7 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
         if (requireOutbox && outbox is null)
         {
-            throw new InvalidOperationException("Saga consumers require AddRelayerOutbox on the selected scoped DbContext. State, inbox and outgoing messages must share one transaction.");
+            throw new InvalidOperationException($"Saga consumers require {fallback.RegistrationMethod} on the selected scoped DbContext. State, inbox and outgoing messages must share one transaction.");
         }
 
         outbox?.TenantBinding?.Validate();

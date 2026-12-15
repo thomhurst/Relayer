@@ -99,7 +99,10 @@ public class KafkaBatchReceiveBenchmarks
         });
         _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var tracing = _provider.GetRequiredService<MessageTracing>();
-        _adapter = new(() => _native, tracing, _topic, _topic + "relayer", _rawOptions, 1, batchSize: BatchSize) { ReceiveBatch = ReceiveAsync };
+        _adapter = new(() => _native, tracing, _topic, _topic + "relayer", _rawOptions, 1, batchSize: BatchSize)
+        {
+            ReceiveBatch = ReceiveAsync
+        };
         var failures = new FailurePipeline(_provider, "benchmark", _topic, _adapter.Endpoint.ConsumerGroup!,
             new()
             {

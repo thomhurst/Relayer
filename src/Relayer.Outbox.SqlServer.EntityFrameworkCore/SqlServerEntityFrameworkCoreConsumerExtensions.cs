@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using Microsoft.EntityFrameworkCore;
 using Relayer.Outbox.SqlServer;
 using Relayer.Pipeline;
+using Relayer.Transports;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -27,9 +28,8 @@ public static class SqlServerEntityFrameworkCoreConsumerExtensions
         IsolationLevel? isolationLevel = null) where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(builder);
-        SqlServerInbox.ValidateConsumer(consumer);
-        return builder.Use(services => ConsumerComposition.Create<TContext>(services, consumer, inbox,
-            new SqlServerOutboxConfiguration(options ?? new()), options is not null, requireOutbox: false, isolationLevel));
+        ValidateConsumer(consumer);
+        return builder.Use(services => Create<TContext>(services, consumer, inbox, options, isolationLevel: isolationLevel));
     }
 
     /// <summary>Attaches the SQL Server transaction and optional inbox boundary to a fluent consumer declaration. Register first.</summary>
@@ -40,7 +40,20 @@ public static class SqlServerEntityFrameworkCoreConsumerExtensions
         IsolationLevel? isolationLevel = null) where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(builder);
-        SqlServerInbox.ValidateConsumer(consumer);
+        ValidateConsumer(consumer);
         return builder.ConfigurePipeline(pipeline => pipeline.SqlServerEntityFrameworkCore<TContext>(consumer, inbox, options, isolationLevel));
+    }
+
+    internal static void ValidateConsumer(string consumer)
+    {
+        SqlServerInbox.ValidateConsumer(consumer);
+    }
+
+    internal static IConsumeMiddleware Create<TContext>(IServiceProvider services, string consumer,
+        bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null, bool requireOutbox = false,
+        IsolationLevel? isolationLevel = null) where TContext : DbContext
+    {
+        return ConsumerComposition.Create<TContext>(services, consumer, inbox,
+            new SqlServerOutboxConfiguration(options ?? new()), options is not null, requireOutbox, isolationLevel);
     }
 }

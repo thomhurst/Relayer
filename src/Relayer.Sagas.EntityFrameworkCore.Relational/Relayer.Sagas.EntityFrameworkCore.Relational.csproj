@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Provider-neutral EF Core saga persistence for Relayer. Install the PostgreSQL or SQL Server saga package instead of this one.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Relayer.Sagas.EntityFrameworkCore" />
+    <InternalsVisibleTo Include="Relayer.Sagas.SqlServer.EntityFrameworkCore" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <ProjectReference Include="../Relayer.Sagas/Relayer.Sagas.csproj" />
+  </ItemGroup>
+</Project>

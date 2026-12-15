@@ -3,9 +3,10 @@ using Microsoft.EntityFrameworkCore;
 namespace Relayer.Sagas.EntityFrameworkCore;
 
 /// <summary>Persists typed process transitions in the consumer's existing EF Core inbox/outbox transaction.</summary>
+/// <remarks>Derive the state from the provider's state class, which supplies the native concurrency token.</remarks>
 public abstract class EntityFrameworkCoreSaga<TContext, TState, TMessage>(TContext database) : Saga<TState, TMessage>
     where TContext : DbContext
-    where TState : EntityFrameworkCoreSagaData
+    where TState : SagaData
 {
     /// <summary>The scoped context shared with the consumer boundary and outgoing sends.</summary>
     protected TContext Database
