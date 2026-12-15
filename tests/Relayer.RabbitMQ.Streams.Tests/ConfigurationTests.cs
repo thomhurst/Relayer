@@ -147,27 +147,27 @@ public class ConfigurationTests
     [Test]
     public async Task Hosted_start_logs_native_failures_for_each_unavailable_endpoint()
     {
-        // Keep both ports reserved without listening so connection attempts are refused.
-        using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        first.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        second.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        // Binding to port 0 asks for any free port, so no process can listen on port 0 itself and every connection attempt fails.
+        var first = new IPEndPoint(IPAddress.Loopback, 0);
+        var second = new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0);
         var logs = new EndpointFailureLogs();
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
         builder.Logging.AddProvider(logs);
         builder.Services.AddRelayer(relayer => relayer.RabbitMQStreams("events", streams =>
-            streams.Options.Configure(options => options.Configuration.Endpoints = [first.LocalEndPoint!, second.LocalEndPoint!])));
+            streams.Options.Configure(options => options.Configuration.Endpoints = [first, second])));
 
         var host = builder.Build();
         await using var hostLifetime = (IAsyncDisposable)host;
         await Assert.That(async () => await host.StartAsync()).Throws<StreamSystemInitialisationException>();
-        await Assert.That(logs.Endpoints.ToArray()).IsEquivalentTo(new[] { first.LocalEndPoint!, second.LocalEndPoint! });
+        // Compare text so a failure shows any unexpected error. The socket error code differs between operating systems.
+        await Assert.That(string.Join(Environment.NewLine, logs.Failures))
+            .IsEqualTo(string.Join(Environment.NewLine, $"{first}: {nameof(SocketException)}", $"{second}: {nameof(SocketException)}"));
     }
 
     private sealed class EndpointFailureLogs : ILoggerProvider, ILogger
     {
-        public ConcurrentQueue<EndPoint> Endpoints
+        public ConcurrentQueue<string> Failures
         {
             get;
         } = new();
@@ -190,12 +190,11 @@ public class ConfigurationTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (IsEnabled(logLevel) && exception is SocketException { SocketErrorCode: SocketError.ConnectionRefused } &&
-                state is IReadOnlyList<KeyValuePair<string, object?>> properties)
+            if (IsEnabled(logLevel) && state is IReadOnlyList<KeyValuePair<string, object?>> properties)
             {
                 foreach (var endpoint in properties.Select(property => property.Value).OfType<EndPoint>())
                 {
-                    Endpoints.Enqueue(endpoint);
+                    Failures.Enqueue($"{endpoint}: {(exception is SocketException ? nameof(SocketException) : exception)}");
                 }
             }
         }

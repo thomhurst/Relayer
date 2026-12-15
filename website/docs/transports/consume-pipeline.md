@@ -167,14 +167,14 @@ inside the batch process span. It reads the resolved native disposition and skip
 `SettledByHandler`. Record batch metrics around the call. Without a settlement
 callback, apply the returned dispositions through the native client's settlement API.
 Message types not handled by that batch consumer enter failure handling individually.
-Invalid bodies also enter failure handling individually; the handler sees only decoded
-items, so partial-failure indexes refer to the batch actually passed to the handler.
+Invalid bodies also enter failure handling individually; neither reaches the handler.
+The handler reports one failed message with `item.Fail(exception)`, or the whole batch with
+`BatchResult.Failure(exception)`; see [batch handlers](../guides/handlers.md#batch-handlers).
+Both methods throw when the exception is null.
 A thrown handler exception fails every item passed to that invocation. If a failed
 item is already marked `SettledByHandler`, its native settlement is final. The call
 propagates that item's error before applying retry or failure settlement to
 any item in the attempt. The caller's disposition buffer stays untouched.
-Invalid result indexes or null exceptions fail the invocation rather than losing
-a failure.
 The executable `FailurePipeline` retries only failed items, in a fresh scope, then
 produces durable per-message redelivery or dead-letter decisions. The explicit failure
 delegate remains available to transport integrations that own durable failure handling.
