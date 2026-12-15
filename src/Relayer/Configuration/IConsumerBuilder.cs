@@ -30,5 +30,6 @@ public interface IConsumerBuilder
     IConsumerBuilder Concurrency(int maximum);
 
     /// <summary>Sets a maximum batch size and the maximum wait for a partial batch.</summary>
+    /// <remarks>Use <see cref="TimeSpan.Zero"/> to process the messages that are ready without waiting for more. Kafka supports only that.</remarks>
     IConsumerBuilder Batch(int maxSize, TimeSpan maxWait);
 }

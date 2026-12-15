@@ -161,6 +161,69 @@ public class KafkaConfigurationTests
     }
 
     [Test]
+    [Arguments("wait", "TimeSpan.Zero")]
+    [Arguments("missing-batch", "Add Batch(maxSize, TimeSpan.Zero)")]
+    [Arguments("single-handler", "exactly one IBatchHandler<TMessage>")]
+    [Arguments("mixed-handlers", "exactly one IBatchHandler<TMessage>")]
+    [Arguments("circuit", "remove CircuitBreaker")]
+    [Arguments("native-size", "Processing.MaxHandlerBatchSize (20)")]
+    [Arguments("partition-buffer", "Set it to at least 100")]
+    [Arguments("consumer-buffer", "Processing.MaxBufferedRecords (49)")]
+    public async Task Batch_declarations_that_cannot_work_fail_before_native_clients(string scenario, string fix)
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.Kafka("events", kafka => kafka.Consume("orders", consumer =>
+        {
+            consumer.Options.Group = "orders";
+            consumer.Concurrency(2);
+
+            if (scenario != "missing-batch")
+            {
+                consumer.Batch(50, scenario == "wait" ? TimeSpan.FromMilliseconds(100) : TimeSpan.Zero);
+            }
+
+            if (scenario != "single-handler")
+            {
+                consumer.Handler<KafkaBatchHandler>();
+            }
+
+            if (scenario is "single-handler" or "mixed-handlers")
+            {
+                consumer.Handler<KafkaReceiveHandler>();
+            }
+
+            consumer.Options.CircuitBreaker = scenario == "circuit" ? new() : null;
+            consumer.Options.Processing = scenario switch
+            {
+                "native-size" => new() { MaxHandlerBatchSize = 20 },
+                "partition-buffer" => new()
+                {
+                    Ordering = PartitionedProcessingOrder.Key,
+                    MaxConcurrentHandlersPerPartition = 2,
+                    MaxBufferedRecordsPerPartition = 99,
+                },
+                "consumer-buffer" => new() { MaxBufferedRecords = 49 },
+                _ => null,
+            };
+        })));
+        await using var provider = services.BuildServiceProvider();
+        var error = await Assert.That(() => provider.GetServices<ITransport>().ToArray()).Throws<Exception>();
+        await Assert.That(error!.Message).Contains("Kafka consumer 'orders'");
+        await Assert.That(error.Message).Contains(fix);
+    }
+
+    [Test]
+    [Arguments(1, 4, 256)]
+    [Arguments(10, 4, 256)]
+    [Arguments(100, 4, 400)]
+    public async Task Default_buffers_permit_a_full_batch_for_each_handler(int batchSize, int concurrency, int buffer)
+    {
+        var options = KafkaProcessing.Defaults(concurrency, batchSize);
+        await Assert.That(options.MaxBufferedRecordsPerPartition).IsEqualTo(buffer);
+        await Assert.That(() => KafkaProcessing.Validate("orders", options, concurrency, batchSize)).ThrowsNothing();
+    }
+
+    [Test]
     public async Task Exactly_once_consumers_reject_a_circuit_breaker_at_startup()
     {
         var services = new ServiceCollection();

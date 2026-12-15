@@ -54,10 +54,11 @@ Consumer registrations freeze when the consumer callback returns; global registr
 
 ## Batch handlers
 
-Use `IBatchHandler<TMessage>` with an adapter that composes batch dispatch with a
-receive executor. Built-in consumers require `BatchSize=1` and dispatch one
+Use `IBatchHandler<TMessage>` to handle several messages in one call. Among the built-in
+transports, [Kafka](../transports/kafka.md#batch-handlers) supports it. The others dispatch one
 message per handler call, including when the broker client fetches deliveries
-in batches. The [adapter authoring example](../transports/consume-pipeline.md#batch-consumers)
+in batches, and reject `Batch` at startup. For a custom transport, the
+[adapter authoring example](../transports/consume-pipeline.md#batch-consumers)
 shows how to wire up `BuildBatch`, `BatchReceiveExecutor`, and `ProcessBatchAsync`.
 
 Each message in a batch can succeed or fail independently. Without buffered
@@ -90,8 +91,8 @@ Default or manually constructed items cannot report failures. Retained item
 copies reject `Fail` after the handler returns, including during pooled reuse;
 complete all item work before returning from the handler.
 
-For an adapter that supports batch dispatch, configure its consumer with
-`.Batch(maxSize, maxWait)`.
+Configure the consumer with `.Batch(maxSize, maxWait)`. `TimeSpan.Zero` processes the
+messages that are ready without waiting for more. Kafka supports only that value.
 The core composes generated batch dispatch in one fresh scope per batch attempt.
 Normally only failed items are retried; an exception from the handler fails every item in
 that invocation. Success waits for asynchronous scope disposal and durable work

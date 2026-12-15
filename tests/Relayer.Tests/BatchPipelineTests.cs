@@ -79,6 +79,32 @@ public class BatchPipelineTests
     }
 
     [Test]
+    public async Task Tombstones_fail_individually_without_reaching_the_handler()
+    {
+        await using var provider = Provider();
+        var handled = new List<string>();
+        provider.GetRequiredService<Control>().Invoke = (batch, _) =>
+        {
+            handled.AddRange(batch.Items.Select(item => item.Context.MessageId));
+            return new(BatchResult.Success);
+        };
+        var failed = new List<(string Id, Exception Error)>();
+        var messages = Input(3).ToArray();
+        messages[1] = messages[1] with
+        {
+            IsTombstone = true
+        };
+        await Pipeline(provider, (context, error, _) =>
+        {
+            failed.Add((context.MessageId, error));
+            return default;
+        }).ProcessBatchAsync(messages, new Disposition[3]);
+        await Assert.That(string.Join(",", handled)).IsEqualTo("0,2");
+        await Assert.That(failed.Single().Id).IsEqualTo("1");
+        await Assert.That(failed.Single().Error).IsTypeOf<MessageDeserializationException>();
+    }
+
+    [Test]
     public async Task Reordered_items_fail_their_original_delivery_and_reuse_clears_failures()
     {
         await using var provider = Provider();
@@ -1323,6 +1349,11 @@ public class BatchPipelineTests
 
     internal sealed record Incoming(string Id)
     {
+        internal bool IsTombstone
+        {
+            get; init;
+        }
+
         public WireString Attempts
         {
             get; init;
@@ -1360,6 +1391,11 @@ public class BatchPipelineTests
         public static int? GetDeliveryCount(Incoming message)
         {
             return 1;
+        }
+
+        public static bool IsTombstone(Incoming message)
+        {
+            return message.IsTombstone;
         }
 
         public static bool TryGetHeader(Incoming message, string name, out WireString value)

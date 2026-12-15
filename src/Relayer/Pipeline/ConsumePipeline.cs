@@ -277,7 +277,12 @@ public sealed partial class ConsumePipeline
 
     internal static ValueTask MissingValueHandler(MessageContext context)
     {
-        throw new MessageDeserializationException(context.MessageType,
+        throw MissingValue(context);
+    }
+
+    internal static MessageDeserializationException MissingValue(MessageContext context)
+    {
+        return new(context.MessageType,
             new InvalidOperationException("No handler is registered for this native value kind. Register IHandler<Tombstone<T>> for null values and IHandler<T> for non-null values."));
     }
 

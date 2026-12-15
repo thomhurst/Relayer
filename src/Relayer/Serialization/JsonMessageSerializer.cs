@@ -92,12 +92,23 @@ internal sealed class JsonMessageSerializer : IMessageSerializer, IMessageCodecP
 
     private static TMessage Deserialize<TMessage>(ReadOnlySequence<byte> source, JsonTypeInfo<TMessage> typeInfo, JsonReaderOptions options)
     {
-        var reader = new Utf8JsonReader(source, options);
-        var message = JsonSerializer.Deserialize(ref reader, typeInfo);
+        TMessage? message;
 
-        if (reader.Read())
+        if (source.IsSingleSegment)
         {
-            throw new JsonException("A message body must contain exactly one JSON value.");
+            // The reader overload below scans the value once to find its end before it parses it. This one parses
+            // once, applies the same reader options from the metadata, and also rejects trailing content.
+            message = JsonSerializer.Deserialize(source.FirstSpan, typeInfo);
+        }
+        else
+        {
+            var reader = new Utf8JsonReader(source, options);
+            message = JsonSerializer.Deserialize(ref reader, typeInfo);
+
+            if (reader.Read())
+            {
+                throw new JsonException("A message body must contain exactly one JSON value.");
+            }
         }
 
         return message is null ? throw new JsonException("A message body cannot be null.") : message;

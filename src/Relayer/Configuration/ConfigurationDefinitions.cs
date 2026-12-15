@@ -256,7 +256,7 @@ public interface IConsumerDefinition
         get;
     }
 
-    /// <summary>The maximum wait for a partial batch.</summary>
+    /// <summary>The maximum wait for a partial batch; zero processes the messages that are ready.</summary>
     TimeSpan BatchWait
     {
         get;

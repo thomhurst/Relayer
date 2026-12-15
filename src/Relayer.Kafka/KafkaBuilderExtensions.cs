@@ -7,6 +7,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.Kafka;
@@ -38,6 +39,7 @@ public static class KafkaBuilderExtensions
         builder.Services.AddKeyedSingleton<KafkaProducerTransport>(name, (provider, _) =>
         {
             var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
+            var handlers = provider.GetRequiredService<HandlerRegistry>();
             var endpoints = new HashSet<string>(definition.Routes.Select(route => route.Destination), StringComparer.Ordinal);
 
             foreach (var declaration in definition.Consumers)
@@ -49,14 +51,11 @@ public static class KafkaBuilderExtensions
                     throw new InvalidOperationException($"Kafka consumer '{consumer.Source}': set Options.Group to a consumer group name.");
                 }
 
-                if (consumer.BatchSize != 1)
-                {
-                    throw new NotSupportedException($"Kafka consumer '{consumer.Source}': use single-message handlers. Kafka batch handlers are not implemented yet.");
-                }
+                ValidateBatch(consumer, handlers);
 
                 if (consumer.Options.Processing is { } processing)
                 {
-                    KafkaProcessing.Validate(consumer.Source, processing, consumer.Concurrency);
+                    KafkaProcessing.Validate(consumer.Source, processing, consumer.Concurrency, consumer.BatchSize);
                 }
 
                 if (consumer.Failure.RedeliveryDelays.Length != 0)
@@ -114,6 +113,37 @@ public static class KafkaBuilderExtensions
         return builder;
     }
 
+    private static void ValidateBatch(ConsumerDefinition<KafkaConsumerOptions> consumer, HandlerRegistry handlers)
+    {
+        var selected = handlers.Descriptors.Where(consumer.Selects).ToArray();
+        var batchHandler = Array.Find(selected, static handler => handler.IsBatch);
+
+        if (consumer.BatchSize <= 1)
+        {
+            if (batchHandler is not null)
+            {
+                throw new InvalidOperationException($"Kafka consumer '{consumer.Source}': '{batchHandler.HandlerType}' is a batch handler. Add Batch(maxSize, TimeSpan.Zero) with a maxSize above 1, or use IHandler<TMessage>.");
+            }
+
+            return;
+        }
+
+        if (batchHandler is null || selected.Length != 1)
+        {
+            throw new InvalidOperationException($"Kafka consumer '{consumer.Source}': Batch requires exactly one IBatchHandler<TMessage> and no other handlers. Remove Batch to use IHandler<TMessage>, or declare the other handlers on a separate consumer with its own group.");
+        }
+
+        if (consumer.BatchWait != TimeSpan.Zero)
+        {
+            throw new NotSupportedException($"Kafka consumer '{consumer.Source}': use Batch({consumer.BatchSize}, TimeSpan.Zero). Dekaf hands over the records it has already buffered and cannot wait for a fuller batch.");
+        }
+
+        if (consumer.Options.CircuitBreaker is not null)
+        {
+            throw new NotSupportedException($"Kafka consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
+        }
+    }
+
     internal static string GetDeadLetterTopic(IConsumerDefinition consumer)
     {
         var source = consumer.Source;
@@ -138,7 +168,7 @@ public sealed class KafkaConsumerOptions
     }
 
     /// <summary>Optional failure-rate protection. Disabled when null.</summary>
-    /// <remarks>While the circuit is open, rejected records wait in their key lane and are retried when it admits a probe.
+    /// <remarks>Requires single-message handlers. While the circuit is open, rejected records wait in their key lane and are retried when it admits a probe.
     /// Native backpressure pauses their partitions once buffers fill. They are never marked processed while waiting.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
@@ -150,7 +180,9 @@ public sealed class KafkaConsumerOptions
     /// When null, Relayer uses key ordering, <c>MaxConcurrentHandlersPerPartition</c> equal to <c>Concurrency</c>, periodic
     /// completed-offset commits and Dekaf's other defaults. <c>Concurrency</c> always sets the native consumer-wide
     /// <c>MaxConcurrentHandlers</c>. Relayer supplies <c>Monitor</c>, <c>Control</c> and <c>CommitObserver</c>, requires a
-    /// runtime-managed <c>CommitPolicy</c>, <c>ErrorPolicy</c> <c>StopConsumer</c> and single-record handlers.
+    /// runtime-managed <c>CommitPolicy</c> and <c>ErrorPolicy</c> <c>StopConsumer</c>. <c>Batch(maxSize, TimeSpan.Zero)</c>
+    /// sets the native <c>MaxHandlerBatchSize</c>; <c>MaxBufferedRecordsPerPartition</c> must hold a full batch for each
+    /// handler on the partition.
     /// <c>PartitionCommitPolicy.CommitCompletedInTransaction</c> enables exactly-once processing: Relayer supplies the
     /// <c>TransactionalProducer</c>, and the handlers' buffered sends and dead-letter copies through this transport join
     /// the transaction that commits the consumed offsets.

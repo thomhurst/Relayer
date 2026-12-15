@@ -170,10 +170,13 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             // Dekaf's partitioned runtime commits completed offsets itself; the consumer must not
             // commit or store consumed positions on its own (D22).
             native.WithGroupId(consumer.Options.Group!)
-                .WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false);
+                .WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false)
+                // End-of-partition markers are not messages and would reach the failure pipeline.
+                .WithPartitionEof(false);
+            var batched = consumer.BatchSize > 1;
             var receiver = new KafkaConsumer(CreateConsumer, tracing, consumer.Source, consumer.Options.Group,
-                consumer.Options.Processing ?? KafkaProcessing.Defaults(consumer.Concurrency), consumer.Concurrency,
-                health?.CreateWorker());
+                consumer.Options.Processing ?? KafkaProcessing.Defaults(consumer.Concurrency, consumer.BatchSize), consumer.Concurrency,
+                health?.CreateWorker(), consumer.BatchSize);
             receivers.Add(receiver);
             var endpoint = receiver.Endpoint;
             var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
@@ -195,13 +198,21 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             {
                 // Transactional copies follow the same redirect as handler sends so offsets and outputs commit together.
                 CopyTransport = exactlyOnce ? null : copyTransport,
-                EnlistDeadLetterCount = sends is null ? null : sends.EnlistDeadLetterCount,
+                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
+                EnlistDeadLetterCount = sends is not null ? sends.EnlistDeadLetterCount
+                    : batched ? () => telemetry.RecordDeadLettered() : null,
                 RedeliveryUnavailableHint = "Kafka does not support manual redelivery. Use RetryDelays for in-process retries and configure the dead-letter policy for failed messages.",
             };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-            pipeline.Tracing(tracing, endpoint).Telemetry(telemetry);
+            pipeline.Tracing(tracing, endpoint);
+
+            if (!batched)
+            {
+                pipeline.Telemetry(telemetry);
+            }
+
             pipeline.ConfigureConsumer(provider, consumer);
             // The inbox row commits before the Kafka transaction, so after an abort the replay would skip the
             // handler and its aborted output would never be produced.
@@ -210,17 +221,27 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
                 throw new NotSupportedException($"Kafka consumer '{consumer.Source}': remove the database inbox or use a non-transactional CommitPolicy. The inbox commits before the Kafka transaction, so a replay after an abort would skip the handler and lose its output.");
             }
 
-            foreach (var handler in handlers.Descriptors)
-            {
-                if (consumer.Selects(handler))
-                {
-                    pipeline.Handler(handler);
-                }
-            }
+            ConsumePipeline composed;
 
-            var composed = pipeline.Build(consumer.Concurrency);
-            var receive = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(composed, new(), consumer.Concurrency);
-            receiver.Receive = receive.ProcessAsync;
+            if (batched)
+            {
+                composed = pipeline.BuildBatch(handlers.Descriptors.Single(consumer.Selects), consumer);
+                receiver.ReceiveBatch = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(composed, new(),
+                    checked(consumer.BatchSize * consumer.Concurrency)).ProcessBatchAsync;
+            }
+            else
+            {
+                foreach (var handler in handlers.Descriptors)
+                {
+                    if (consumer.Selects(handler))
+                    {
+                        pipeline.Handler(handler);
+                    }
+                }
+
+                composed = pipeline.Build(consumer.Concurrency);
+                receiver.Receive = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(composed, new(), consumer.Concurrency).ProcessAsync;
+            }
 
             if (sends is not null)
             {

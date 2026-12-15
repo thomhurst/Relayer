@@ -3,7 +3,7 @@ title: Kafka
 description: "Named Kafka producers and key-ordered parallel consumers backed by Dekaf, with durable failure handling."
 ---
 
-`Relayer.Kafka` implements producers and consumer groups on [Dekaf](https://github.com/thomhurst/Dekaf). Consumers run on Dekaf's partitioned runtime with key-ordered parallelism, contiguous offset commits and bounded drain on revoke and shutdown. They use the core failure pipeline and mark records processed only after durable handling, including dead-letter copies. Optional [consumer circuit breaking](../guides/failure-handling.md#consumer-circuit-breaking) holds failed records during dependency outages. Optional health adapters are available in `Relayer.Kafka.HealthChecks`. Typed tombstones use native null values and the original message's wire identity. [Kafka-to-Kafka exactly-once](#kafka-to-kafka-exactly-once) uses native producer transactions. [Topic topology](#topic-topology) supports read-only validation and create-only provisioning. Batch handlers remain planned.
+`Relayer.Kafka` implements producers and consumer groups on [Dekaf](https://github.com/thomhurst/Dekaf). Consumers run on Dekaf's partitioned runtime with key-ordered parallelism, contiguous offset commits and bounded drain on revoke and shutdown. They use the core failure pipeline and mark records processed only after durable handling, including dead-letter copies. Optional [consumer circuit breaking](../guides/failure-handling.md#consumer-circuit-breaking) holds failed records during dependency outages. Optional health adapters are available in `Relayer.Kafka.HealthChecks`. Typed tombstones use native null values and the original message's wire identity. [Kafka-to-Kafka exactly-once](#kafka-to-kafka-exactly-once) uses native producer transactions. [Topic topology](#topic-topology) supports read-only validation and create-only provisioning. [Batch handlers](#batch-handlers) receive several records in one call.
 
 ## Register a producer
 
@@ -107,11 +107,11 @@ Register the handler and its message with source generation. Create both topics 
 
 Immediate retries run inside processing; exhausted retries and invalid envelopes send the original serialized body, headers, key and creation context to the dead-letter topic. A successful broker acknowledgment of the copy marks the original record processed. When `ConfigureProducer` is set, non-transactional consumers use a dedicated producer per transport for failure copies. It uses the same native configuration with `Acks.All`, so ordinary sends can still use `Acks.None`. [Exactly-once consumers](#kafka-to-kafka-exactly-once) send failure copies in their transaction. Copy errors stop the receiver without marking that record, so its offset and every later offset in the partition stay uncommitted. Recovery can therefore repeat earlier durable work; handlers must tolerate at-least-once delivery.
 
-`KafkaTransportOptions.ConfigureConsumer` receives Dekaf's `ConsumerBuilder<byte[], byte[]>`. Native security, offset-reset, fetch and group settings remain available. Keep the raw byte deserializers. Relayer sets the declared group and replaces any subscription set by the callback with the declared source topic. Relayer also disables the consumer's own automatic offset storage and commits, so polling never acknowledges unfinished work. Rebalance listeners added in the callback are preserved. Dekaf's native offset-reset default still applies; set `WithAutoOffsetReset(AutoOffsetReset.Earliest)` explicitly when a new group must read existing records.
+`KafkaTransportOptions.ConfigureConsumer` receives Dekaf's `ConsumerBuilder<byte[], byte[]>`. Native security, offset-reset, fetch and group settings remain available. Keep the raw byte deserializers. Relayer sets the declared group and replaces any subscription set by the callback with the declared source topic. Relayer also disables the consumer's own automatic offset storage and commits, so polling never acknowledges unfinished work, and end-of-partition markers, which are not messages. Rebalance listeners added in the callback are preserved. Dekaf's native offset-reset default still applies; set `WithAutoOffsetReset(AutoOffsetReset.Earliest)` explicitly when a new group must read existing records.
 
 ### Parallelism, commits and rebalances
 
-Each declaration wraps Dekaf's `RunPartitionedAsync` record handler. By default it uses `PartitionedProcessingOrder.Key`: records with equal keys (compared by content, with null keys sharing one lane) run in offset order, while different keys in the same partition run concurrently. `Concurrency(n)` sets Dekaf's consumer-wide `MaxConcurrentHandlers`, and by default also `MaxConcurrentHandlersPerPartition`, so `Concurrency(1)` processes one record at a time across the consumer. Batch handlers fail at startup with an actionable error.
+Each declaration wraps Dekaf's `RunPartitionedAsync` record handler. By default it uses `PartitionedProcessingOrder.Key`: records with equal keys (compared by content, with null keys sharing one lane) run in offset order, while different keys in the same partition run concurrently. `Concurrency(n)` sets Dekaf's consumer-wide `MaxConcurrentHandlers`, and by default also `MaxConcurrentHandlersPerPartition`, so `Concurrency(1)` processes one record at a time across the consumer. A consumer with a [batch handler](#batch-handlers) wraps `RunPartitionedBatchesAsync` instead.
 
 A record is marked processed only when its receive returns `Complete` or `SettledByHandler`, which means retries, dead-letter copies and handler settlement are durable. Dekaf tracks the highest contiguous completed offset per partition, so a slow or failed record holds back its partition's commit even when later keys finish first. With the default `PartitionCommitPolicy.CommitCompletedPeriodically`, Dekaf commits those offsets every `CommitInterval` (5 seconds by default) and again when a partition is revoked or stopped. Commits preserve offset gaps from compaction and transaction markers, and leader epochs. Commits are amortized, so a crash can replay records completed since the last commit.
 
@@ -139,7 +139,7 @@ kafka.Consume("orders", consumer =>
 });
 ```
 
-Relayer passes these settings to Dekaf unchanged and supplies `Monitor`, `Control` and `CommitObserver` itself. Startup rejects options that would break durable completion: `MaxConcurrentHandlers` other than `Concurrency`, `PartitionCommitPolicy.UserManaged`, an `ErrorPolicy` other than `StopConsumer`, a `MaxHandlerBatchSize` other than 1, or a supplied monitor, control or commit observer.
+Relayer passes these settings to Dekaf unchanged and supplies `Monitor`, `Control` and `CommitObserver` itself. Startup rejects options that would break durable completion: `MaxConcurrentHandlers` other than `Concurrency`, `PartitionCommitPolicy.UserManaged`, an `ErrorPolicy` other than `StopConsumer`, a `MaxHandlerBatchSize` that differs from the `Batch` size, a buffer too small for a full batch, or a supplied monitor, control or commit observer.
 
 Every start of a consumer, including a restart through [`IConsumerControl`](#start-consumers-later), runs a new native Dekaf consumer that joins the group and resumes at the broker's committed offsets; a stopped consumer leaves the group after its drain. Recreate the host to restart consumers after a failed receive. Cancelling the host's stop token stops waiting for the drain but does not cancel handlers early; Dekaf still bounds the drain by `StopTimeout`. When one consumer fails to start, the consumers already started are stopped again.
 
@@ -150,6 +150,51 @@ Dekaf 1.26.0 handles transient empty broker metadata during broker restarts thro
 Consumer failures that escape native recovery reach the application's background-service supervision immediately, even when another consumer is still running. The host's default policy stops the application. Shutdown signals every consumer before waiting for their drains, so a failed consumer cannot prevent its siblings from stopping. Override `HostOptions.BackgroundServiceExceptionBehavior` only when the application provides its own recovery policy.
 
 Relayer discards the legacy `relayer.internal.kafka.tombstone` header, including values added by native callbacks. Null-value state comes only from the native record or the explicit serialized send flag; a header cannot turn an empty value into a tombstone.
+
+### Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several records in one call, for example to write them to a database together:
+
+```csharp
+using Dekaf.Consumer;
+
+kafka.Consume("audit", consumer =>
+{
+    consumer.Options.Group = "audit-store";
+    consumer.Batch(100, TimeSpan.Zero); // Up to 100 records, without waiting for more.
+    consumer.Options.Processing = new PartitionedProcessingOptions
+    {
+        Ordering = PartitionedProcessingOrder.Partition, // Batch different keys together.
+    };
+    consumer.Handler<AuditHandler>();
+});
+```
+
+`Batch` sets Dekaf's `MaxHandlerBatchSize`, and Relayer runs the handler from `RunPartitionedBatchesAsync`. A batch never spans partitions. The ordering you choose decides what it contains:
+
+| `Ordering` | A batch holds | Use it when |
+|---|---|---|
+| `Key` (default) | Records with one key, in offset order. Different keys run concurrently up to `Concurrency`. | A key has many records and needs its own order |
+| `Partition` | Consecutive records of the partition, with any keys. Each partition runs one batch at a time. | You want large batches, such as bulk database writes |
+
+With key ordering, records with mostly unique keys arrive in batches of one. Dekaf hands over the records it has ready and has no setting to wait for more, so batches grow only while earlier work is running. For that reason the wait must be `TimeSpan.Zero`; any other value fails at startup. [Dekaf #5162](https://github.com/thomhurst/Dekaf/issues/5162) asks for a native wait.
+
+Dekaf also limits a batch to `MaxBufferedRecordsPerPartition` divided by the handlers per partition. Relayer's default options raise that buffer to fit a full batch for each handler. When you supply `Processing`, startup rejects a `MaxBufferedRecordsPerPartition` or `MaxBufferedRecords` that cannot hold a full batch. When Dekaf pauses a partition because this buffer is full, processing can sit idle for about 100 ms after the buffer drains ([Dekaf #5163](https://github.com/thomhurst/Dekaf/issues/5163)). If you process large backlogs, a larger `MaxBufferedRecordsPerPartition` makes these pauses rarer and uses more memory.
+
+Failures are handled per record. Items marked with `item.Fail(error)`, unreadable bodies, unknown message types and tombstones are retried or copied to the dead-letter topic, and the other records succeed. The batch's records are marked processed together, after every record has a durable outcome. If a dead-letter copy cannot be written, or the batch is cancelled at `StopTimeout`, none of them is marked and the whole batch is replayed. Handlers must therefore tolerate repeats of records that had already succeeded.
+
+A retried item runs after the rest of its batch. If later records with the same key depend on it, stop at the first failure and mark that item and every later item with that key as failed, so they are retried in order. Items that still fail after the last retry are all copied to the dead-letter topic.
+
+Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once): sends and dead-letter copies commit with the batch's offsets. Startup rejects combinations that batches do not support:
+
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+- durable `RedeliveryDelays`, as for every Kafka consumer
+
+Each batch has one `process` span. Dead-lettered records are counted; the per-message process metrics are not recorded.
 
 ### Start consumers later
 
@@ -381,6 +426,8 @@ dotnet run -c Release --project benchmarks/Relayer.Benchmarks -- --filter "*Kafk
 Each benchmark creates and deletes its own topic. `Single` and `Batch` measure the serialized adapter seam. `DefaultJson` compares `ISender.SendAsync` with raw Dekaf: both serialize the same model using the registered default JSON serializer and generate fresh CloudEvents metadata. Tombstone cases skip serialization on both paths. Both use the same ordering key and producer defaults; the raw JSON producer uses Dekaf's byte-memory serializer without an extra body copy. Benchmark coverage alone does not establish the 5% throughput budget; that requires measurements in the same broker environment.
 
 `KafkaReceiveBenchmarks` replays a fixed 4096-record topic through Dekaf's `RunPartitionedAsync` twice: once with a raw record handler and once with the production Relayer processor. Both runs use the same key ordering, handler limit and periodic commit policy, deserialize the same source-generated JSON contract, resolve the same scoped handler in a fresh DI scope, and include the stop commit. `HealthEnabled` attaches a native monitor to both runs. Relayer composes the executable `FailurePipeline`, native dead-letter copy factory, tracing, telemetry and commit observer as the Kafka hosted service does. No tracing or metrics listener is attached (D25); `MemoryDiagnoser` reports total allocations, including application DI lifetime costs (D52). With the same broker environment variable set, run `--filter "*KafkaReceiveBenchmarks*"`. Results are local diagnostics, not a claim that the 5% receive budget has passed.
+
+`KafkaBatchReceiveBenchmarks` makes the same comparison for batch handlers through `RunPartitionedBatchesAsync`, with partition ordering and batches of up to 10 and 100 records. Results are per record. Run it with `--filter "*KafkaBatchReceiveBenchmarks*"`.
 
 ## Typed tombstones
 
