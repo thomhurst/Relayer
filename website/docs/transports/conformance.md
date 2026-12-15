@@ -189,7 +189,7 @@ Queue and log in-memory fixtures, Kafka, RabbitMQ, Service Bus queue and session
 | Google Pub/Sub | A pass-through gRPC interceptor observes broker-confirmed acknowledgement RPCs, streaming-pull closure, renewal calls and admitted publish RPCs. A forwarding subscriber observes actual native stop/disposal completion; the native publisher shutdown callback records its drained closure. The native subscriber must finish and the broker subscription must remain durable for redelivery if an acknowledgement was not persisted. API, gRPC and high-level native client logs use fixture-local capture. |
 | PostgreSQL local | The production dispatch and maintenance workers stop after the in-flight pipeline drains. The fixture queries PostgreSQL and requires zero rows in `relayer_outbox` after stop. Fixture-local worker logs are checked through disposal. |
 
-RabbitMQ Streams ([#316](https://github.com/thomhurst/Relayer/issues/316)) does not yet implement a production receiver. Its graceful-stop adoption is planned alongside receive execution; it is not a passing case or capability skip. A fixture must not simulate native delivery to claim coverage.
+[RabbitMQ Streams](rabbitmq-streams.md) runs every applicable case on a real broker, once for a stream and once for a super stream. `CleanShutdown` checks that the stored offset of each partition equals the last completed message. `Retry`, `DeadLetter`, `Delay` and `RedeliveryDelay` are capability skips. `FailureHandlingFailure` does not apply: the consumer stops at a message it cannot settle instead of receiving it again.
 
 Shared outbox shutdown contracts separately validate claims, database disposal and owned leases; this transport case does not validate an outbox worker.
 

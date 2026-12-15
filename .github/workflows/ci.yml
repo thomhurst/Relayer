@@ -161,7 +161,7 @@ jobs:
           # Aspire picks a host port, releases it, then starts the container. Its default range ends at
           # 32767, which overlaps the ports that Prepare-ContainerTests.sh gives Docker (#2196).
           ASPIRE_PROXYLESS_ENDPOINT_PORT_RANGE: 10000-19999
-        # Keep image acquisition outside Kafka's lifecycle deadline and
+        # Keep image acquisition outside Kafka's and RabbitMQ's lifecycle deadlines and
         # PostgreSQL/MySQL bounded docker run commands.
         run: |
           # Bound each cold pull separately so a stalled layer cannot consume the job.
@@ -177,6 +177,7 @@ jobs:
           if [[ '${{ steps.plan.outputs.postgres }}' == true ]]; then pull_image postgres:18-alpine; fi
           if [[ '${{ steps.plan.outputs.mssql }}' == true ]]; then pull_image mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04; fi
           if [[ '${{ steps.plan.outputs.mysql }}' == true ]]; then pull_image mysql:8.4; fi
+          if [[ '${{ steps.plan.outputs.rabbitmq }}' == true ]]; then pull_image rabbitmq:4.1.4-alpine; fi
           if [[ '${{ steps.plan.outputs.emulator }}' == true ]]; then pull_image gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:112c21f8f6e04b03b393b3c34fb943a1f443e839f18c6492c364ac2e6c3ff935; fi
           if [[ '${{ steps.plan.outputs.proxy }}' == true ]]; then pull_image ghcr.io/shopify/toxiproxy@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa; fi
 

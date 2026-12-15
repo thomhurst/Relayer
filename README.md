@@ -37,7 +37,7 @@ Console.WriteLine($"{message.OrderId} at {record.Partition}/{record.Offset}");
 | Google Cloud Pub/Sub | `Google.Cloud.PubSub.V1` |
 | In-memory | Built in, for tests and local development |
 
-Outbox stores: PostgreSQL, SQL Server and MySQL. RabbitMQ Streams and Apache Pulsar are planned. See [transports](https://relayer.tomlonghurst.dev/docs/transports) for the status of each.
+Outbox stores: PostgreSQL, SQL Server and MySQL. Apache Pulsar is planned. See [transports](https://relayer.tomlonghurst.dev/docs/transports) for the status of each.
 
 ## Try it
 

@@ -2151,7 +2151,7 @@ lookup, lock, eviction or route-dependent allocation; state is fixed per consume
 
 **Decision:** Keep all existing implementations in place. Sagas (including diagram tooling and EF Core persistence), PostgreSQL local transport, PostgreSQL change capture, and PostgreSQL tenant catalog dispatch are preview and outside the first stable release's compatibility promise. Their public API uses `ExperimentalAttribute` with IDs RLYEXP001 through RLYEXP004 respectively; callers explicitly suppress the relevant diagnostic to opt in. Stable PostgreSQL outbox and native scoped tenant selection remain stable.
 
-Terraform and Bicep exporters stay in their transport packages and ship as stable. `Relayer.RabbitMQ.Streams` is not packable until #316 delivers send and receive; its source and tests remain in the repository.
+Terraform and Bicep exporters stay in their transport packages and ship as stable. `Relayer.RabbitMQ.Streams` became packable when #316 delivered send and receive ([D98](#d98-rabbitmq-streams-tracks-its-callbacks-and-position)).
 
 This resolves the release scope of D20, D45, D56, D60 and D66 without removals, relocation or runtime behavior changes. Repository builds explicitly opt in to exercise preview implementations and samples. Consumer projects must make their own opt-in.
 
@@ -2303,6 +2303,29 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 **Decision.** Limit D10 and D11 retries to representable attempts and redeliveries. Allow the final attempt to succeed. If a retry would overflow the attempt number or send a counter the next delivery cannot read, use the existing dead-letter path for that item. Preserve explicit discard and completion decisions.
 
 **Consequences.** A retryable failure at the limit retains its final attempt number. Manual retries at the limit carry a dead-letter reason without an invented exception.
+
+## D98. RabbitMQ Streams tracks its callbacks and position
+
+**Context.** Verified in RabbitMQ.Stream.Client 1.13.0 (#316):
+
+- `Consumer.Close()` returns while a message handler is still running, and the client has no operation that waits for running handlers. The maintainer closed [the request](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498) and recommends storing the offset through `StreamSystem` after the close.
+- The client logs a handler exception and delivers the next message. After a reconnection it resumes behind the last delivered message, completed or not.
+- The client runs one callback for each partition and has no limit across partitions.
+- The producer serializes a message on a background loop. After a confirmation timeout it can still hold that message.
+- When the broker demotes a single active consumer, the client keeps its buffered messages. After a later promotion, they cannot be told apart from new ones, because gaps between stream offsets are normal.
+
+**Decision.** Use the reliable native consumer and producer for delivery, flow control, partition routing, batching, confirmation and reconnection. Add only what is missing, as D42 allows:
+
+- Hold one gate for each partition while its callback runs. Taking every gate after the native close is the drain. The gate also orders a callback from a dropped connection before the recovered one. A handler can ignore cancellation and outlast the stop deadline, so the next start in the same process waits for the previous run's gates. Use a native drain instead when the client adds one.
+- Keep the next offset for each partition in memory and supply it through the native `SubscriptionListener`. Read the stored offset before the consumer is created, because the client falls back to its default offset if the listener throws.
+- Store the offset of the last completed message through `StreamSystem.StoreOffset`, periodically and after the drain. The protocol does not acknowledge the request, so read the final offset back.
+- Stop the consumer and fail the host when a message cannot be settled, as Kafka does. A later offset would otherwise cover the failed message.
+- Reject a `Concurrency` that the native client cannot honor. Do not add a limiter.
+- Reject `OffsetTypeLast`. When a connection drops before the first message, the adapter must resume at the original boundary. For `OffsetTypeNext` that boundary is the start time, which assumes that the host and broker clocks agree. `OffsetTypeLast` also covers a chunk older than the start, and the broker does not report which one it selected. `StreamStats.CommittedChunkId` cannot replace it, because it also counts the chunks in which the broker stores consumer offsets.
+- Reject single active consumers until #2187 fences buffered messages.
+- Copy the message body into a pooled buffer for each send. Reuse it only after a confirmation.
+
+**Consequences.** Delivery is at least once. A crash replays the messages completed since the last stored offset, and a reconnection replays none of them. One application instance can use a reference. The receive path takes one uncontended semaphore for each message and allocates nothing when the handler completes synchronously. An asynchronous handler allocates one `Task`, because the native callback returns `Task`. The native client creates compression codecs by reflection, so the adapter preserves their constructors for trimming until [client #515](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/515) is fixed. [Client #514](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/514) can make a connection close throw; the adapter logs that fault and still completes the drain and the final offset. The same race can also return one receive buffer to `ArrayPool<byte>.Shared` twice. Two later users of the pool, in any library in the process, can then overwrite each other's bytes. The adapter cannot prevent this, because every native connection close runs the race, and the pipe's memory pool cannot be configured. Depend on a client release that fixes it before the package ships.
 
 ## D99. Kafka batch handlers take the batches Dekaf has ready
 

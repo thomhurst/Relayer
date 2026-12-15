@@ -1,11 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Publish only once native send and receive are implemented (#316, D81). -->
-    <IsPackable>false</IsPackable>
-    <Description>Native RabbitMQ Streams connection and topology integration for Relayer. Message execution remains planned.</Description>
+    <Description>Native RabbitMQ Streams transport for Relayer.</Description>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="RabbitMQ.Stream.Client" />
     <ProjectReference Include="../Relayer/Relayer.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Relayer.RabbitMQ.Streams.Tests" />
+    <InternalsVisibleTo Include="Relayer.Benchmarks" />
   </ItemGroup>
 </Project>

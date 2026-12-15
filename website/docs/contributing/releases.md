@@ -33,7 +33,7 @@ Keep [compile-time opt-in](../reference/diagnostics.md#preview-feature-opt-in) f
 PostgreSQL local transport (`RLYEXP002`), change capture (`RLYEXP003`) and tenant catalog dispatch (`RLYEXP004`).
 Require separate recovery and upgrade evidence before promotion. The standard PostgreSQL outbox and native scoped tenant selection stay stable.
 
-Evaluate additional transports such as [Pulsar](../transports/pulsar.md) and [RabbitMQ Streams](../transports/rabbitmq-streams.md)
+Evaluate additional transports such as [Pulsar](../transports/pulsar.md)
 and stores such as [MongoDB](https://github.com/thomhurst/Relayer/issues/42) separately.
 Keep mediator dispatch, HTTP routing, CQRS conventions, event sourcing and general-purpose job scheduling outside the messaging contract.
 [Scheduled delivery](../guides/sending.md) concerns messages only. Register handlers and routes explicitly. There is no implicit handler discovery.
@@ -82,8 +82,6 @@ Every package ID starts with `Relayer`, because the nuget.org trusted publishing
 typed execution. [Transactional state transitions](../guides/sagas.md) use the optional EF Core
 integration; [durable process timeouts](../guides/saga-timeouts.md) reuse transactional scheduled sends.
 The source generator and code fixes ship inside `Relayer`; they are not separate packages.
-`Relayer.RabbitMQ.Streams` is not packaged or published until native send and receive are supported;
-its source and tests remain in the repository.
 
 ## Versions and local verification
 

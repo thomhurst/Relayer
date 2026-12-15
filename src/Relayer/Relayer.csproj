@@ -53,6 +53,8 @@
     <InternalsVisibleTo Include="Relayer.Kafka.Tests" />
     <InternalsVisibleTo Include="Relayer.AzureServiceBus" />
     <InternalsVisibleTo Include="Relayer.RabbitMQ" />
+    <InternalsVisibleTo Include="Relayer.RabbitMQ.Streams" />
+    <InternalsVisibleTo Include="Relayer.RabbitMQ.Streams.Tests" />
     <InternalsVisibleTo Include="Relayer.Benchmarks" />
     <InternalsVisibleTo Include="Relayer.Outbox.PostgreSql.Tests" />
     <InternalsVisibleTo Include="Relayer.Outbox.MySql" />

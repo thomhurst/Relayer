@@ -67,13 +67,14 @@ is no automatic retry. Hosted failure logs do not identify their conflicting
 socket owners; an isolated reproduction establishes the allocator mechanism,
 not the destroyed runner's exact socket state.
 
-CI pulls the pinned Kafka and PostgreSQL images before starting suites that need them.
+CI pulls the pinned broker and database images before starting suites that need them.
 On a cold runner, downloading and unpacking Kafka consumed 48 seconds of its
-lifecycle tests' two-minute deadline (#195). PostgreSQL's `docker run` commands
+lifecycle tests' two-minute deadline (#195). Downloading RabbitMQ consumed about 60
+seconds of the stream outage tests' two-minute deadline (#316). PostgreSQL's `docker run` commands
 also have a 60-second deadline that includes any missing-image acquisition.
-Preparing both images removes acquisition from these budgets; it does not
+Preparing the images removes acquisition from these budgets; it does not
 guarantee container startup completes within them. Image preparation fails the
-job if either pull fails; it does not retry. Keep these image tags aligned with
+job if any pull fails; it does not retry. Keep these image tags aligned with
 their fixtures. Tests retain their deadlines, parallel execution, both restart
 cycles, and native protocol assertions. Ordinary local runs still let
 Testcontainers and the Docker CLI pull missing images; use the commands above
