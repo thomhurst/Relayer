@@ -1,13 +1,16 @@
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using System.Threading.Tasks.Sources;
+using Relayer.InMemory;
 
-namespace Relayer.InMemory;
+namespace Relayer.Pipeline;
 
-// Waits for a readable channel or a time limit. One receive loop owns it and reuses its timer, signal and callbacks,
-// so a batch that fills one message at a time creates no timer or task for each arrival.
-internal sealed class InMemoryBatchWait : IValueTaskSource, IDisposable
+// Waits for a readable channel or a time limit, for a BatchReceiveExecutor that reads a channel. One receive loop at a time
+// owns it and reuses its timer, signal and callbacks, so a batch that fills one message at a time creates no timer or task
+// for each arrival. The channel must not allow synchronous continuations.
+internal sealed class ChannelWait<T> : IValueTaskSource, IDisposable
 {
-    private readonly InMemoryReadState _reader;
+    private readonly ChannelReader<T> _reader;
     private readonly TimeProvider _clock;
     private readonly Action _channelReady;
     private ManualResetValueTaskSourceCore<bool> _signal;
@@ -18,7 +21,7 @@ internal sealed class InMemoryBatchWait : IValueTaskSource, IDisposable
     // A channel wait outlives a time limit that passes first. The next wait reuses it, so none is abandoned.
     private bool _watching;
 
-    internal InMemoryBatchWait(InMemoryReadState reader, TimeProvider clock)
+    internal ChannelWait(ChannelReader<T> reader, TimeProvider clock)
     {
         _reader = reader;
         _clock = clock;
@@ -62,7 +65,7 @@ internal sealed class InMemoryBatchWait : IValueTaskSource, IDisposable
         using (ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow())
         {
             // The receive loop must not run on the timer's callback.
-            return _clock.CreateTimer(static state => ((InMemoryBatchWait)state!).Signal(runAsynchronously: true), this,
+            return _clock.CreateTimer(static state => ((ChannelWait<T>)state!).Signal(runAsynchronously: true), this,
                 Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
     }

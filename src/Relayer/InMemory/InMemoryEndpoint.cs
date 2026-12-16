@@ -848,11 +848,7 @@ internal sealed class InMemoryReadState(Channel<InMemoryMessage> channel, InMemo
         return channel.Reader.TryRead(out message);
     }
 
-    // The stop wake-up also completes this wait, so it needs no cancellation token.
-    internal ValueTask<bool> WaitToReadAsync()
-    {
-        return channel.Reader.WaitToReadAsync();
-    }
+    internal ChannelReader<InMemoryMessage> Reader => channel.Reader;
 
     internal bool IsWakeup(InMemoryMessage message, CancellationToken stop)
     {

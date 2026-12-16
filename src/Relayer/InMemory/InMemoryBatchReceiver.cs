@@ -21,7 +21,7 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
     private readonly InMemoryDeliverySlot[] _slots;
     private readonly InMemoryDelivery[] _deliveries;
     private readonly Disposition[] _dispositions;
-    private readonly InMemoryBatchWait _wait;
+    private readonly ChannelWait<InMemoryMessage> _wait;
 
     // The first _held slots own messages in delivery order. The executor has received the first _offered of them.
     private int _held;
@@ -35,7 +35,8 @@ internal sealed class InMemoryBatchReceiver : InMemoryReceiver
         _endpoint = endpoint;
         _reader = reader;
         _receive = receive;
-        _wait = new(reader, endpoint.Clock);
+        // The stop wake-up also completes this wait, so it needs no cancellation token.
+        _wait = new(reader.Reader, endpoint.Clock);
         _executor = createExecutor(ReceiveAsync);
         _slots = new InMemoryDeliverySlot[_executor.MaximumSize];
         _deliveries = new InMemoryDelivery[_slots.Length];
