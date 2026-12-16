@@ -25,7 +25,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         _ = new SqlConnectionStringBuilder(connectionString);
         options ??= new();
-        _ = options.Validate();
+        var store = options.Validate();
 
         foreach (var descriptor in services)
         {
@@ -35,6 +35,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             }
         }
 
+        SqlServerSentHistory.Register(services, connectionString, store);
         var snapshot = options;
         services.AddOptions<SqlServerOrderedDispatchOptions>(name);
         services.AddSingleton(new OrderedRegistration(name, snapshot));
@@ -73,6 +74,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             LeaseDuration = ReadOrdered(configuration, nameof(defaults.LeaseDuration), defaults.LeaseDuration),
             PollInterval = ReadOrdered(configuration, nameof(defaults.PollInterval), defaults.PollInterval),
             MaxDispatchAttempts = ReadOrdered(configuration, nameof(defaults.MaxDispatchAttempts), defaults.MaxDispatchAttempts),
+            RetainSentMessages = ReadOrdered(configuration, nameof(defaults.RetainSentMessages), defaults.RetainSentMessages),
             BatchSize = ReadOrdered(configuration, nameof(defaults.BatchSize), defaults.BatchSize)
         });
     }

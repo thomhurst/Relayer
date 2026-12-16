@@ -978,7 +978,19 @@ setting. Otherwise the lookup reads the outbox, then the dead table, and holds a
 while it reads the outbox again. No move can then hide the message between reads. The range lock is not on the outbox,
 because it would also cover the next row, which an ordered worker can lock for a whole native send. Workers lock their
 lease for that time too, so this path reads lane details uncommitted and skips uncommitted inbox receipts. Only a lookup
-of the message being sent waits for the send. Neither store keeps sent history.
+of the message being sent waits for the send. MySQL keeps no sent history.
+
+**SQL Server sent history (#2263).** The options, the stored columns and the cleanup match PostgreSQL. Completion uses
+SQL Server's `DELETE ... OUTPUT deleted.id, deleted.destination INTO`, so one statement deletes the row and records it, and
+only a current claim can do so. Disabled workers keep their completion SQL, chosen at construction. `OUTPUT INTO` cannot
+update an existing record, and a unique key on the ID would reject the completion of a message whose ID the application
+reused, after its send. The message would then be sent again without end. The history therefore has a non-unique clustered
+index on the ID and one record per completed send, and lookup reports the latest. A resend after a crash still has one
+record, because an uncompleted send records nothing. `OUTPUT INTO` also rejects a target with enabled triggers, foreign
+keys or check constraints. Workers run an empty completion at startup, so such a target or a missing permission fails
+before the first send. Registration rejects workers for the same tables that disagree on the option. MySQL has no
+equivalent statement and needs its own design.
+See [sent-message history](../website/docs/reference/sqlserver-store.md#sent-message-history).
 
 **Consequences.** Recovery remains at-least-once; crashes between native acceptance and completion replay the
 stored identity. A lease-row connection failure cannot retract an in-flight native request. Large backlogs drain

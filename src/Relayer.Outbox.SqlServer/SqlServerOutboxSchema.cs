@@ -14,6 +14,9 @@ public static class SqlServerOutboxSchema
         var inbox = InboxTable(options);
         var dead = DeadTable(options);
         var leases = LeaseTable(options);
+        var sent = SentTable(options);
+        var sentIdIndex = options.TablePrefix + "outbox_sent_id_idx";
+        var sentAtIndex = options.TablePrefix + "outbox_sent_at_idx";
         var deadIndex = QuoteIdentifier(options.TablePrefix + "dead_retention_idx");
         var inboxIndex = QuoteIdentifier(options.TablePrefix + "inbox_expiry_idx");
         var sequence = Sequence(options);
@@ -73,6 +76,16 @@ public static class SqlServerOutboxSchema
                 CREATE INDEX {deadIndex} ON {dead} (failed_at, id);
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'{Literal(inbox)}') AND name=N'{Literal(options.TablePrefix + "inbox_expiry_idx")}')
                 CREATE INDEX {inboxIndex} ON {inbox} (processed_at, consumer, message_id);
+            -- DELETE ... OUTPUT INTO writes this table: it cannot have triggers, foreign keys or check constraints.
+            -- An application can reuse a message ID, and a unique key would then fail the completion of a sent message.
+            IF OBJECT_ID(N'{Literal(sent)}', N'U') IS NULL
+                CREATE TABLE {sent} (
+                    id binary(16) NOT NULL, destination nvarchar(max) NOT NULL, sent_at datetimeoffset(7) NOT NULL
+                );
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'{Literal(sent)}') AND name=N'{Literal(sentIdIndex)}')
+                CREATE CLUSTERED INDEX {QuoteIdentifier(sentIdIndex)} ON {sent} (id);
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'{Literal(sent)}') AND name=N'{Literal(sentAtIndex)}')
+                CREATE INDEX {QuoteIdentifier(sentAtIndex)} ON {sent} (sent_at);
             IF OBJECT_ID(N'{Literal(leases)}', N'U') IS NULL
                 CREATE TABLE {leases} (
                     name varchar(16) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
@@ -84,6 +97,11 @@ public static class SqlServerOutboxSchema
     internal static string DeadTable(SqlServerOutboxOptions options)
     {
         return QuoteIdentifier(options.Schema ?? "dbo") + "." + QuoteIdentifier(options.TablePrefix + "outbox_dead");
+    }
+
+    internal static string SentTable(SqlServerOutboxOptions options)
+    {
+        return QuoteIdentifier(options.Schema ?? "dbo") + "." + QuoteIdentifier(options.TablePrefix + "outbox_sent");
     }
 
     /// <summary>Explicit upgrade for pre-sequence tables. Stop writers/workers and execute in one application-owned transaction.</summary>

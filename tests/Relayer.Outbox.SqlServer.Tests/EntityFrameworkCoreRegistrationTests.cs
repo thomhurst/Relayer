@@ -75,11 +75,14 @@ public class EntityFrameworkCoreRegistrationTests
             orderedDispatch: new()
             {
                 RetrySendFailure = retry,
+                RetainSentMessages = true,
                 BatchSize = 7
             },
             maintenance: new()
             {
                 RetrySendFailure = retry,
+                RetainSentMessages = true,
+                SentRetention = TimeSpan.FromDays(2),
                 BatchSize = 9
             }));
         var ordered = provider.GetRequiredService<IOptionsMonitor<SqlServerOrderedDispatchOptions>>().Get("orders");
@@ -90,6 +93,10 @@ public class EntityFrameworkCoreRegistrationTests
             .IsEqualTo(("messaging", "orders_", 4, 9));
         await Assert.That(ReferenceEquals(ordered.RetrySendFailure, retry)).IsTrue();
         await Assert.That(ReferenceEquals(maintenance.RetrySendFailure, retry)).IsTrue();
+        await Assert.That(ordered.RetainSentMessages).IsTrue();
+        await Assert.That((maintenance.RetainSentMessages, maintenance.SentRetention)).IsEqualTo((true, TimeSpan.FromDays(2)));
+        // Registration rejects workers that disagree, so every worker of this store now retains history.
+        await Assert.That(provider.GetServices<SqlServerSentHistory>().Count(static worker => worker.Retain)).IsEqualTo(3);
         var workers = provider.GetServices<IHostedService>().ToArray();
         await Assert.That(workers.OfType<SqlServerDirectDispatcher>().Count()).IsEqualTo(1);
         await Assert.That(workers.OfType<SqlServerOrderedDispatcher>().Count()).IsEqualTo(1);
@@ -124,6 +131,11 @@ public class EntityFrameworkCoreRegistrationTests
             {
                 RetrySendFailure = static _ => true
             }))).Throws<ArgumentException>().WithMessageContaining("RetrySendFailure");
+        await Assert.That(() => Compose(relayer => relayer.UseSqlServerOutbox<OrdersContext>(ConnectionString,
+            maintenance: new()
+            {
+                RetainSentMessages = true
+            }))).Throws<ArgumentException>().WithMessageContaining("RetainSentMessages");
         await Assert.That(() => Compose(relayer => relayer.UseSqlServerOutbox<OrdersContext>(ConnectionString)
             .UseSqlServerOutbox<AuditContext>("Server=unused;Database=audit"))).Throws<InvalidOperationException>()
             .WithMessageContaining("different connection string");

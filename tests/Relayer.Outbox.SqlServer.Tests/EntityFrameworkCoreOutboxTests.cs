@@ -363,7 +363,9 @@ public class EntityFrameworkCoreOutboxTests(SqlServerFixture fixture)
         await using (var db = new MigrationContext(options))
         {
             await db.Database.MigrateAsync();
-            // Replaying a generated idempotent script must leave the deployed schema unchanged.
+            // A database that was deployed before sent history existed gets the table from the next migration.
+            await migrated.Execute($"DROP TABLE {SqlServerOutboxSchema.SentTable(Database.StoreOptions)}");
+            // Replaying a generated idempotent script must otherwise leave the deployed schema unchanged.
             var script = db.GetService<IMigrator>().GenerateScript(options: MigrationsSqlGenerationOptions.Idempotent);
             await migrated.Execute("DELETE FROM [__EFMigrationsHistory]");
 

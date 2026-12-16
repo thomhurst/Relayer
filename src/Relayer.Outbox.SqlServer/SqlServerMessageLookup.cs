@@ -7,12 +7,19 @@ namespace Relayer.Outbox.SqlServer;
 /// <summary>A durable inbox receipt, scoped to a consumer.</summary>
 public sealed record SqlServerInboxReceipt(string Consumer, DateTimeOffset ProcessedAt);
 
-/// <summary>Read-only durable metadata. Not present includes messages that were already sent.</summary>
+/// <summary>Read-only durable metadata. Not present includes sends without retained history.</summary>
 public sealed record SqlServerMessageLocation(
     Guid MessageId, string State, string? Destination, DateTimeOffset? DeliverAt,
     Guid? ClaimToken, DateTimeOffset? ClaimExpiresAt, int Attempts, string? LastError,
     DateTimeOffset? FailedAt, int? Lane, string? LaneOwner, DateTimeOffset? LaneExpiresAt,
-    long? EarlierRows, IReadOnlyList<SqlServerInboxReceipt> InboxReceipts);
+    long? EarlierRows, IReadOnlyList<SqlServerInboxReceipt> InboxReceipts)
+{
+    /// <summary>Time durable completion was recorded after a successful native send, when retained.</summary>
+    public DateTimeOffset? SentAt
+    {
+        get; init;
+    }
+}
 
 /// <summary>Looks up message metadata in SQL Server. Never changes rows or reads message bodies.</summary>
 /// <remarks>
@@ -24,8 +31,9 @@ public sealed class SqlServerMessageLookup
 {
     private readonly string _connectionString;
     private readonly string _sql;
+    private readonly SqlServerOutboxOptions _options;
 
-    /// <summary>Selects a native connection string and schema/prefix.</summary>
+    /// <summary>Selects a native connection string and schema/prefix. Set RetainSentMessages to include sent history; the history table must be deployed.</summary>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     public SqlServerMessageLookup(string connectionString, SqlServerOutboxOptions? options = null)
@@ -33,7 +41,7 @@ public sealed class SqlServerMessageLookup
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         _ = new SqlConnectionStringBuilder(connectionString);
         _connectionString = connectionString;
-        options ??= new();
+        _options = options ??= new();
         var table = SqlServerOutboxSchema.Table(options);
         var dead = SqlServerOutboxSchema.DeadTable(options);
         var leases = SqlServerOutboxSchema.OrderedLeaseTable(options);
@@ -56,7 +64,11 @@ public sealed class SqlServerMessageLookup
                 {Live("", "")}
                 SET @found = @@ROWCOUNT;
                 IF @found = 0
+                BEGIN
                     {Dead("", "")}
+                    SET @found = @@ROWCOUNT;
+                END;
+                {Sent("")}
                 {Receipts("")}
                 COMMIT;
             END
@@ -71,9 +83,13 @@ public sealed class SqlServerMessageLookup
                     {Dead(" WITH (HOLDLOCK, ROWLOCK)", Uncommitted)}
                     SET @found = @@ROWCOUNT;
                     IF @found = 0
+                    BEGIN
                         {Live(" WITH (READCOMMITTEDLOCK)", Uncommitted)}
+                        SET @found = @@ROWCOUNT;
+                    END;
                     COMMIT;
                 END;
+                {Sent(" WITH (READCOMMITTEDLOCK)")}
                 {Receipts(" WITH (READPAST, ROWLOCK, READCOMMITTEDLOCK)")}
             END;
             """;
@@ -107,6 +123,19 @@ public sealed class SqlServerMessageLookup
                 """;
         }
 
+        // A completion moves the row here in one statement, so a message that was gone from the outbox is visible by now.
+        string Sent(string committed)
+        {
+            return options.RetainSentMessages ? $"""
+                IF @found = 0
+                    SELECT TOP (1) 'sent', s.destination, CAST(NULL AS datetimeoffset(7)), CAST(NULL AS binary(16)), CAST(NULL AS datetimeoffset(7)),
+                           0, CAST(NULL AS nvarchar(max)), CAST(NULL AS datetimeoffset(7)), CAST(NULL AS int), CAST(NULL AS varchar(100)),
+                           CAST(NULL AS datetimeoffset(7)), CAST(NULL AS bigint), s.sent_at
+                    FROM {SqlServerOutboxSchema.SentTable(options)} AS s{committed}
+                    WHERE s.id = @id ORDER BY s.sent_at DESC;
+                """ : "";
+        }
+
         string Receipts(string committed)
         {
             return $"SELECT consumer, processed_at FROM {inbox}{committed} WHERE message_id = @message ORDER BY consumer;";
@@ -124,6 +153,12 @@ public sealed class SqlServerMessageLookup
         SqlServerOutboxStore.CheckOperation(cancellationToken);
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        if (_options.RetainSentMessages)
+        {
+            await SqlServerSentHistory.ValidateTableAsync(connection, _options, cancellationToken).ConfigureAwait(false);
+        }
+
         await using var command = new SqlCommand(_sql, connection);
         command.Parameters.Add("@id", SqlDbType.Binary, 16).Value = messageId.ToByteArray(bigEndian: true);
         command.Parameters.Add("@message", SqlDbType.UniqueIdentifier).Value = messageId;
@@ -131,7 +166,7 @@ public sealed class SqlServerMessageLookup
         var receipts = new List<SqlServerInboxReceipt>();
         var result = new SqlServerMessageLocation(messageId, "not present", null, null, null, null, 0, null, null, null, null, null, null, receipts);
 
-        // One to three location results come first, and at most one has a row. The two-column receipts come last.
+        // One to four location results come first, and at most one has a row. The two-column receipts come last.
         while (reader.FieldCount > 2)
         {
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -140,7 +175,11 @@ public sealed class SqlServerMessageLookup
                     reader.IsDBNull(3) ? null : new Guid(reader.GetFieldValue<byte[]>(3), bigEndian: true),
                     Read<DateTimeOffset>(reader, 4), reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetString(6),
                     Read<DateTimeOffset>(reader, 7), Read<int>(reader, 8), reader.IsDBNull(9) ? null : reader.GetString(9),
-                    Read<DateTimeOffset>(reader, 10), Read<long>(reader, 11), receipts);
+                    Read<DateTimeOffset>(reader, 10), Read<long>(reader, 11), receipts)
+                {
+                    // Only the sent-history result has this column.
+                    SentAt = reader.FieldCount > 12 ? Read<DateTimeOffset>(reader, 12) : null
+                };
             }
 
             await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);

@@ -105,6 +105,7 @@ public static class SqlServerOutboxRegistration
                 Schema = configuration?[nameof(defaults.Schema)] ?? defaults.Schema,
                 TablePrefix = configuration?[nameof(defaults.TablePrefix)] ?? defaults.TablePrefix,
                 MaxDispatchAttempts = configuration?.Read<int>(nameof(defaults.MaxDispatchAttempts)) ?? defaults.MaxDispatchAttempts,
+                RetainSentMessages = configuration?.Read<bool>(nameof(defaults.RetainSentMessages)) ?? defaults.RetainSentMessages,
                 Lanes = configuration?.Read<int>(nameof(defaults.Lanes)) ?? defaults.Lanes
             };
         }

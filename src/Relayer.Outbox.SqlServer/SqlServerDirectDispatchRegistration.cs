@@ -44,8 +44,9 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
 
         OutboxClaimDuration.Validate(dispatchOptions.ClaimDuration, nameof(dispatchOptions.ClaimDuration));
         storeOptions ??= new();
-        var snapshot = new SqlServerOutboxOptions { Schema = storeOptions.Schema, TablePrefix = storeOptions.TablePrefix, Lanes = storeOptions.Lanes, MaxDispatchAttempts = storeOptions.MaxDispatchAttempts, RetrySendFailure = storeOptions.RetrySendFailure };
+        var snapshot = new SqlServerOutboxOptions { Schema = storeOptions.Schema, TablePrefix = storeOptions.TablePrefix, Lanes = storeOptions.Lanes, MaxDispatchAttempts = storeOptions.MaxDispatchAttempts, RetrySendFailure = storeOptions.RetrySendFailure, RetainSentMessages = storeOptions.RetainSentMessages };
         _ = SqlServerOutboxSchema.CreateScript(snapshot);
+        SqlServerSentHistory.Register(services, connectionString, snapshot);
         services.AddRelayerSqlServerOutboxStore(storeName, connectionString, snapshot);
         services.AddSingleton(new DispatchSettings(storeName, dispatchOptions));
         services.AddOptions<SqlServerDirectDispatchOptions>();

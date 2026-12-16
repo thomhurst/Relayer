@@ -196,7 +196,6 @@ public class MessageLookupTests
     }
 
     [Test]
-    [Arguments("sqlserver", "--sent-history", null, "--sent-history is not supported with --provider sqlserver.")]
     [Arguments("mysql", "--sent-history", null, "--sent-history is not supported with --provider mysql.")]
     [Arguments("mysql", "--schema", "app", "--schema is not supported with --provider mysql.")]
     [Arguments("oracle", "--prefix", "app_", "Unknown provider: oracle. Supported --provider values: postgres, sqlserver, mysql.")]

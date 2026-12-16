@@ -19,13 +19,14 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
 
     private readonly string _connectionString;
     private readonly SqlServerMaintenanceOptions _options;
+    private readonly SqlServerOutboxOptions _settings;
     private readonly int _leaseMilliseconds;
     private readonly SqlServerOutboxStore _store;
     private readonly SqlServerDirectDispatcher _dispatcher;
     private readonly ILogger<SqlServerMaintenanceWorker> _logger;
     private readonly Guid _owner = Guid.NewGuid();
     private readonly string _leases, _table, _dead, _inbox;
-    private readonly string _acquire, _renew, _read, _highWater, _deleteDead, _deleteInbox, _depth;
+    private readonly string _acquire, _renew, _read, _highWater, _deleteDead, _deleteInbox, _deleteSent, _depth;
     private readonly string _sweeperResource, _cleanupResource;
     private readonly OutboxRecord[] _rows;
     private readonly List<BufferedOutboxMessage> _buffers = [];
@@ -39,14 +40,14 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
         IEnumerable<ITransport> transports, ILogger<SqlServerMaintenanceWorker> logger,
         ILogger<SqlServerDirectDispatcher>? dispatchLogger = null, RelayerInstrumentation? instrumentation = null, TimeProvider? idleTimeProvider = null, string? storeName = null,
         IHostApplicationLifetime? hostLifetime = null)
-        : base(2, options.BatchSize, options.CleanupBatchLimit,
-            (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0),
+        : base(3, options.BatchSize, options.CleanupBatchLimit,
+            (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0) | (options.RetainSentMessages ? 4 : 0),
             options.SweepInterval, options.CleanupInterval, options.LeaseDuration, idleTimeProvider,
             storeName is null ? null : instrumentation?.TrackOutboxDepth("microsoft.sql_server", storeName), hostLifetime)
     {
         _connectionString = connectionString;
         _options = options;
-        var settings = options.Validate();
+        var settings = _settings = options.Validate();
         _leaseMilliseconds = (int)Math.Ceiling(options.LeaseDuration.TotalMilliseconds);
         _store = new(connectionString, settings);
         _dispatcher = new(connectionString, settings, new()
@@ -68,6 +69,7 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
         _renew = $"UPDATE {_leases} SET expires_at=DATEADD(millisecond, @duration, SYSUTCDATETIME()) WHERE name=@name AND owner=@owner";
         _deleteDead = DeleteSql(_dead, "failed_at");
         _deleteInbox = DeleteSql(_inbox, "processed_at");
+        _deleteSent = DeleteSql(SqlServerOutboxSchema.SentTable(settings), "sent_at");
         _depth = $"SELECT (SELECT COUNT_BIG(*) FROM {_dead}), (SELECT COUNT_BIG(*) FROM {_table} WHERE status='parked')";
         _acquire = $"""
             DECLARE @result int;
@@ -96,6 +98,12 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
                 AND (@after IS NULL OR id > @after) AND id <= @through ORDER BY id
             """;
 
+    }
+
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await SqlServerSentHistory.ValidateWorkerAsync(_connectionString, _settings, cancellationToken).ConfigureAwait(false);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     protected override ValueTask<int> RecoverAsync(CancellationToken cancellationToken)
@@ -256,7 +264,8 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
         return table switch
         {
             0 => await DeleteAsync(_deleteDead, _options.DeadRetention.GetValueOrDefault(), connection, transaction, cancellationToken).ConfigureAwait(false),
-            _ => await DeleteAsync(_deleteInbox, _options.InboxRetention.GetValueOrDefault(), connection, transaction, cancellationToken).ConfigureAwait(false),
+            1 => await DeleteAsync(_deleteInbox, _options.InboxRetention.GetValueOrDefault(), connection, transaction, cancellationToken).ConfigureAwait(false),
+            _ => await DeleteAsync(_deleteSent, _options.SentRetention, connection, transaction, cancellationToken).ConfigureAwait(false),
         };
     }
 

@@ -70,7 +70,7 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         // Report the DML row count explicitly so enabled triggers can run.
         _claim = ClaimSql("@expires");
         _renew = $"UPDATE {table} SET claim_expires_at = CASE WHEN claim_expires_at > @expires THEN claim_expires_at ELSE @expires END WHERE {fenced}; SELECT CAST(@@ROWCOUNT AS bit)";
-        var delete = $"DELETE FROM {table} WHERE {fenced}";
+        var delete = SqlServerDispatchSql.Complete(options, fenced, "@now");
         _complete = delete + "; SELECT CAST(@@ROWCOUNT AS bit)";
         _batchComplete = DatabaseClock + delete + "; SELECT CAST(@@ROWCOUNT AS bigint)";
         _fail = SqlServerDispatchSql.Failure(table, dead, fenced);

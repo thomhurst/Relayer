@@ -24,6 +24,12 @@ public class SqlServerOrderedDispatchBenchmarks
         get; set;
     }
 
+    [Params(false, true)]
+    public bool RetainSentMessages
+    {
+        get; set;
+    }
+
     [GlobalSetup]
     public async Task Setup()
     {
@@ -55,7 +61,8 @@ public class SqlServerOrderedDispatchBenchmarks
         {
             TablePrefix = _options.TablePrefix,
             Lanes = 1,
-            BatchSize = 64
+            BatchSize = 64,
+            RetainSentMessages = RetainSentMessages
         },
             [new NoOpTransport()], NullLogger<SqlServerOrderedDispatcher>.Instance);
         Insert();
@@ -71,6 +78,9 @@ public class SqlServerOrderedDispatchBenchmarks
     {
         using var connection = new SqlConnection(_connectionString);
         connection.Open();
+        // Every iteration sends the same IDs, so start each one with an empty history.
+        using var clear = new SqlCommand($"TRUNCATE TABLE {SqlServerOutboxSchema.SentTable(_options)}", connection);
+        clear.ExecuteNonQuery();
         using var copy = new SqlBulkCopy(connection) { DestinationTableName = _table };
 
         foreach (DataColumn column in _rows.Columns)
@@ -94,7 +104,7 @@ public class SqlServerOrderedDispatchBenchmarks
         _rows.Dispose();
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
-        await using var drop = new SqlCommand($"DROP TABLE IF EXISTS {_table}, [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}leases], [dbo].[{_options.TablePrefix}ordered_leases], [dbo].[{_options.TablePrefix}outbox_dead]; DROP SEQUENCE IF EXISTS [dbo].[{_options.TablePrefix}outbox_sequence]", connection);
+        await using var drop = new SqlCommand($"DROP TABLE IF EXISTS {_table}, [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}leases], [dbo].[{_options.TablePrefix}ordered_leases], [dbo].[{_options.TablePrefix}outbox_dead], [dbo].[{_options.TablePrefix}outbox_sent]; DROP SEQUENCE IF EXISTS [dbo].[{_options.TablePrefix}outbox_sequence]", connection);
         await drop.ExecuteNonQueryAsync();
     }
 
