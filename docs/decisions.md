@@ -983,6 +983,11 @@ while it reads the outbox again. No move can then hide the message between reads
 because it would also cover the next row, which an ordered worker can lock for a whole native send. Workers lock their
 lease for that time too, so this path reads lane details uncommitted and skips uncommitted inbox receipts. Only a lookup
 of the message being sent waits for the send.
+The lookup locks the dead table before the outbox, and a worker that records a final failure locks them in the opposite
+order, so they can deadlock (#2290). The lookup has the lower deadlock priority. SqlClient's native retry provider runs it
+again for error 1205 only, up to four attempts in total, which is the budget of the EF Core conflict strategy. The
+provider wraps the whole read, because `SqlCommand.RetryLogicProvider` does not cover errors raised while later results
+are read.
 
 **SQL Server sent history (#2263).** The options, the stored columns and the cleanup match PostgreSQL. Completion uses
 SQL Server's `DELETE ... OUTPUT deleted.id, deleted.destination INTO`, so one statement deletes the row and records it, and

@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using Microsoft.Data.SqlClient;
 
 namespace Relayer.Outbox.SqlServer;
@@ -24,14 +25,23 @@ public sealed record SqlServerMessageLocation(
 /// <summary>Looks up message metadata in SQL Server. Never changes rows or reads message bodies.</summary>
 /// <remarks>
 /// Reads one snapshot when the database allows snapshot isolation. Otherwise it takes brief shared locks, and
-/// waits while an ordered worker is sending the requested message.
+/// waits while an ordered worker is sending the requested message. If SQL Server cancels it to end a deadlock with a
+/// worker, it runs again, up to four attempts in total.
 /// The application owns authorization for the selected database and schema.
 /// </remarks>
 public sealed class SqlServerMessageLookup
 {
+    private const int Deadlock = 1205;
     private readonly string _connectionString;
     private readonly string _sql;
     private readonly SqlServerOutboxOptions _options;
+
+    // The lookup changes no rows, so it can run again without a delay: the next attempt waits for the worker's locks.
+    private readonly SqlRetryLogicBaseProvider _deadlockRetry = SqlConfigurableRetryFactory.CreateFixedRetryProvider(new()
+    {
+        NumberOfTries = 4,
+        TransientErrors = [Deadlock]
+    });
 
     /// <summary>Selects a native connection string and schema/prefix. Set RetainSentMessages to include sent history; the history table must be deployed.</summary>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
@@ -50,6 +60,8 @@ public sealed class SqlServerMessageLookup
         // Without snapshots, a move could hide the message between the two reads. HOLDLOCK therefore keeps an absent ID
         // out of the dead table while the outbox is read again. A range lock also covers the next ID. It is on the dead
         // table because a worker can lock the next outbox row for a whole send.
+        // A worker locks the outbox before the dead table, so the two can deadlock. The low priority makes SQL Server
+        // cancel the lookup, which runs again, and not the worker.
         // An ordered worker locks its lease for that time too, so lane details read uncommitted rows instead of waiting.
         // READPAST skips the uncommitted receipts of running handlers.
         const string Uncommitted = " WITH (READUNCOMMITTED)";
@@ -151,6 +163,22 @@ public sealed class SqlServerMessageLookup
         }
 
         SqlServerOutboxStore.CheckOperation(cancellationToken);
+
+        try
+        {
+            // SqlCommand.RetryLogicProvider does not cover errors raised while results are read, so retry the whole read.
+            return await _deadlockRetry.ExecuteAsync(this, () => ReadAsync(messageId, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        catch (AggregateException exhausted) when (exhausted.InnerExceptions[^1] is SqlException deadlock)
+        {
+            // SqlClient wraps the errors of all attempts. Callers handle SqlException.
+            ExceptionDispatchInfo.Throw(deadlock);
+            throw;
+        }
+    }
+
+    private async Task<SqlServerMessageLocation> ReadAsync(Guid messageId, CancellationToken cancellationToken)
+    {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
