@@ -172,6 +172,30 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         return config.FilterSubjects is not { Count: > 0 } filters || filters.Any(pattern => SubjectsOverlap(subject, pattern));
     }
 
+    // True when the consumer can receive a message that is published to this literal subject.
+    internal static bool CanReceive(ConsumerConfig config, StreamConfig stream, string subject)
+    {
+        if (!MatchesConsumerFilter(config, subject))
+        {
+            return false;
+        }
+
+        // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.
+        if (stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern[0] == '$')) == true)
+        {
+            return true;
+        }
+
+        // A mirror or an aggregate stream does not list the subjects of its origin, so only a specific consumer filter limits them.
+        if (stream.Mirror is null && stream.Sources is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
+        return filters.Any(pattern => pattern[0] is not ('*' or '>') && SubjectsOverlap(subject, pattern));
+    }
+
     // Each side can be a literal subject or a pattern.
     private static bool SubjectsOverlap(string first, string second)
     {

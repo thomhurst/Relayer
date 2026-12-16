@@ -159,7 +159,11 @@ To serve these operations over HTTP, pass the transport name to [`MapRelayerDead
 
 ### Where a redriven message goes
 
-Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so a redrive can send a message to any subject that the transport's connection may publish to. Limit who can publish to your dead-letter subjects.
+Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so redrive accepts only a subject that a consumer of this dead-letter subject can receive. The subject must match the consumer's filter and one of the subjects of its stream. Otherwise the call fails and the message stays in place. A wildcard does not include subjects that start with `$`, such as the JetStream API.
+
+A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`.
+
+Redrive reads the configuration of the consumers and their streams, so the connection needs permission for the JetStream stream and consumer info requests.
 
 Copies from earlier Relayer versions do not have this header. Redrive then uses the consumer's filter if it is one literal subject, such as `orders.placed`. With a wildcard, several filters or no filter, the call fails and the message stays in place. The same applies if a stream transform rewrites the dead-letter subject. Use the filter argument to leave these messages out.
 
@@ -169,7 +173,7 @@ JetStream cannot publish to one consumer. A redriven message goes to every consu
 
 :::
 
-If the consumer's own stream has a subject transform, the consumer receives the rewritten subject, and redrive publishes to that one. When no stream captures it, the call fails and the message stays in place.
+If the consumer's own stream has a subject transform, the consumer receives the rewritten subject, and redrive publishes to that one. When that stream does not capture it, the call fails and the message stays in place.
 
 ### Redrive and purge
 

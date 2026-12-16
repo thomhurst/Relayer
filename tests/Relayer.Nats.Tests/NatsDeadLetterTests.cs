@@ -146,10 +146,6 @@ public sealed class NatsDeadLetterTests
     public async Task Failed_redrive_leaves_the_message_in_place()
     {
         await using var fixture = await Fixture.StartAsync();
-        var uncaptured = await fixture.DeadAsync("uncaptured", new()
-        {
-            [OriginalSubject] = fixture.Root + "_missing"
-        });
         var invalid = await fixture.DeadAsync("invalid", new()
         {
             [OriginalSubject] = fixture.Root + ".>"
@@ -157,9 +153,6 @@ public sealed class NatsDeadLetterTests
 
         await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
             _ => throw new FormatException("filter"), cancellationToken: fixture.Token)).Throws<FormatException>();
-        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
-            message => message.MessageId == $"{uncaptured}", cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
-            .WithMessageContaining(fixture.Root + "_missing");
         await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
             message => message.MessageId == $"{invalid}", cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
             .WithMessageContaining("not a valid subject");
@@ -177,8 +170,106 @@ public sealed class NatsDeadLetterTests
             return true;
         }, cancellationToken: cancellation.Token)).Throws<OperationCanceledException>();
 
-        await fixture.AssertDeadAsync(uncaptured, invalid, valid);
+        await fixture.AssertDeadAsync(invalid, valid);
         await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments(".*")]
+    [Arguments(null)]
+    public async Task Forged_original_subject_is_never_published(string? filter)
+    {
+        await using var fixture = await Fixture.StartAsync(filter);
+        var outside = fixture.Root + "_outside";
+        var inbox = fixture.Root + "_forged_reply";
+        // The connection may publish here and a stream captures the subject, but no consumer of the source receives it.
+        await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_outside", [outside]), fixture.Token);
+        await using var replies = await fixture.JetStream.Connection.SubscribeCoreAsync<string>(inbox, cancellationToken: fixture.Token);
+        var sequences = new List<ulong>();
+
+        foreach (var forged in new[] { outside, inbox, "$JS.API.STREAM.DELETE." + fixture.Stream })
+        {
+            var sequence = await fixture.DeadAsync("forged", new()
+            {
+                [OriginalSubject] = forged
+            });
+            sequences.Add(sequence);
+
+            await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
+                message => message.MessageId == $"{sequence}", cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
+                .WithMessageContaining($"to '{forged}': no consumer");
+        }
+
+        await fixture.AssertDeadAsync([.. sequences]);
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_outside", cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(0L);
+        await Assert.That(replies.Msgs.TryRead(out _)).IsFalse();
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments("orders.*", null, false, "orders.a", true)]
+    [Arguments("orders.*", null, false, "billing.a", false)]
+    [Arguments("orders.*", "orders.b", false, "orders.a", false)]
+    [Arguments("orders.*", "orders.a,orders.b", false, "orders.b", true)]
+    [Arguments("orders.*", ">", false, "billing.a", false)]
+    // A wildcard does not include server subjects.
+    [Arguments(">", null, false, "$JS.API.INFO", false)]
+    [Arguments("*.API.>", ">", false, "$JS.API.INFO", false)]
+    [Arguments("$KV.orders.>", null, false, "$KV.orders.a", true)]
+    // A mirror has no subjects of its own.
+    [Arguments(null, "orders.*", true, "orders.a", true)]
+    [Arguments(null, "billing.a,orders.*", true, "orders.a", true)]
+    [Arguments(null, "orders.*", true, "billing.a", false)]
+    [Arguments(null, ">", true, "orders.a", false)]
+    [Arguments(null, null, true, "orders.a", false)]
+    [Arguments(null, "orders.*", false, "orders.a", false)]
+    public async Task Redrive_destination_is_limited_to_subjects_the_consumer_receives(string? subjects, string? filters, bool mirror,
+        string subject, bool allowed)
+    {
+        var stream = new StreamConfig
+        {
+            Name = "orders",
+            Subjects = subjects?.Split(','),
+            Mirror = mirror ? new()
+            {
+                Name = "origin"
+            } : null
+        };
+        var consumer = new ConsumerConfig("worker");
+
+        if (filters?.Split(',') is { Length: > 1 } several)
+        {
+            consumer.FilterSubjects = several;
+        }
+        else
+        {
+            consumer.FilterSubject = filters;
+        }
+
+        await Assert.That(NatsConsumerWorker.CanReceive(consumer, stream, subject)).IsEqualTo(allowed);
+    }
+
+    [Test]
+    public async Task Redrive_keeps_a_message_that_no_stream_acknowledges()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.DeadAsync("first");
+        var second = await fixture.DeadAsync("second");
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, message =>
+        {
+            if (message.MessageId == $"{second}")
+            {
+                // The call has already read the stream configuration for the first message.
+                fixture.JetStream.DeleteStreamAsync(fixture.Stream, fixture.Token).AsTask().GetAwaiter().GetResult();
+            }
+
+            return true;
+        }, cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
+            .WithMessageContaining("No JetStream stream acknowledged");
+
+        await fixture.AssertDeadAsync(second);
     }
 
     [Test]

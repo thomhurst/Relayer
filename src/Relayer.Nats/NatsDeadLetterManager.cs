@@ -85,6 +85,7 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         var last = stream.Info.State.LastSeq;
         ulong next = 1;
         var changed = 0;
+        List<(ConsumerConfig Consumer, StreamConfig Stream)>? readers = null;
 
         for (var scanned = 0; scanned < maxMessages; scanned++)
         {
@@ -101,7 +102,8 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
                 continue;
             }
 
-            var destination = await FindOriginalSubjectAsync(context, source, subject, message, headers, cancellationToken).ConfigureAwait(false);
+            readers ??= await GetReadersAsync(context, source, cancellationToken).ConfigureAwait(false);
+            var destination = FindOriginalSubject(readers, source, subject, message, headers);
             cancellationToken.ThrowIfCancellationRequested();
             await PublishAsync(context, destination, message, headers, cancellationToken).ConfigureAwait(false);
             await DeleteAsync(stream, message, destination).ConfigureAwait(false);
@@ -256,8 +258,23 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         return result;
     }
 
-    private async ValueTask<string> FindOriginalSubjectAsync(NatsJSContext context, string source, string stored, StoredMessage message,
-        NatsHeaders headers, CancellationToken token)
+    private async ValueTask<List<(ConsumerConfig Consumer, StreamConfig Stream)>> GetReadersAsync(NatsJSContext context, string source,
+        CancellationToken token)
+    {
+        var readers = new List<(ConsumerConfig, StreamConfig)>();
+
+        foreach (var (name, consumerName) in _sources[source])
+        {
+            var stream = await context.GetStreamAsync(name, cancellationToken: token).ConfigureAwait(false);
+            var consumer = await context.GetConsumerAsync(name, consumerName, token).ConfigureAwait(false);
+            readers.Add((consumer.Info.Config, stream.Info.Config));
+        }
+
+        return readers;
+    }
+
+    private static string FindOriginalSubject(List<(ConsumerConfig Consumer, StreamConfig Stream)> readers, string source, string stored,
+        StoredMessage message, NatsHeaders headers)
     {
         string? subject;
 
@@ -268,7 +285,7 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         else
         {
             // A transform can store several dead-letter subjects under one, and then the source is unknown too.
-            subject = stored == source ? await FindConsumerSubjectAsync(context, source, token).ConfigureAwait(false) : null;
+            subject = stored == source ? FindConsumerSubject(readers) : null;
 
             if (subject is null)
             {
@@ -278,7 +295,6 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
 
         try
         {
-            // Anyone who can publish to the dead-letter subject can write this header.
             NatsNativeTransport.ValidateSubject(subject);
         }
         catch (ArgumentException error)
@@ -286,17 +302,22 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
             throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}': its '{NatsPublishHeaders.OriginalSubject}' header is not a valid subject. The message stays in place.", error);
         }
 
+        // Anyone who can publish to the dead-letter subject can write the header. It must not choose a destination
+        // that only this connection may publish to.
+        if (!readers.Any(reader => NatsConsumerWorker.CanReceive(reader.Consumer, reader.Stream, subject)))
+        {
+            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': no consumer of this dead-letter subject receives that subject from its stream. The message stays in place. Check the consumer filters and the stream subjects. Exclude the message with the redrive filter, or publish it again yourself.");
+        }
+
         return subject;
     }
 
-    private async ValueTask<string?> FindConsumerSubjectAsync(NatsJSContext context, string source, CancellationToken token)
+    private static string? FindConsumerSubject(List<(ConsumerConfig Consumer, StreamConfig Stream)> readers)
     {
         string? subject = null;
 
-        foreach (var (stream, name) in _sources[source])
+        foreach (var (config, _) in readers)
         {
-            var consumer = await context.GetConsumerAsync(stream, name, token).ConfigureAwait(false);
-            var config = consumer.Info.Config;
             var filter = config.FilterSubjects is { Count: 1 } filters ? filters.Single() : config.FilterSubject;
 
             if (string.IsNullOrEmpty(filter) || filter.Split('.').Any(static part => part is "*" or ">") || (subject is not null && subject != filter))
