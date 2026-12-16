@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 using Relayer.RabbitMQ;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
@@ -203,6 +204,31 @@ public class RabbitMqBatchHandlerTests
         await host.StopAsync(fixture.Token);
         await Assert.That(fixture.Consumer(host).Completion.IsFaulted).IsFalse();
         await fixture.AssertQueuesAsync(source: 0, deadLetters: 0);
+    }
+
+    [Test]
+    public async Task Channel_closed_by_the_broker_fails_the_consumer_while_a_batch_still_runs()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Handle = async (batch, token) =>
+        {
+            if (batch.Items[0].Message.Value == 1)
+            {
+                // The broker closes the channel, but not the connection, for a delivery tag that it never sent.
+                await batch.Items[0].Context.RabbitMQ().Channel.BasicAckAsync(ulong.MaxValue, false, token);
+                await finish.Task;
+            }
+        };
+        // The second worker collects message 3 and waits for another.
+        using var host = await fixture.StartAsync(consumer => consumer.Concurrency(2).Batch(2, TimeSpan.FromSeconds(1)), prefetch: 8);
+        await fixture.PublishAsync(1, 2, 3);
+
+        // The first batch cannot report the failure, because it is still running.
+        await Assert.That(async () => await fixture.Consumer(host).Completion.WaitAsync(fixture.Token)).Throws<AlreadyClosedException>();
+
+        await fixture.WaitForSourceAsync(ready: 3, consumers: 0);
+        finish.SetResult();
     }
 
     [Test]
