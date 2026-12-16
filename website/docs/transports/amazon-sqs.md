@@ -121,6 +121,72 @@ If the host shutdown deadline expires during deferred startup, Relayer cancels s
 
 Overlapping stop calls keep their cancellation state until they finish, even if another caller restarts or disposes the consumer after the workers drain.
 
+## Inspect and redrive dead letters
+
+Each named SQS transport registers a keyed `IDeadLetterManager`. Use it to list the dead-letter queues of the configured consumers, look at their messages, send messages back for another try, or delete them.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+
+var manager = host.Services.GetRequiredKeyedService<IDeadLetterManager>("orders");
+var sources = manager.List();
+var page = await manager.PeekAsync("orders-errors", maxMessages: 20, cancellationToken: token);
+
+var redriven = await manager.RedriveAsync("orders-errors",
+    message => message.MessageId == selectedMessageId,
+    maxMessages: 20, cancellationToken: token);
+var removed = await manager.PurgeAsync("orders-errors", maxMessages: 20, cancellationToken: token);
+```
+
+The source ID is the queue name in `Failure.DeadLetterEndpoint`. The limit is 1 to 100 messages, and 20 by default. Two consumers with different source queues cannot share a dead-letter queue, because Relayer cannot tell where to redrive a message. Resolving the manager then fails.
+
+`MessageId` is the ID that SQS gave to the dead copy. `Features.GetRequired<Amazon.SQS.Model.Message>()` exposes the native message. Its `MessageAttributes` contain the CloudEvents ID of the original message (`ce_id` by default) and the [failure headers](../guides/failure-handling.md). Do not settle messages through native objects.
+
+To serve these operations over HTTP, pass the transport name to [`MapRelayerDeadLetters`](service-bus.md#optional-http-management).
+
+### Permissions
+
+The credentials of the transport need these IAM actions:
+
+| Action | Queue | Used by |
+| --- | --- | --- |
+| `sqs:GetQueueUrl` | Every declared queue | All operations |
+| `sqs:ReceiveMessage` | Dead-letter queue | Peek, redrive and purge |
+| `sqs:ChangeMessageVisibility` | Dead-letter queue | Peek, redrive and purge |
+| `sqs:DeleteMessage` | Dead-letter queue | Redrive and purge |
+| `sqs:SendMessage` | Source queue | Redrive |
+
+Queues that are encrypted with a customer-managed KMS key also need `kms:Decrypt`, and `kms:GenerateDataKey` for the source queue.
+
+### Peek hides and returns messages
+
+SQS cannot read a queue without receiving the messages. Peek hides the messages, and makes them visible again before it returns, also after an error or a cancellation. This has visible effects:
+
+- Other receivers cannot receive the messages during the peek. If the process stops or SQS cannot be reached, the messages return within 60 seconds.
+- Every peek raises `ApproximateReceiveCount`. A filtered redrive does the same for the messages that it does not select. Do not set a `RedrivePolicy` on the dead-letter queue itself: SQS would move a message away after `maxReceiveCount` peeks.
+- There is no position to continue from. `NextCursor` is always null, and a cursor that you pass in is rejected. To see more messages, raise `maxMessages`.
+- On a FIFO queue, SQS offers at most ten messages of one message group while those are hidden. Peek and redrive therefore reach only the first ten messages of each group. Redrive or purge those first to reach the later ones.
+
+A cancellation takes effect after the current receive, which waits up to one second for messages.
+
+### Redrive and purge
+
+Redrive receives one batch of at most `maxMessages` messages and passes each one to the filter once. It sends each selected message to the consumer's source queue. Only after SQS accepts the new message does it delete the dead copy. The new message keeps the body, the message attributes, the message group and the AWS X-Ray trace header. Messages that the filter does not select become visible again.
+
+A failed send, an exception in the filter, or a cancellation ends the call with that exception. The current message and the remaining messages stay in the dead-letter queue. Messages that were already redriven are not rolled back.
+
+Redrive is at-least-once. If the delete fails after the send, the message is in both queues. Keep handlers idempotent. Fix the cause of the failure first: a message that fails again goes back to the dead-letter queue.
+
+SQS does not deliver a FIFO message whose deduplication ID it saw in the last five minutes. A redrive therefore uses a new `MessageDeduplicationId` that starts with `relayer-redrive-`, so it works at once after the failure. If that message fails again, its dead-letter copy keeps this ID. Both keep the original CloudEvents ID in the message attributes.
+
+Purge permanently deletes at most `maxMessages` messages.
+
+To handle a whole queue, use the native operations:
+
+- `StartMessageMoveTask` moves every message, without a filter. SQS accepts it only for a queue that a `RedrivePolicy` names as its dead-letter queue. Set `DestinationArn` to the source queue, because SQS did not move the Relayer copies itself.
+- `PurgeQueue` deletes every message.
+
 ## Health
 
 Reference `Relayer.AmazonSqs.HealthChecks` and register before host startup:

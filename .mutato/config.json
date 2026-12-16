@@ -91,6 +91,7 @@
     "SqsConformanceTests",
     "AwsTelemetryTests",
     "SqsConsumerControlTests",
+    "SqsDeadLetterTests",
     "SqsFailureTests",
     "SqsReceiveFlociTests",
     "SqsSendFlociTests",

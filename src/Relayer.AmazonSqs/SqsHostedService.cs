@@ -54,7 +54,8 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                 var settlement = new SqsSettlement(tracing, endpoint);
                 var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source,
                     nativeRedeliveryOnly: false, consumer.Failure,
-                    (context, destination) => Copy(context, consumer.Options.HeaderNames.Id, _transport.GetIdentityHeader(destination)),
+                    (context, destination) => Copy(context, consumer.Options.HeaderNames.Id, _transport.GetIdentityHeader(destination),
+                        deadLetter: destination != consumer.Source),
                     provider.GetService<IFailureScheduler>(), timeProvider: null);
                 await _transport.ValidateRedriveAsync(consumer.Source, failures.GetLongestNativeRedeliveryRun(), cancellationToken).ConfigureAwait(false);
                 var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
@@ -101,7 +102,8 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
         }
     }
 
-    internal static OutgoingMessage Copy(MessageContext context, string sourceIdentityHeader = "ce_id", string destinationIdentityHeader = "ce_id")
+    internal static OutgoingMessage Copy(MessageContext context, string sourceIdentityHeader = "ce_id", string destinationIdentityHeader = "ce_id",
+        bool deadLetter = true)
     {
         var delivery = context.Features.GetRequired<NativeMessage<SqsDelivery>>().Message;
         var attributes = delivery.Message.MessageAttributes;
@@ -112,8 +114,11 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
             sourceIdentity.DataType == "String" && IsDeduplicationId(sourceIdentity.StringValue);
         var hasDestinationIdentity = attributes?.TryGetValue(destinationIdentityHeader, out var destinationIdentity) == true &&
             destinationIdentity.DataType == "String" && IsDeduplicationId(destinationIdentity.StringValue);
-        var deduplication = hasSourceIdentity && hasDestinationIdentity ? null :
-            delivery.Message.Attributes?.GetValueOrDefault("MessageDeduplicationId");
+        var nativeDeduplication = delivery.Message.Attributes?.GetValueOrDefault("MessageDeduplicationId");
+        // A redriven message can fail again within five minutes of its first dead-letter copy. SQS would drop a second
+        // copy with the same envelope identity, and the consumer would then delete the only remaining message.
+        var redriven = deadLetter && nativeDeduplication?.StartsWith(SqsDeadLetterManager.DeduplicationPrefix, StringComparison.Ordinal) == true;
+        var deduplication = hasSourceIdentity && hasDestinationIdentity && !redriven ? null : nativeDeduplication;
         var bindDestinationIdentity = hasDestinationIdentity && deduplication is null;
         var headers = new List<KeyValuePair<string, WireString>>(attributes?.Count ?? 0);
         Dictionary<string, MessageAttributeValue>? native = null;

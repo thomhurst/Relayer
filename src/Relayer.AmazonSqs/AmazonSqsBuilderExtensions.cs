@@ -53,6 +53,12 @@ public static class AmazonSqsBuilderExtensions
                 provider.GetRequiredService<MessageTracing>(), provider.GetService<ILoggerFactory>(), identityHeaders);
         });
         builder.Services.AddSingleton<ITransport>(provider => provider.GetRequiredKeyedService<SqsSendTransport>(name));
+        builder.Services.AddKeyedSingleton<IDeadLetterManager>(name, (provider, _) =>
+        {
+            var declaration = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
+            return new SqsDeadLetterManager(provider.GetRequiredKeyedService<SqsSendTransport>(name), declaration.Consumers,
+                provider.GetService<TimeProvider>());
+        });
         builder.Services.AddKeyedSingleton<SqsHostedService>(name, (provider, _) => new SqsHostedService(provider, name));
         builder.Services.AddKeyedSingleton<IConsumerControl>(name, (provider, key) => provider.GetRequiredKeyedService<SqsHostedService>(key));
         builder.Services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqsHostedService>(name));
