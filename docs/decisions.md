@@ -120,6 +120,8 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 | [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D110](#d110-mysql-outbox-writes-require-a-live-transaction) | MySQL outbox writes require a live transaction | Accepted |
+| [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
+| [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
 
 ---
 
@@ -2567,3 +2569,23 @@ Implements `IDeadLetterManager` for RabbitMQ (#2261).
 - **Sources.** A source is a queue. The default exchange names it in the routing key. For a named exchange, only a declared binding with the same exchange and routing key does. Other endpoints are not listed, and the error for an unknown source says how to configure them. As on Kafka, two source queues cannot share a dead-letter queue.
 
 **Consequences.** A peek hides messages from other consumers for a moment and sets their `Redelivered` flag. Before RabbitMQ 4.3 it counts toward a quorum queue's delivery limit, after which the broker deletes the message. Relayer cannot read the limit through AMQP, so the guide tells users to turn it off for dead-letter queues. Normal message handling does not change.
+
+## D114. SQS dead-letter management hides one bounded batch
+
+Implements `IDeadLetterManager` for Amazon SQS (#2262).
+
+**Context.** SQS can only read a queue by receiving its messages, which hides them for the visibility timeout. AWSSDK.SQS 4 provides `ReceiveMessage`, `SendMessage`, `DeleteMessage`, `ChangeMessageVisibility`, `PurgeQueue` and `StartMessageMoveTask`, but nothing that peeks or moves selected messages.
+
+**Decision.** Each operation receives at most `maxMessages` messages with a 60-second visibility timeout, and makes the messages that it does not delete visible again.
+
+- **Native move task.** `StartMessageMoveTask` has no filter and no limit on the number of messages, so it cannot implement `RedriveAsync`. The guide names it as the way to move a whole queue.
+- **Native purge.** `PurgeQueue` empties the whole queue, but the contract promises a bounded batch. Purge receives and deletes messages.
+- **Peek.** There is no read position. Peek returns no cursor and rejects one that is passed in.
+- **Cancellation.** A receive that has started is not cancelled. SQS could otherwise hide messages whose receipt handles never reach the manager. The long poll lasts one second, so cancellation takes effect after it.
+- **Redrive.** The whole batch is received before the first send, as on RabbitMQ (D112). When a slow filter has used half of the hold, the manager extends it before the send. SQS rejects the extension once the message is visible again, and the message is then not sent.
+- **FIFO deduplication.** SQS accepts but does not deliver a message whose deduplication ID it saw in the last five minutes. A redrive uses `relayer-redrive-` and the SQS message ID of the dead copy. No earlier send can have that ID, and repeating a redrive after a failed delete does not deliver the message twice within the five minutes.
+- **Repeated failure.** A failure copy normally uses the envelope identity for deduplication. If a redriven message fails again within five minutes of its first copy, SQS drops the second copy, and the consumer then deletes the last message. The dead-letter copy of a redriven message therefore keeps the redrive ID. Scheduled redelivery keeps the envelope identity, because an outbox cannot store a native callback.
+
+**Consequences.** A peek hides messages from other receivers for a moment and raises their receive count. If the process stops during a call, the messages return within 60 seconds. A FIFO queue offers at most ten messages of one group while those are hidden, so peek and redrive reach no further in that group. Purge deletes each native batch before the next receive and has no such limit. Normal message handling does not change.
+
+**Alternative rejected.** A random deduplication ID for each redrive also avoids the five-minute window, but a repeated redrive after a failed delete would then deliver the message twice.

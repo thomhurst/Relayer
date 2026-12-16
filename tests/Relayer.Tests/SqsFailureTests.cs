@@ -129,6 +129,32 @@ public sealed class SqsFailureTests
     }
 
     [Test]
+    [Arguments(true, "relayer-redrive-native")]
+    [Arguments(false, "id")]
+    public async Task Only_the_dead_letter_copy_of_a_redriven_message_keeps_its_redrive_deduplication(bool deadLetter, string expected)
+    {
+        using var client = new SqsReceiveTests.ReceiveClient();
+        using var delivery = new SqsDelivery(client, "url.fifo");
+        var message = SqsReceiveTests.Message("body", 1);
+        message.Attributes["MessageDeduplicationId"] = "relayer-redrive-native";
+        message.Attributes["MessageGroupId"] = "group";
+        delivery.Prepare(message, TimeProvider.System.GetTimestamp(), null);
+        var context = new CopyContext();
+        context.Features.Set(new NativeMessage<SqsDelivery> { Message = delivery });
+        var copy = SqsHostedService.Copy(context, deadLetter: deadLetter);
+        var state = new SqsSendState("0");
+        state.Prepare(copy, "queue.fifo", true);
+        await Assert.That(state.Request.MessageDeduplicationId).IsEqualTo(expected);
+        await Assert.That(state.Request.MessageAttributes["ce_id"].StringValue).IsEqualTo("id");
+
+        if (!deadLetter)
+        {
+            // Scheduled redelivery stores the copy in an outbox.
+            copy.ValidateForOutbox();
+        }
+    }
+
+    [Test]
     public async Task Standard_fair_queue_copy_preserves_native_group_without_portable_ordering()
     {
         using var client = new SqsReceiveTests.ReceiveClient();
