@@ -11,6 +11,8 @@
     <DefineConstants Condition="Exists('RabbitMqSendBenchmarks.Comparison.cs')">$(DefineConstants);CONFIRMED_SEND_COMPARISON</DefineConstants>
     <!-- BenchmarkDotNet generates code that trips some analyzers. -->
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- That exemption is not for formatting mistakes in the files here. -->
+    <WarningsAsErrors>$(WarningsAsErrors);IDE0055</WarningsAsErrors>
   </PropertyGroup>
 
   <ItemGroup>

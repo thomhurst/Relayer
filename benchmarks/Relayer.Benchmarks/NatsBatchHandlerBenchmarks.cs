@@ -67,7 +67,10 @@ public class NatsBatchHandlerBenchmarks
                 {
                     consumer.Options.Stream = _stream;
                     consumer.Batch(BatchSize, s_wait);
-                    consumer.Failures(new() { DeadLetterEndpoint = "unused" });
+                    consumer.Failures(new()
+                    {
+                        DeadLetterEndpoint = "unused"
+                    });
                     consumer.Handler<NatsBatchBenchmarkHandler>();
                 });
             });
