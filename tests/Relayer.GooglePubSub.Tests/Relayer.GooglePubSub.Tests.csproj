@@ -11,6 +11,7 @@
     <PackageReference Include="Testcontainers" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <ProjectReference Include="../../src/Relayer.GooglePubSub/Relayer.GooglePubSub.csproj" />
+    <ProjectReference Include="../../src/Relayer.GooglePubSub.HealthChecks/Relayer.GooglePubSub.HealthChecks.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
   </ItemGroup>

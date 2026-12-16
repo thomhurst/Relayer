@@ -332,6 +332,7 @@ After `BreakDuration`, Relayer starts a new subscriber that takes one message to
 - **Long handlers.** Recovery starts only after every running handler finishes, so a handler that takes longer than `BreakDuration` delays it.
 - **Stop.** The host stops without waiting for the break to end. Running handlers drain within the host's shutdown timeout.
 - **Permanent subscriber failures.** If the new subscriber cannot pull, for example because the subscription was deleted, the host stops as it does for any other fatal subscriber failure.
+- **Health.** A paused consumer reports as [idle](../transports/google-pubsub.md#health).
 - **Metrics.** `relayer.circuit.state` records each change.
 
 Check these settings before you enable the circuit:

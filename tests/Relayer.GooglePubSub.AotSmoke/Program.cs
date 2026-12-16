@@ -2,9 +2,11 @@ using System.Text.Json.Serialization;
 using Google.Cloud.PubSub.V1;
 using Grpc.Net.Client;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Relayer;
 using Relayer.GooglePubSub;
+using Relayer.HealthChecks;
 using Relayer.Transports;
 
 using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -54,6 +56,8 @@ builder.Services.AddRelayer(relayer =>
         });
     });
 });
+builder.Services.AddRelayerGooglePubSubHealthProviders("events");
+builder.Services.AddRelayerHealthChecks();
 using var host = builder.Build();
 try
 {
@@ -67,6 +71,13 @@ try
     if (await completion.Value.Task.WaitAsync(token) != 42)
     {
         throw new InvalidOperationException("AOT round trip changed the payload.");
+    }
+
+    var health = await host.Services.GetRequiredService<HealthCheckService>().CheckHealthAsync(token);
+
+    if (health.Status != HealthStatus.Healthy)
+    {
+        throw new InvalidOperationException("AOT health failed: " + string.Join("; ", health.Entries.Values.Select(static entry => entry.Description)));
     }
 
     await host.StopAsync(token);

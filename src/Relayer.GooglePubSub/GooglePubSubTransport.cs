@@ -23,6 +23,15 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         get;
     } = [];
 
+    internal bool HealthTracking
+    {
+        get; set;
+    }
+
+    internal IList<TopicName> DeclaredTopics => _options.Topics;
+
+    internal IEnumerable<string> DeclaredSubscriptions => _subscriptions.Keys;
+
     internal GooglePubSubTransport(string name, GooglePubSubTransportOptions options, TransportDefinition definition, MessageTracing tracing)
     {
         Name = name;
@@ -416,11 +425,13 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         }
     }
 
-    internal GooglePubSubConsumer CreateConsumer(string source, SubscriberClient.Settings settings)
+    internal GooglePubSubConsumer CreateConsumer(ConsumerDefinition<GooglePubSubConsumerOptions> declaration)
     {
-        var prepared = settings.Clone();
+        var source = declaration.Source;
+        var prepared = declaration.Options.Settings.Clone();
         return new(() => Create(prepared), _tracing, TopicFor(source), this, source)
         {
+            Declaration = declaration,
             CreateProbe = CreateProbeSettings(prepared) is { } probe ? () => Create(probe) : null,
             DisposeTimeout = prepared.DisposeTimeout ?? SubscriberClient.DefaultDisposeTimeout,
         };

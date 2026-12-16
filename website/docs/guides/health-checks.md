@@ -71,6 +71,12 @@ For NATS JetStream, reference `Relayer.Nats.HealthChecks` and call
 without probe messages and reports idle consumers or the oldest active message.
 See [NATS health](../transports/nats.md#health).
 
+For Google Pub/Sub, reference `Relayer.GooglePubSub.HealthChecks` and call
+`services.AddRelayerGooglePubSubHealthProviders("orders-broker")` before host startup.
+Connectivity reads every declared topic and subscription without sending or receiving messages. It needs the
+`pubsub.topics.get` and `pubsub.subscriptions.get` IAM permissions. Receiver snapshots report idle state or the
+oldest running handler. See [Pub/Sub health](../transports/google-pubsub.md#health).
+
 Without adapters, configured transports, consumers and stores report unhealthy.
 Applications can also supply their own providers, including an outbox store:
 

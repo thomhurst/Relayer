@@ -93,6 +93,11 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
 
         try
         {
+            if (_active is { } active)
+            {
+                reply.HealthSlot = ReceiveHealth.Activate(active, _healthClock);
+            }
+
             var operation = Receive(new(message, _native!)
             {
                 Reply = reply,
@@ -132,6 +137,12 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
 
     private void Return(GooglePubSubReply reply)
     {
+        if (reply.HealthSlot >= 0)
+        {
+            Volatile.Write(ref _active![reply.HealthSlot], 0);
+            reply.HealthSlot = -1;
+        }
+
         reply.Value = null;
         _replies.Return(reply);
 

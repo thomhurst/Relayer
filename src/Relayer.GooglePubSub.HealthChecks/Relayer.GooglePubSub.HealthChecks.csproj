@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Optional native connectivity and subscriber liveness health adapters for Relayer.GooglePubSub.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Relayer.GooglePubSub/Relayer.GooglePubSub.csproj" />
+    <ProjectReference Include="../Relayer.HealthChecks/Relayer.HealthChecks.csproj" />
+  </ItemGroup>
+</Project>

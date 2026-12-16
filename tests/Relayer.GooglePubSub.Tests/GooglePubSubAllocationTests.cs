@@ -7,7 +7,9 @@ namespace Relayer.GooglePubSub.Tests;
 public class GooglePubSubAllocationTests
 {
     [Test]
-    public async Task Warmed_synchronous_native_callback_adds_zero_allocations()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Warmed_synchronous_native_callback_adds_zero_allocations(bool trackHealth)
     {
         using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
         var native = new CallbackSubscriber();
@@ -15,6 +17,12 @@ public class GooglePubSubAllocationTests
         {
             Receive = static (_, _) => new(Disposition.Complete),
         };
+
+        if (trackHealth)
+        {
+            worker.EnableHealthTracking(1, TimeProvider.System);
+        }
+
         worker.Start();
         var message = new PubsubMessage();
 
