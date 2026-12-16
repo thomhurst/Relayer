@@ -204,7 +204,7 @@ The inbox is automatic when the context has the [MySQL outbox](ef-core-outbox.md
   these consumers, `processed_at` can be up to 16 seconds later than the server time, which keeps the value distinct
   for each attempt. The database user needs `SELECT` on the inbox table.
 - [MySQL maintenance](mysql-store.md#recovery-poison-rows-and-retention) deletes old inbox rows.
-- Sagas do not support MySQL.
+- [Sagas](../guides/sagas.md#mysql) use this boundary through `MySqlSaga`.
 
 ## Redelivery and failure
 

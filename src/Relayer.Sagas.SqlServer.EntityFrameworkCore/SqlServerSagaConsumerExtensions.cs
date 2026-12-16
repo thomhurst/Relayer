@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Relayer.Outbox.EntityFrameworkCore;
 using Relayer.Pipeline;
 
@@ -26,7 +27,8 @@ public static class SqlServerSagaConsumerExtensions
         {
             var middleware = SqlServerEntityFrameworkCoreConsumerExtensions.Create<TContext>(services, consumer, requireOutbox: true);
             // SQL Server reports rowversion columns under either name; timestamp is the deprecated synonym.
-            SagaModel.Validate<TContext, TState>(services, static version => version.GetColumnType() is "rowversion" or "timestamp",
+            SagaModel.Validate<TContext, TState>(services, static version => version.ValueGenerated == ValueGenerated.OnAddOrUpdate
+                && version.GetColumnType() is ("rowversion" or "timestamp"),
                 "Configure saga state Version with Property(s => s.Version).IsRowVersion() to use SQL Server rowversion concurrency.");
             return middleware;
         });

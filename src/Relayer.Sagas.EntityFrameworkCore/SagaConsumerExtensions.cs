@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Relayer.Outbox.EntityFrameworkCore;
 using Relayer.Pipeline;
 
@@ -19,7 +20,8 @@ public static class SagaConsumerExtensions
         return builder.Use(services =>
         {
             var middleware = EntityFrameworkCoreConsumerExtensions.Create<TContext>(services, consumer, requireOutbox: true);
-            SagaModel.Validate<TContext, TState>(services, static version => version.GetColumnName() == "xmin",
+            SagaModel.Validate<TContext, TState>(services, static version => version.ValueGenerated == ValueGenerated.OnAddOrUpdate
+                && version.GetColumnName() == "xmin",
                 "Configure saga state Version with Property(s => s.Version).IsRowVersion() to use PostgreSQL xmin concurrency.");
             return middleware;
         });

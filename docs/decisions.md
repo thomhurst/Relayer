@@ -120,6 +120,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 | [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
 | [D110](#d110-mysql-outbox-writes-require-a-live-transaction) | MySQL outbox writes require a live transaction | Accepted |
+| [D111](#d111-mysql-sagas-use-an-integer-version-that-the-save-increases) | MySQL sagas use an integer version that the save increases | Accepted |
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
@@ -2449,7 +2450,7 @@ Extends [D43](#d43-saga-transitions-share-the-consumer-transaction-and-retain-co
 - `Relayer.Sagas.EntityFrameworkCore.Relational` holds `EntityFrameworkCoreSaga` and the shared key and version checks. Applications get it through a provider package. The PostgreSQL package forwards the moved type, so compiled callers keep working.
 - `Relayer.Sagas.SqlServer.EntityFrameworkCore` holds `SqlServerSagaData`, with a `byte[]` version, and `SqlServerSaga<TContext, TState>`. The names follow D100, so one application can use both providers. It composes D103's consumer transaction and requires the outbox, as PostgreSQL does.
 
-`EntityFrameworkCoreSaga` now accepts any `SagaData` state. The registration methods still require the provider's state class, and startup rejects a version that the database does not generate.
+`EntityFrameworkCoreSaga` now accepts any `SagaData` state. The registration methods still require the provider's state class, and startup rejects a version that the database does not generate. D111 makes an exception for MySQL.
 
 **Alternatives rejected.** Making `Relayer.Sagas.EntityFrameworkCore` provider-neutral, as D76 did for the outbox, needs one fewer package but removes the PostgreSQL registration from a published package. One package for both providers makes every SQL Server application install Npgsql. A `ulong` version with a value converter avoids one small array per loaded state but hides the native type.
 
@@ -2530,7 +2531,7 @@ The package follows D100. It writes with the MySQL outbox's existing `MySqlBatch
 
 **Alternative rejected.** A dependency on the Microting provider would permit the driver check at configuration, but would tie every application and Relayer release to one fork.
 
-**Consequences.** When the context has a connection string, the driver is known only after the provider creates the connection. A wrong driver therefore fails when the context first enlists, saves or begins a transaction, not when its options are built. D109 adds the EF Core consumer inbox. Sagas for MySQL are separate work.
+**Consequences.** When the context has a connection string, the driver is known only after the provider creates the connection. A wrong driver therefore fails when the context first enlists, saves or begins a transaction, not when its options are built. D109 adds the EF Core consumer inbox and D111 adds saga persistence.
 
 ## D109. MySQL EF Core consumers reuse the shared consumer transaction
 
@@ -2564,6 +2565,22 @@ MySqlConnector 3.0.0 has no public transaction state. It discards the server's i
 **Alternatives rejected.** A savepoint at the start of the transaction needs its own round trip when the inbox is off. Tracking failed commands misses errors raised while reading results, and commands that do not pass through Relayer.
 
 **Consequences.** A unit that stores no messages still has the defect, except after a failed `SaveChanges` on a context with the outbox. The same check there needs one more round trip per transaction, which is a performance trade-off for the maintainer; #2253 tracks it. The check cannot detect a deadlock in a session with `autocommit=0`, because MySQL then starts a new transaction implicitly.
+
+## D111. MySQL sagas use an integer version that the save increases
+
+Extends [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) to MySQL (#2256).
+
+**Context.** D104 requires a version that the database generates. MySQL has no equivalent of PostgreSQL's `xmin` or SQL Server's `rowversion`. The nearest is a timestamp column with `ON UPDATE CURRENT_TIMESTAMP(6)`. Two updates in the same microsecond, or a clock that moves back, can repeat a value. The second update then overwrites the first without an error. The EF Core outbox (D108) and consumer transaction (D109) for MySQL already exist.
+
+**Decision.** `Relayer.Sagas.MySql.EntityFrameworkCore` holds `MySqlSagaData`, with a `long` version, and `MySqlSaga<TContext, TState>`. It composes D109's consumer transaction and requires the outbox, as the other providers do.
+
+- **Version.** The version is an ordinary EF Core concurrency token. `EntityFrameworkCoreSaga` increases it by one when it saves loaded state, also when the handler only sends messages. EF Core checks the loaded value in the `UPDATE`. New state starts at zero, and the primary key detects concurrent creation.
+- **Startup check.** The version must be a concurrency token that the database does not generate on update, because EF Core does not write a generated value. A column default is accepted.
+- **Provider.** The package does not depend on an EF Core provider. The driver check of D108 applies.
+
+**Alternatives rejected.** A `BEFORE UPDATE` trigger generates a version, but every application must deploy it, and MySQL cannot return the new value from the `UPDATE`. A `SaveChanges` interceptor also covers updates outside sagas, but changes how the application's context saves. A locking read (`FOR UPDATE`) needs the application to write it in each query and makes messages wait for complete handlers.
+
+**Consequences.** An update outside a saga, such as a manual SQL correction, must increase the version itself. Otherwise a concurrent saga does not detect it. D43's transaction, retry and retention rules apply unchanged. PostgreSQL and SQL Server sagas issue the same statements as before, at the cost of one type check per saved transition. A transition that catches a deadlock has the defect that D110 describes.
 
 ## D112. RabbitMQ dead-letter management holds one unacknowledged batch
 

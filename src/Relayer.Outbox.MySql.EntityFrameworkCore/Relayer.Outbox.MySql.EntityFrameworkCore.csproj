@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Outbox.MySql.Tests" />
+    <InternalsVisibleTo Include="Relayer.Sagas.MySql.EntityFrameworkCore" />
     <ProjectReference Include="../Relayer.Outbox.EntityFrameworkCore/Relayer.Outbox.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
   </ItemGroup>

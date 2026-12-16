@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Transactional MySQL saga persistence on Relayer's EF Core inbox and outbox, for EF Core providers that use MySqlConnector.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Relayer.Sagas.EntityFrameworkCore.Relational/Relayer.Sagas.EntityFrameworkCore.Relational.csproj" />
+    <ProjectReference Include="../Relayer.Outbox.MySql.EntityFrameworkCore/Relayer.Outbox.MySql.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+</Project>

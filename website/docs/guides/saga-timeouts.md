@@ -130,6 +130,11 @@ On SQL Server, derive the state from `SqlServerSagaData` and use `SqlServerSaga`
 [saga guide](sagas.md#sql-server) shows. Register `AddRelayerSqlServerMaintenance` for the same database as the
 [due-row worker](../reference/sqlserver-store.md#scheduled-sends).
 
+On MySQL, derive the state from `MySqlSagaData`, configure `Version` with `IsConcurrencyToken()` and use `MySqlSaga`
+instead of `Saga`, as the [saga guide](sagas.md#mysql) shows. `UseMySqlOutbox` registers the
+[due-row worker](../reference/mysql-store.md#scheduled-sends). With separate registrations, add
+`AddRelayerMySqlMaintenance` for the same database.
+
 The Kafka consumer declarations register both handlers and configure the existing saga receive pipeline at startup. Other transports use the same consumer handler and pipeline callbacks with their native registration.
 
 Native acknowledgement follows the saga transaction commit.

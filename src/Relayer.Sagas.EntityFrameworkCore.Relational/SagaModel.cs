@@ -13,10 +13,10 @@ internal static class SagaModel
         | DynamicallyAccessedMemberTypes.NonPublicConstructors | DynamicallyAccessedMemberTypes.PublicFields
         | DynamicallyAccessedMemberTypes.NonPublicFields | DynamicallyAccessedMemberTypes.PublicProperties
         | DynamicallyAccessedMemberTypes.NonPublicProperties | DynamicallyAccessedMemberTypes.Interfaces;
-    private const string Version = "Version";
+    internal const string Version = "Version";
 
     internal static void Validate<TContext, [DynamicallyAccessedMembers(StateMembers)] TState>(IServiceProvider services,
-        Func<IProperty, bool> isNativeVersion, string versionError)
+        Func<IProperty, bool> isSupportedVersion, string versionError)
         where TContext : DbContext
         where TState : SagaData
     {
@@ -30,8 +30,7 @@ internal static class SagaModel
             throw new InvalidOperationException("Saga state requires Id as its sole primary key with ValueGeneratedNever.");
         }
 
-        if (entity.FindProperty(Version) is not { IsConcurrencyToken: true, ValueGenerated: ValueGenerated.OnAddOrUpdate } version
-            || !isNativeVersion(version))
+        if (entity.FindProperty(Version) is not { IsConcurrencyToken: true } version || !isSupportedVersion(version))
         {
             throw new InvalidOperationException(versionError);
         }

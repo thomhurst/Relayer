@@ -39,7 +39,15 @@ public abstract class EntityFrameworkCoreSaga<TContext, TState, TMessage>(TConte
                 throw new InvalidOperationException("LoadAsync must return tracked saga state from the selected scoped DbContext. Do not use AsNoTracking.");
             }
             // Even a transition that only sends must participate in optimistic concurrency.
-            entry.Property(nameof(SagaData.IsCompleted)).IsModified = true;
+            if (state is IIncrementedSagaVersion)
+            {
+                // EF Core checks the loaded value in the UPDATE. Set the new one through the entry, so change detection can be off.
+                entry.Property<long>(SagaModel.Version).CurrentValue++;
+            }
+            else
+            {
+                entry.Property(nameof(SagaData.IsCompleted)).IsModified = true;
+            }
         }
 
         return new ValueTask(Database.SaveChangesAsync(cancellationToken));
