@@ -1,3 +1,4 @@
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -85,5 +86,9 @@ class ImpactPlanTests(unittest.TestCase):
         for output in ("oops", "{}", json.dumps([entry("Unknown.Tests.csproj")]),
                        json.dumps([entry("Relayer.csproj", confidence="fallback")])):
             run.return_value.stdout = output
-            with patch.object(impact_plan, "SOLUTION", ROOT / "Relayer.slnx"):
+            # GitHub turns a printed ::warning:: into an annotation, so a test must not let one through.
+            printed = io.StringIO()
+            with self.subTest(output=output), redirect_stdout(printed), \
+                    patch.object(impact_plan, "SOLUTION", ROOT / "Relayer.slnx"):
                 self.assertIsNone(impact_plan.plan_for_pull_request("HEAD", "net11.0"))
+                self.assertRegex(printed.getvalue(), r"\A::warning::Running the full suite because .+\n\Z")
