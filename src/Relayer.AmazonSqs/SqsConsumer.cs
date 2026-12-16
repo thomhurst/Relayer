@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using Amazon.SQS;
 using Amazon.SQS.Model;
 using Microsoft.Extensions.Logging;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.AmazonSqs;
@@ -31,6 +32,16 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         get; init;
     }
 
+    // Set for a batch handler, which then receives each native response as one batch.
+    internal SqsBatchReceiveDelegate? ReceiveBatch
+    {
+        get; init;
+    }
+
+    internal IAmazonSQS Client => _client;
+
+    internal string QueueUrl => _url;
+
     internal bool TrackHealth
     {
         get; set;
@@ -48,7 +59,8 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         _active = new long[declaration.Concurrency];
     }
 
-    internal static void ValidateDeclaration(string name, AmazonSqsTransportOptions transport, ConsumerDefinition<AmazonSqsConsumerOptions> consumer)
+    internal static void ValidateDeclaration(string name, AmazonSqsTransportOptions transport, ConsumerDefinition<AmazonSqsConsumerOptions> consumer,
+        HandlerRegistry handlers)
     {
         ArgumentNullException.ThrowIfNull(consumer.Failure);
         ArgumentNullException.ThrowIfNull(consumer.Options.HeaderNames);
@@ -59,10 +71,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             throw new InvalidOperationException($"SQS consumer '{consumer.Source}' on '{name}' needs a native CreateQueueRequest declaration.");
         }
 
-        if (consumer.BatchSize != 1)
-        {
-            throw new NotSupportedException("SQS consumers currently require single-message handlers (BatchSize=1).");
-        }
+        ValidateBatch(consumer, handlers);
 
         if (string.IsNullOrWhiteSpace(consumer.Failure.DeadLetterEndpoint))
         {
@@ -82,6 +91,34 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         if (consumer.Source.EndsWith(".fifo", StringComparison.Ordinal) != consumer.Failure.DeadLetterEndpoint.EndsWith(".fifo", StringComparison.Ordinal))
         {
             throw new InvalidOperationException("SQS source and dead-letter queue must both be standard or both FIFO.");
+        }
+    }
+
+    private static void ValidateBatch(ConsumerDefinition<AmazonSqsConsumerOptions> consumer, HandlerRegistry handlers)
+    {
+        if (consumer.SelectBatchHandler(handlers, "SQS", "Batch(maxSize, TimeSpan.Zero)", "a separate queue") is null)
+        {
+            return;
+        }
+
+        if (consumer.Source.EndsWith(".fifo", StringComparison.Ordinal))
+        {
+            throw new NotSupportedException($"SQS consumer '{consumer.Source}': remove Batch and use IHandler<TMessage>, or use a standard queue. FIFO queues receive one message at a time so that SQS keeps the order of each message group.");
+        }
+
+        if (consumer.BatchSize > SqsDeleteResults.MaxEntries)
+        {
+            throw new NotSupportedException($"SQS consumer '{consumer.Source}': use a batch size from 2 to {SqsDeleteResults.MaxEntries}. SQS returns at most {SqsDeleteResults.MaxEntries} messages in one receive.");
+        }
+
+        if (consumer.BatchWait != TimeSpan.Zero)
+        {
+            throw new NotSupportedException($"SQS consumer '{consumer.Source}': use Batch({consumer.BatchSize}, TimeSpan.Zero). SQS returns the messages that are ready and cannot wait for a fuller batch; WaitTimeSeconds only waits for the first message.");
+        }
+
+        if (consumer.Options.CircuitBreaker is not null)
+        {
+            throw new NotSupportedException($"SQS consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
         }
     }
 
@@ -162,7 +199,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         var request = new ReceiveMessageRequest
         {
             QueueUrl = _url,
-            MaxNumberOfMessages = 1,
+            MaxNumberOfMessages = Declaration.BatchSize,
             WaitTimeSeconds = 20,
             MessageAttributeNames = ["All"],
             MessageSystemAttributeNames = ["All"],
@@ -177,7 +214,30 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             throw new InvalidOperationException("SQS receive request requires the declared QueueUrl, MaxNumberOfMessages=1–10 (FIFO: 1), WaitTimeSeconds=1–20, all message/system attributes and no fixed ReceiveRequestAttemptId. Native visibility is 0–43200 seconds.");
         }
 
+        if (Declaration.BatchSize > 1 && request.MaxNumberOfMessages != Declaration.BatchSize)
+        {
+            throw new InvalidOperationException($"SQS consumer '{Declaration.Source}': remove MaxNumberOfMessages ({request.MaxNumberOfMessages}) from ConfigureReceive or set it to the Batch size ({Declaration.BatchSize}). Batch(maxSize, TimeSpan.Zero) sets the native limit.");
+        }
+
         return request;
+    }
+
+    internal SqsDelivery CreateDelivery(SqsHandlerBatch batch)
+    {
+        return new(_client, _url, _time)
+        {
+            HandlerBatch = batch
+        };
+    }
+
+    private ISqsReceiveBatch? CreateBatch(int size)
+    {
+        if (ReceiveBatch is { } receive)
+        {
+            return new SqsHandlerBatch(this, receive, size);
+        }
+
+        return size > 1 ? new SqsReceiveBatch(this, size) : null;
     }
 
     private async Task RunAsync(WorkerRun run, int slot, ReceiveMessageRequest request, CancellationToken poll, CancellationToken abort)
@@ -186,7 +246,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         Activity.Current = null;
         using var delivery = new SqsDelivery(_client, _url, _time);
         var size = request.MaxNumberOfMessages!.Value;
-        using var batch = size > 1 ? new SqsReceiveBatch(this, size) : null;
+        using var batch = CreateBatch(size);
         var retrySeconds = 1;
 
         while (!poll.IsCancellationRequested)
@@ -325,7 +385,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
     // Serial handlers can retain their contexts at the settlement boundary. The native batch
     // response then releases each pipeline separately, including its tracing/error observers.
-    internal sealed class SqsReceiveBatch : IDisposable
+    internal sealed class SqsReceiveBatch : ISqsReceiveBatch
     {
         private readonly SqsConsumer _owner;
         private readonly SqsBatchSlot[] _slots;
@@ -350,7 +410,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
         [RuntimeAsyncMethodGeneration(false)]
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        internal async ValueTask ProcessAsync(ReceiveMessageResponse response, long receivedAt, CancellationToken abort)
+        public async ValueTask ProcessAsync(ReceiveMessageResponse response, long receivedAt, CancellationToken abort)
         {
             var started = 0;
             _delete.Entries.Clear();
@@ -411,35 +471,8 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
 
         private bool CompleteDeletes(int started, DeleteMessageBatchResponse? deleted, Exception? failure)
         {
-            // SqsBatchSlot assigns a single decimal digit (SQS accepts at most ten messages).
-            // Zero means missing, -1 success, and positive values index Failed from one.
-            Span<int> results = stackalloc int[10];
-            results.Clear();
-
-            if (deleted?.Successful is { } successes)
-            {
-                foreach (var entry in successes)
-                {
-                    if (entry.Id is [>= '0' and <= '9'])
-                    {
-                        results[entry.Id[0] - '0'] = -1;
-                    }
-                }
-            }
-
-            if (deleted?.Failed is { } failures)
-            {
-                for (var i = 0; i < failures.Count; i++)
-                {
-                    var id = failures[i].Id;
-
-                    if (id is [>= '0' and <= '9'] && results[id[0] - '0'] <= 0)
-                    {
-                        results[id[0] - '0'] = i + 1;
-                    }
-                }
-            }
-
+            Span<int> results = stackalloc int[SqsDeleteResults.MaxEntries];
+            SqsDeleteResults.Read(deleted, results);
             var batchFailed = false;
             var requestId = deleted?.ResponseMetadata?.RequestId;
 
@@ -452,23 +485,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                     continue;
                 }
 
-                var error = failure;
-                var result = results[i];
-
-                if (result > 0)
-                {
-                    var entry = deleted!.Failed[result - 1];
-                    error = new AmazonSQSException(entry.Message)
-                    {
-                        ErrorCode = entry.Code,
-                        RequestId = requestId
-                    };
-                }
-                else if (result == 0 && error is null)
-                {
-                    error = new InvalidOperationException("SQS DeleteMessageBatch omitted the delivery's result; native redelivery remains enabled.");
-                }
-
+                var error = SqsDeleteResults.GetError(deleted, results[i], failure);
                 batchFailed |= error is not null;
                 slot.DeleteRequestId = requestId;
                 slot.CompleteDelete(error);
@@ -689,4 +706,10 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
             _source.Dispose();
         }
     }
+}
+
+// Processes every message of one native receive, including settlement. A worker owns one and reuses it.
+internal interface ISqsReceiveBatch : IDisposable
+{
+    ValueTask ProcessAsync(ReceiveMessageResponse response, long receivedAt, CancellationToken abort);
 }

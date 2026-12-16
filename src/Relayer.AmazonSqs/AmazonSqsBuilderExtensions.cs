@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.AmazonSqs;
@@ -24,13 +25,14 @@ public static class AmazonSqsBuilderExtensions
             var options = provider.GetRequiredService<IOptionsMonitor<AmazonSqsTransportOptions>>().Get(name);
             SqsSendTransport.ValidateDeclarations(name, options, declaration.Routes.Select(route => route.Destination));
 
+            var handlers = provider.GetRequiredService<HandlerRegistry>();
             var routeIdentityHeaders = SqsSendTransport.ResolveIdentityHeaders(declaration.Routes);
             var identityHeaders = new Dictionary<string, string>(routeIdentityHeaders, StringComparer.Ordinal);
 
             foreach (var consumerDeclaration in declaration.Consumers)
             {
                 var consumer = (ConsumerDefinition<AmazonSqsConsumerOptions>)consumerDeclaration;
-                SqsConsumer.ValidateDeclaration(name, options, consumer);
+                SqsConsumer.ValidateDeclaration(name, options, consumer, handlers);
 
                 if (!consumer.Source.EndsWith(".fifo", StringComparison.Ordinal) ||
                     routeIdentityHeaders.ContainsKey(consumer.Source))
@@ -81,14 +83,14 @@ public sealed class AmazonSqsConsumerOptions
         get; set;
     } = new();
 
-    /// <summary>Configures each worker's native ReceiveMessageRequest once before polling. QueueUrl and all attributes are required. Standard queues allow 1–10 messages; FIFO requires 1.</summary>
+    /// <summary>Configures each worker's native ReceiveMessageRequest once before polling. QueueUrl and all attributes are required. Standard queues allow 1–10 messages; FIFO requires 1. <c>Batch(maxSize, TimeSpan.Zero)</c> sets MaxNumberOfMessages.</summary>
     public Action<ReceiveMessageRequest>? ConfigureReceive
     {
         get; set;
     }
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
-    /// <remarks>While the circuit is open, the consumer stops calling ReceiveMessage, so the queue keeps its messages. After the break,
+    /// <remarks>Requires single-message handlers. While the circuit is open, the consumer stops calling ReceiveMessage, so the queue keeps its messages. After the break,
     /// one message tests recovery. Only failures classified as retryable count.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {

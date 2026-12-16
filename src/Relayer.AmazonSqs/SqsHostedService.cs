@@ -51,16 +51,8 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                     ServerAddress = _transport.Server.Address,
                     ServerPort = _transport.Server.Port
                 };
+                var batched = consumer.BatchSize > 1;
                 var settlement = new SqsSettlement(tracing, endpoint);
-                var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source,
-                    nativeRedeliveryOnly: false, consumer.Failure,
-                    (context, destination) => Copy(context, consumer.Options.HeaderNames.Id, _transport.GetIdentityHeader(destination),
-                        deadLetter: destination != consumer.Source),
-                    provider.GetService<IFailureScheduler>(), timeProvider: null);
-                await _transport.ValidateRedriveAsync(consumer.Source, failures.GetLongestNativeRedeliveryRun(), cancellationToken).ConfigureAwait(false);
-                var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-                    provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
-                    consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
                 var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
                 {
                     System = "aws_sqs",
@@ -68,23 +60,60 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                     ServerAddress = endpoint.ServerAddress,
                     ServerPort = endpoint.ServerPort
                 });
-                pipeline.Tracing(tracing, endpoint).Telemetry(telemetry).Settle(settlement.SettleAsync);
+                var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source,
+                    nativeRedeliveryOnly: false, consumer.Failure,
+                    (context, destination) => Copy(context, consumer.Options.HeaderNames.Id, _transport.GetIdentityHeader(destination),
+                        deadLetter: destination != consumer.Source),
+                    provider.GetService<IFailureScheduler>(), timeProvider: null)
+                {
+                    // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
+                    EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
+                };
+                await _transport.ValidateRedriveAsync(consumer.Source, failures.GetLongestNativeRedeliveryRun(), cancellationToken).ConfigureAwait(false);
+                var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+                    provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
+                    consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
+                pipeline.Tracing(tracing, endpoint);
+
+                if (batched)
+                {
+                    pipeline.Settle(settlement.SettleBatchItemAsync);
+                }
+                else
+                {
+                    pipeline.Telemetry(telemetry).Settle(settlement.SettleAsync);
+                }
+
                 pipeline.ConfigureConsumer(provider, consumer);
 
-                foreach (var handler in handlers.Descriptors)
+                ConsumePipeline composed;
+                int capacity;
+
+                if (batched)
                 {
-                    if (consumer.Selects(handler))
-                    {
-                        pipeline.Handler(handler);
-                    }
+                    capacity = checked(consumer.Concurrency * consumer.BatchSize);
+                    composed = pipeline.BuildBatch(handlers.Descriptors.Single(consumer.Selects), consumer);
                 }
-                // Standard workers may retain up to ten durable deliveries awaiting native batch deletion.
-                var capacity = checked(consumer.Concurrency * (consumer.Source.EndsWith(".fifo", StringComparison.Ordinal) ? 1 : 10));
-                var composed = pipeline.Build(capacity);
+                else
+                {
+                    foreach (var handler in handlers.Descriptors)
+                    {
+                        if (consumer.Selects(handler))
+                        {
+                            pipeline.Handler(handler);
+                        }
+                    }
+
+                    // Standard workers may retain up to ten durable deliveries awaiting native batch deletion.
+                    capacity = checked(consumer.Concurrency * (consumer.Source.EndsWith(".fifo", StringComparison.Ordinal) ? 1 : 10));
+                    composed = pipeline.Build(capacity);
+                }
+
                 var receive = new ReceivePipeline<SqsDelivery, SqsMessageBinding>(composed, consumer.Options.HeaderNames, capacity);
                 var receiver = new SqsConsumer(consumer, _transport.Client, _transport.GetUrl(consumer.Source), receive.ProcessSettledAsync,
                     provider.GetService<TimeProvider>(), provider.GetService<ILoggerFactory>()?.CreateLogger<SqsConsumer>())
                 {
+                    ReceiveBatch = batched ? receive.ProcessBatchAsync : null,
                     BatchDeleteMetrics = settlement.DeleteMetrics,
                     TrackHealth = _transport.HealthTracking
                 };

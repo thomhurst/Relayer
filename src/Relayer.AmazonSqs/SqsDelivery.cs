@@ -22,6 +22,12 @@ public sealed class SqsDelivery : IDisposable
     {
         get; init;
     }
+
+    internal SqsHandlerBatch? HandlerBatch
+    {
+        get; init;
+    }
+
     internal readonly ChangeMessageVisibilityRequest Visibility = new();
 
     internal long ReceivedAt
