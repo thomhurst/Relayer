@@ -73,9 +73,21 @@ public static class RabbitMqHealthServiceCollectionExtensions
         public ValueTask<HealthCheckResult> CheckAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return ValueTask.FromResult(transport.IsConnected
-                ? HealthCheckResult.Healthy("Native RabbitMQ connection is open.")
-                : HealthCheckResult.Unhealthy("Native RabbitMQ connection is closed or recovering."));
+
+            if (!transport.IsConnected)
+            {
+                return ValueTask.FromResult(HealthCheckResult.Unhealthy("Native RabbitMQ connection is closed or recovering."));
+            }
+
+            foreach (var consumer in transport.Consumers)
+            {
+                if (!consumer.HasUsableChannel)
+                {
+                    return ValueTask.FromResult(HealthCheckResult.Unhealthy($"Native RabbitMQ channel of consumer '{consumer.Declaration.Source}' is closed or recovering."));
+                }
+            }
+
+            return ValueTask.FromResult(HealthCheckResult.Healthy("Native RabbitMQ connection and consumer channels are open."));
         }
 
         public ValueTask<ConsumerHealthState?> GetStateAsync(IConsumerDefinition consumer, CancellationToken cancellationToken)

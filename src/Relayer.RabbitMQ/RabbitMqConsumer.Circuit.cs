@@ -44,12 +44,6 @@ internal sealed partial class RabbitMqConsumer
         Volatile.Read(ref _control)?.Writer.TryWrite(true);
     }
 
-    private Task RecoveredAsync(object sender, AsyncEventArgs args)
-    {
-        Volatile.Read(ref _control)?.Writer.TryWrite(true);
-        return Task.CompletedTask;
-    }
-
     // A message returned to the queue before the broker confirms the cancel would come straight back to this consumer.
     // The current subscription is the only one that can still be live.
     private Task WaitForCancelAsync(RabbitMqDelivery delivery)
@@ -73,11 +67,6 @@ internal sealed partial class RabbitMqConsumer
         if (_circuit!.State != 1)
         {
             await SubscribeAsync(channel, token).ConfigureAwait(false);
-        }
-
-        if (_automaticRecovery)
-        {
-            connection.RecoverySucceededAsync += RecoveredAsync;
         }
 
         _controlTask = ControlAsync(connection, channel, control.Reader, _abort.Token);
