@@ -430,6 +430,12 @@ With `UseSqlServerOutbox<TContext>`, set it on the ordered dispatch and maintena
 too. Registration fails when workers in one application use different values for the same server, database, schema and
 table prefix. Relayer cannot compare workers in separate processes, so configure those identically yourself.
 
+Name the database (`Initial Catalog` or `Database`) in every worker's connection string. Direct dispatch and maintenance
+require it, but ordered dispatch accepts a connection string without it and is then left out of this comparison, because
+the database is unknown until login. Use the same `Data Source` text and database spelling too: Relayer does not detect
+that two server aliases, or two spellings of a database name, mean the same database. A worker that is not compared and
+has the option off leaves its sent messages out of the history without a startup error.
+
 Rerun the [schema script](#deployment-and-registration) before you enable the option on an existing database, or call
 `CreateRelayerSqlServerSchema` from a new [EF Core migration](ef-core-outbox.md#sql-server-migration). The script adds the
 `outbox_sent` table, which holds only the message ID, destination and `sent_at`.
