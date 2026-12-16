@@ -70,6 +70,13 @@ internal sealed partial class RabbitMqConsumer
             return base.HandleBasicDeliverAsync(consumerTag, deliveryTag, redelivered, exchange, routingKey, properties,
                 copy.AsMemory(0, body.Length), cancellationToken);
         }
+
+        // The workers cannot report a closed channel while they wait for messages or run handlers.
+        public override Task HandleChannelShutdownAsync(object channel, ShutdownEventArgs reason)
+        {
+            receiver.ChannelClosed(reason);
+            return base.HandleChannelShutdownAsync(channel, reason);
+        }
     }
 
     // Lives from one start to the next stop.
@@ -131,6 +138,15 @@ internal sealed partial class RabbitMqConsumer
         internal void Subscribed()
         {
             Volatile.Write(ref _lostTag, Volatile.Read(ref _lastTag));
+        }
+
+        internal void ChannelClosed(ShutdownEventArgs reason)
+        {
+            // A stop closes the channel itself.
+            if (!_stop.IsCancellationRequested)
+            {
+                _owner.ReportFailure(new AlreadyClosedException(reason), _channel);
+            }
         }
 
         internal Task ReceivedAsync(object sender, BasicDeliverEventArgs message)
@@ -310,12 +326,6 @@ internal sealed partial class RabbitMqConsumer
                 {
                     ReleaseBody(deliveries[i]);
                 }
-            }
-
-            // Without a lost connection, nothing else reports that the broker closed this channel.
-            if (count != 0 && lost == ulong.MaxValue && _channel.CloseReason is { } reason)
-            {
-                throw new AlreadyClosedException(reason);
             }
 
             return kept;

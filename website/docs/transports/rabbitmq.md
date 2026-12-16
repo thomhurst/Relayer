@@ -262,7 +262,7 @@ When the connection drops, the broker delivers unacknowledged messages again aft
 
 When the host stops, running batches finish within the stop deadline. Messages that no handler has received return to the queue at once.
 
-RabbitMQ closes the channel when a message stays unacknowledged longer than the broker's [delivery acknowledgement timeout](https://www.rabbitmq.com/docs/consumers#acknowledgement-timeout), which is 30 minutes by default. Keep the wait plus the handling time well below it.
+RabbitMQ closes the channel when a message stays unacknowledged longer than the broker's [delivery acknowledgement timeout](https://www.rabbitmq.com/docs/consumers#acknowledgement-timeout), which is 30 minutes by default. That fails the consumer, and its unacknowledged messages return to the queue. Keep the wait plus the handling time well below it.
 
 Startup rejects combinations that batches do not support:
 

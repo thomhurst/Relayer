@@ -207,28 +207,38 @@ public class RabbitMqBatchHandlerTests
     }
 
     [Test]
-    public async Task Channel_closed_by_the_broker_fails_the_consumer_while_a_batch_still_runs()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Channel_closed_by_the_broker_fails_the_consumer_while_a_batch_still_runs(bool partialBatch)
     {
         await using var fixture = await Fixture.CreateAsync();
+        var running = new TaskCompletionSource<IChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Handle = async (batch, token) =>
+        fixture.Handle = async (batch, _) =>
         {
-            if (batch.Items[0].Message.Value == 1)
-            {
-                // The broker closes the channel, but not the connection, for a delivery tag that it never sent.
-                await batch.Items[0].Context.RabbitMQ().Channel.BasicAckAsync(ulong.MaxValue, false, token);
-                await finish.Task;
-            }
+            running.TrySetResult(batch.Items[0].Context.RabbitMQ().Channel);
+            await finish.Task;
         };
-        // The second worker collects message 3 and waits for another.
-        using var host = await fixture.StartAsync(consumer => consumer.Concurrency(2).Batch(2, TimeSpan.FromSeconds(1)), prefetch: 8);
-        await fixture.PublishAsync(1, 2, 3);
+        // The second worker waits for a first message, or holds message 3 and waits for another.
+        using var host = await fixture.StartAsync(consumer => consumer.Concurrency(2).Batch(2, s_untilFull), prefetch: 8);
+        int[] values = partialBatch ? [1, 2, 3] : [1, 2];
+        await fixture.PublishAsync(values);
+        var channel = await running.Task.WaitAsync(fixture.Token);
+        await fixture.WaitForSourceAsync(ready: 0, consumers: 1);
 
-        // The first batch cannot report the failure, because it is still running.
-        await Assert.That(async () => await fixture.Consumer(host).Completion.WaitAsync(fixture.Token)).Throws<AlreadyClosedException>();
+        try
+        {
+            // The broker closes the channel, but not the connection, for a delivery tag that it never sent.
+            await channel.BasicAckAsync(ulong.MaxValue, false, fixture.Token);
+            await fixture.WaitForSourceAsync(ready: (uint)values.Length, consumers: 0);
 
-        await fixture.WaitForSourceAsync(ready: 3, consumers: 0);
-        finish.SetResult();
+            // Neither worker can report the failure: one batch is still running and the other never fills.
+            await Assert.That(async () => await fixture.Consumer(host).Completion.WaitAsync(TimeSpan.FromSeconds(30), fixture.Token)).Throws<AlreadyClosedException>();
+        }
+        finally
+        {
+            finish.SetResult();
+        }
     }
 
     [Test]
