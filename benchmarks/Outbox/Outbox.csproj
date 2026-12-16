@@ -5,8 +5,8 @@
   <ItemGroup>
     <PackageVersion Include="DotNetCore.CAP.PostgreSql" Version="10.1.0" />
     <PackageVersion Include="DotNetCore.CAP.RabbitMQ" Version="10.1.0" />
-    <PackageVersion Include="MassTransit.RabbitMQ" Version="8.5.13" />
-    <PackageVersion Include="MassTransit.EntityFrameworkCore" Version="8.5.13" />
+    <PackageVersion Include="MassTransit.RabbitMQ" Version="9.3.1" />
+    <PackageVersion Include="MassTransit.EntityFrameworkCore" Version="9.3.1" />
     <PackageReference Include="DotNetCore.CAP.PostgreSql" />
     <PackageReference Include="DotNetCore.CAP.RabbitMQ" />
     <PackageReference Include="MassTransit.RabbitMQ" />

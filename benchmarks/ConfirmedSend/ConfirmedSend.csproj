@@ -4,7 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Relayer.Benchmarks/Relayer.Benchmarks.csproj" />
-    <PackageReference Include="MassTransit.RabbitMQ" VersionOverride="8.5.13" />
+    <PackageReference Include="MassTransit.RabbitMQ" VersionOverride="9.3.1" />
     <PackageReference Include="Rebus.RabbitMq" VersionOverride="11.0.0" />
     <PackageReference Include="RabbitMQ.Client" />
   </ItemGroup>
