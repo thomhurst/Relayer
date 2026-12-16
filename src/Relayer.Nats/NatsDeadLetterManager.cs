@@ -203,6 +203,13 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         var transform = stream.Info.Config.SubjectTransform;
         var subject = NatsConsumerWorker.GetStoredSubject(source, transform)
             ?? throw new InvalidOperationException($"Cannot find dead-letter subject '{source}' in NATS stream '{name}', because the stream's subject transform to '{transform!.Dest}' is a template. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
+
+        // A purge or redrive would otherwise also take the messages of the other subjects.
+        if (NatsConsumerWorker.SharesStoredSubject(source, subject, stream.Info.Config))
+        {
+            throw new InvalidOperationException($"Cannot tell which messages belong to dead-letter subject '{source}' in NATS stream '{name}', because the stream's subject transform to '{transform!.Dest}' can store other subjects under '{subject}' too. Nothing was read or changed. Store each dead-letter subject under its own subject, or choose a DeadLetterEndpoint outside this transform.");
+        }
+
         return (stream, subject);
     }
 

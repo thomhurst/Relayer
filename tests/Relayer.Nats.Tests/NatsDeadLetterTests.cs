@@ -283,6 +283,64 @@ public sealed class NatsDeadLetterTests
     }
 
     [Test]
+    public async Task Transform_that_merges_dead_letter_subjects_is_rejected_before_anything_changes()
+    {
+        await using var fixture = await Fixture.StartAsync(deadConfiguration: config => config.SubjectTransform = new()
+        {
+            Src = config.Subjects!.First().Replace(".worker", ".*", StringComparison.Ordinal),
+            Dest = "stored." + config.Name
+        });
+        await fixture.DeadAsync("worker");
+        await fixture.DeadAsync("other", subject: fixture.OtherDead);
+
+        foreach (var call in new Func<Task>[]
+        {
+            async () => await fixture.Manager.PeekAsync(fixture.Dead, cancellationToken: fixture.Token),
+            async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token),
+            async () => await fixture.Manager.PurgeAsync(fixture.Dead, cancellationToken: fixture.Token)
+        })
+        {
+            await Assert.That(call).Throws<InvalidOperationException>().WithMessageContaining("can store other subjects under");
+        }
+
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.DeadStream, cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(2L);
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments("dead.a,dead.b", null, null, false)]
+    [Arguments("dead.a,dead.b", "dead.a", "stored", false)]
+    [Arguments("dead.a", "dead.*", "stored", false)]
+    [Arguments("dead.a", null, "stored", false)]
+    [Arguments("dead.a,events.*", "dead.*", "stored", false)]
+    [Arguments("dead.a,dead.b", "dead.*", "stored", true)]
+    [Arguments("dead.a,dead.b", null, "stored", true)]
+    [Arguments("dead.*", "dead.*", "stored", true)]
+    [Arguments("dead.>", "dead.a", "stored", false)]
+    // The stored subject is also published directly.
+    [Arguments("dead.a,stored", "dead.a", "stored", true)]
+    // The transform leaves dead.a alone but can rewrite another subject to it.
+    [Arguments("dead.a,old.*", "old.*", "dead.a", true)]
+    [Arguments("dead.a,old.*", "old.*", "dead.$1", true)]
+    [Arguments("dead.a,old.*", "old.*", "{{wildcard(1)}}.a", true)]
+    [Arguments("dead.a,old.*", "old.*", "archive.$1", false)]
+    public async Task Shared_stored_subject_is_detected(string subjects, string? source, string? destination, bool shared)
+    {
+        var config = new StreamConfig("dead", subjects.Split(','))
+        {
+            SubjectTransform = destination is null ? null : new()
+            {
+                Src = source,
+                Dest = destination
+            }
+        };
+        var stored = NatsConsumerWorker.GetStoredSubject("dead.a", config.SubjectTransform)!;
+
+        await Assert.That(NatsConsumerWorker.SharesStoredSubject("dead.a", stored, config)).IsEqualTo(shared);
+    }
+
+    [Test]
     public async Task Dead_letter_subject_that_cannot_be_located_is_reported()
     {
         await using var template = await Fixture.StartAsync(deadConfiguration: config => config.SubjectTransform = new()

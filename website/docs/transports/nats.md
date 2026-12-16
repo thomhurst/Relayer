@@ -159,7 +159,7 @@ To serve these operations over HTTP, pass the transport name to [`MapRelayerDead
 
 ### Where a redriven message goes
 
-Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject.
+Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so a redrive can send a message to any subject that the transport's connection may publish to. Limit who can publish to your dead-letter subjects.
 
 Copies from earlier Relayer versions do not have this header. Redrive then uses the consumer's filter if it is one literal subject, such as `orders.placed`. With a wildcard, several filters or no filter, the call fails and the message stays in place. The same applies if a stream transform rewrites the dead-letter subject. Use the filter argument to leave these messages out.
 
@@ -184,6 +184,8 @@ Purge permanently deletes at most `maxMessages` of the oldest messages of the su
 A stream with `DenyDelete` rejects redrive, and a stream with `DenyPurge` rejects purge. A `Sealed` stream rejects both. Relayer checks this before it changes anything and names the setting.
 
 A dead-letter subject that a stream transform rewrites works when the destination is literal. With a template destination, such as `archive.>`, Relayer cannot tell which messages belong to the subject, and the call fails.
+
+The call also fails if the transform can store another subject of the stream under the same stored subject. For example, a transform from `dead.*` to `archive.dead` merges `dead.orders` and `dead.billing`, so purging one would delete the messages of the other. Nothing is read or changed. Store each dead-letter subject under its own subject.
 
 ### Permissions
 

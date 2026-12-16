@@ -122,55 +122,79 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     internal static string? GetStoredSubject(string subject, SubjectTransform? transform)
     {
         if (transform?.Dest is not { Length: > 0 } destination ||
-            (transform.Src is { Length: > 0 } source && !MatchesSubjectFilter(subject, source)))
+            (transform.Src is { Length: > 0 } source && !SubjectsOverlap(subject, source)))
         {
             return subject;
         }
 
         // Leave wildcard substitution and mapping functions to JetStream.
-        return destination.Split('.').Any(static token =>
-            token == ">" ||
+        return destination.Split('.').Any(IsTemplate) ? null : destination;
+    }
+
+    // True when the stream can store another subject under the stored subject of this one.
+    internal static bool SharesStoredSubject(string subject, string storedSubject, StreamConfig config)
+    {
+        if (config.SubjectTransform is not { Dest: { Length: > 0 } destination } transform || config.Subjects is not { } captured)
+        {
+            return false;
+        }
+
+        var source = transform.Src is { Length: > 0 } pattern ? pattern : ">";
+
+        // The stored subject can also be published directly when the transform does not apply to it.
+        if (storedSubject != subject && !SubjectsOverlap(storedSubject, source) && captured.Any(item => SubjectsOverlap(storedSubject, item)))
+        {
+            return true;
+        }
+
+        // A mapping function can produce several tokens, so it is treated as matching the rest of the subject.
+        var produced = string.Join('.', destination.Split('.').Select(static token =>
+            !IsTemplate(token) ? token : token.StartsWith('$') ? "*" : ">"));
+
+        return source != subject && SubjectsOverlap(storedSubject, produced) &&
+            captured.Any(item => item != subject && SubjectsOverlap(item, source));
+    }
+
+    private static bool IsTemplate(string token)
+    {
+        return token == ">" ||
             (token.StartsWith("{{", StringComparison.Ordinal) && token.EndsWith("}}", StringComparison.Ordinal)) ||
-            (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _)))
-            ? null : destination;
+            (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _));
     }
 
     private static bool MatchesConsumerFilter(ConsumerConfig config, string subject)
     {
         if (config.FilterSubject is { Length: > 0 } filter)
         {
-            return MatchesSubjectFilter(subject, filter);
+            return SubjectsOverlap(subject, filter);
         }
 
-        return config.FilterSubjects is not { Count: > 0 } filters || filters.Any(pattern => MatchesSubjectFilter(subject, pattern));
+        return config.FilterSubjects is not { Count: > 0 } filters || filters.Any(pattern => SubjectsOverlap(subject, pattern));
     }
 
-    private static bool MatchesSubjectFilter(string subject, string filter)
+    // Each side can be a literal subject or a pattern.
+    private static bool SubjectsOverlap(string first, string second)
     {
-        var subjectTokens = subject.Split('.');
-        var filterTokens = filter.Split('.');
+        var firstTokens = first.Split('.');
+        var secondTokens = second.Split('.');
 
-        for (var i = 0; i < filterTokens.Length; i++)
+        for (var i = 0; i < Math.Min(firstTokens.Length, secondTokens.Length); i++)
         {
-            if (i == subjectTokens.Length)
-            {
-                return false;
-            }
+            var firstToken = firstTokens[i];
+            var secondToken = secondTokens[i];
 
-            var filterToken = filterTokens[i];
-
-            if (filterToken == ">")
+            if (firstToken == ">" || secondToken == ">")
             {
                 return true;
             }
 
-            if (filterToken != "*" && filterToken != subjectTokens[i])
+            if (firstToken != "*" && secondToken != "*" && firstToken != secondToken)
             {
                 return false;
             }
         }
 
-        return filterTokens.Length == subjectTokens.Length;
+        return firstTokens.Length == secondTokens.Length;
     }
 
     private async Task RunAsync(INatsJSConsumer consumer, int loop, CancellationToken pull, CancellationToken processing)
