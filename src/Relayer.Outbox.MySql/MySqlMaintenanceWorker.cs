@@ -1,3 +1,4 @@
+using System.Data;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -17,13 +18,14 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
 
     private readonly MySqlDataSource _dataSource;
     private readonly MySqlMaintenanceOptions _options;
+    private readonly MySqlOutboxOptions _settings;
     private readonly MySqlOutboxStore _store;
     private readonly MySqlDirectDispatcher _dispatcher;
     private readonly ILogger<MySqlMaintenanceWorker> _logger;
     private readonly RelayerInstrumentation? _instrumentation;
     private readonly Guid _owner = Guid.NewGuid();
     private readonly string _leases, _table, _dead, _inbox;
-    private readonly string _acquire, _renew, _read, _highWater, _deleteDead, _deleteInbox, _depth;
+    private readonly string _acquire, _renew, _read, _highWater, _deleteDead, _deleteInbox, _deleteSent, _depth;
     private readonly string _sweeperResource, _cleanupResource;
     private readonly OutboxRecord[] _rows;
     private readonly List<BufferedOutboxMessage> _buffers = [];
@@ -35,15 +37,15 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
         IEnumerable<ITransport> transports, ILogger<MySqlMaintenanceWorker> logger,
         ILogger<MySqlDirectDispatcher>? dispatchLogger = null, RelayerInstrumentation? instrumentation = null, TimeProvider? idleTimeProvider = null, string? storeName = null,
         IHostApplicationLifetime? hostLifetime = null)
-        : base(2, options.BatchSize, options.CleanupBatchLimit,
-            (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0),
+        : base(3, options.BatchSize, options.CleanupBatchLimit,
+            (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0) | (options.RetainSentMessages ? 4 : 0),
             options.SweepInterval, options.CleanupInterval, options.LeaseDuration, idleTimeProvider,
             storeName is null ? null : instrumentation?.TrackOutboxDepth("mysql", storeName), hostLifetime)
     {
         _dataSource = dataSource;
         var target = MySqlDirectDispatcher.ValidateDataSource(dataSource);
         _options = options;
-        var settings = options.Validate();
+        var settings = _settings = options.Validate();
         _store = new(dataSource, settings, Micros(options.ClaimDuration));
         _dispatcher = new(dataSource, settings, new()
         {
@@ -65,6 +67,7 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
         _renew = $"UPDATE {_leases} SET expires_at=TIMESTAMPADD(MICROSECOND,@duration,UTC_TIMESTAMP(6)) WHERE name=@name AND owner=@owner";
         _deleteDead = DeleteSql(_dead, "failed_at");
         _deleteInbox = DeleteSql(_inbox, "processed_at");
+        _deleteSent = DeleteSql(MySqlOutboxSchema.SentTable(settings), "sent_at");
         _depth = $"SELECT (SELECT COUNT(*) FROM {_dead}), (SELECT COUNT(*) FROM {_table} WHERE status='parked')";
         _acquire = $"""
             INSERT INTO {_leases} (name,owner,expires_at) VALUES (@name,@owner,TIMESTAMPADD(MICROSECOND,@duration,UTC_TIMESTAMP(6)))
@@ -82,6 +85,12 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
                 AND (claim_expires_at IS NULL OR claim_expires_at <= UTC_TIMESTAMP(6))
                 AND (@after IS NULL OR id > @after) AND id <= @through ORDER BY id LIMIT @limit
             """;
+    }
+
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await MySqlSentHistory.ValidateWorkerAsync(_dataSource, _settings, cancellationToken).ConfigureAwait(false);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     protected override ValueTask<int> RecoverAsync(CancellationToken cancellationToken)
@@ -266,14 +275,24 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
         return table switch
         {
             0 => await DeleteAsync(_deleteDead, _options.DeadRetention.GetValueOrDefault(), connection, cancellationToken).ConfigureAwait(false),
-            _ => await DeleteAsync(_deleteInbox, _options.InboxRetention.GetValueOrDefault(), connection, cancellationToken).ConfigureAwait(false),
+            1 => await DeleteAsync(_deleteInbox, _options.InboxRetention.GetValueOrDefault(), connection, cancellationToken).ConfigureAwait(false),
+            _ => await DeleteSentAsync(connection, cancellationToken).ConfigureAwait(false),
         };
     }
 
-    private async ValueTask<int> DeleteAsync(string sql, TimeSpan retention, MySqlConnection connection,
-        CancellationToken cancellationToken)
+    private async ValueTask<int> DeleteSentAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
-        await using var command = new MySqlCommand(sql, connection);
+        // Gap locks could block or deadlock a worker that records a new send, and its messages would then be sent again.
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        var count = await DeleteAsync(_deleteSent, _options.SentRetention, connection, cancellationToken, transaction).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return count;
+    }
+
+    private async ValueTask<int> DeleteAsync(string sql, TimeSpan retention, MySqlConnection connection,
+        CancellationToken cancellationToken, MySqlTransaction? transaction = null)
+    {
+        await using var command = new MySqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("@limit", _options.BatchSize);
         command.Parameters.AddWithValue("age", Micros(retention));
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

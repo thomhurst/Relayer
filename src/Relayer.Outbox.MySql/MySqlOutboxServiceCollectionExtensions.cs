@@ -16,7 +16,8 @@ public static partial class MySqlOutboxServiceCollectionExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(dataSource);
         MySqlOutboxStore.ValidateDataSource(dataSource);
-        var snapshot = new MySqlOutboxOptions { MaxDispatchAttempts = (options ?? new()).MaxDispatchAttempts, TablePrefix = (options ?? new()).TablePrefix };
+        options ??= new();
+        var snapshot = new MySqlOutboxOptions { MaxDispatchAttempts = options.MaxDispatchAttempts, TablePrefix = options.TablePrefix, RetainSentMessages = options.RetainSentMessages };
         _ = MySqlOutboxSchema.Table(snapshot);
 
         foreach (var descriptor in services)

@@ -982,7 +982,7 @@ setting. Otherwise the lookup reads the outbox, then the dead table, and holds a
 while it reads the outbox again. No move can then hide the message between reads. The range lock is not on the outbox,
 because it would also cover the next row, which an ordered worker can lock for a whole native send. Workers lock their
 lease for that time too, so this path reads lane details uncommitted and skips uncommitted inbox receipts. Only a lookup
-of the message being sent waits for the send. MySQL keeps no sent history.
+of the message being sent waits for the send.
 
 **SQL Server sent history (#2263).** The options, the stored columns and the cleanup match PostgreSQL. Completion uses
 SQL Server's `DELETE ... OUTPUT deleted.id, deleted.destination INTO`, so one statement deletes the row and records it, and
@@ -992,9 +992,21 @@ reused, after its send. The message would then be sent again without end. The hi
 index on the ID and one record per completed send, and lookup reports the latest. A resend after a crash still has one
 record, because an uncompleted send records nothing. `OUTPUT INTO` also rejects a target with enabled triggers, foreign
 keys or check constraints. Workers run an empty completion at startup, so such a target or a missing permission fails
-before the first send. Registration rejects workers for the same tables that disagree on the option. MySQL has no
-equivalent statement and needs its own design.
+before the first send. Registration rejects workers for the same tables that disagree on the option.
 See [sent-message history](../website/docs/reference/sqlserver-store.md#sent-message-history).
+
+**MySQL sent history (#2280).** The options, the stored columns and the cleanup match the other stores. MySQL cannot
+delete a row and record it in one statement, so completion runs `INSERT ... SELECT ... FOR UPDATE` and then `DELETE` in
+one `READ COMMITTED` transaction. The insert checks the claim and locks the row. The delete checks only `ROW_COUNT()`, so
+a claim that expires between the statements cannot leave a record beside a live row. Ordered dispatch uses the
+transaction that it already has. Direct dispatch and recovery use one transaction per completed batch: a transaction per
+message would need one durable commit each. The cost is that a failed completion resends the whole batch, which
+at-least-once delivery allows. The message ID is the primary key, and `ON DUPLICATE KEY UPDATE` keeps the latest send of a
+reused ID, as on PostgreSQL, so a reused ID cannot fail a completion after its send. Cleanup deletes history at
+`READ COMMITTED`, because the gap locks of MySQL's default isolation level block workers that record new sends. Disabled
+workers keep their completion SQL and commit each message separately. Workers run the insert without rows at startup, so
+a missing table or permission, or statement-based binary logging, fails before the first send.
+See [sent-message history](../website/docs/reference/mysql-store.md#sent-message-history).
 
 **Consequences.** Recovery remains at-least-once; crashes between native acceptance and completion replay the
 stored identity. A lease-row connection failure cannot retract an in-flight native request. Large backlogs drain

@@ -15,6 +15,7 @@ internal sealed class MySqlOrderedLane : IDisposable
     private readonly MySqlStoreParameters _complete;
     private readonly MySqlStoreParameters _fail;
     private readonly MySqlStoreParameters _retry;
+    private readonly bool _retainSent;
 
     internal MySqlOrderedLane(MySqlDataSource source, MySqlOutboxOptions options, TimeSpan duration, int maxAttempts)
     {
@@ -39,7 +40,8 @@ internal sealed class MySqlOrderedLane : IDisposable
         const string Fenced = "id = @id AND claim_token = @token AND claim_expires_at > UTC_TIMESTAMP(6)";
         _claim = new($"UPDATE {table} SET claim_token = @token, claim_expires_at = TIMESTAMPADD(MICROSECOND, @duration, UTC_TIMESTAMP(6)) WHERE id = @id AND status = 'pending' AND (deliver_at IS NULL OR deliver_at <= UTC_TIMESTAMP(6)) AND (claim_expires_at IS NULL OR claim_expires_at <= UTC_TIMESTAMP(6))");
         _claim.Command.Parameters.AddWithValue("duration", (long)Math.Ceiling(duration.TotalMicroseconds));
-        _complete = new($"DELETE FROM {table} WHERE {Fenced}");
+        _retainSent = options.RetainSentMessages;
+        _complete = new(MySqlSentHistory.Complete(options, Fenced) + (_retainSent ? "; SELECT ROW_COUNT();" : ""));
         _retry = new(MySqlRetrySql.Update(table, Fenced, "UTC_TIMESTAMP(6)"));
         _fail = new($"""
             UPDATE {table} SET status = IF(attempts + 1 >= @maximum, 'parked', 'pending'), attempts = attempts + 1, last_error = @error, claim_token = NULL, claim_expires_at = NULL WHERE {Fenced};
@@ -110,7 +112,7 @@ internal sealed class MySqlOrderedLane : IDisposable
     internal ValueTask<bool> CompleteAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
         CancellationToken cancellationToken)
     {
-        return MutateAsync(connection, transaction, _complete, claim, null, cancellationToken);
+        return MutateAsync(connection, transaction, _complete, claim, null, cancellationToken, returnsCount: _retainSent);
     }
 
     internal ValueTask<bool> FailAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
@@ -139,7 +141,7 @@ internal sealed class MySqlOrderedLane : IDisposable
 
         try
         {
-            // The dead copy adds to the native total, so a failure returns the count of its fenced update.
+            // The dead copy and the sent record add to the native total, so those mutations return the count for the outbox row.
             return returnsCount
                 ? (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1
                 : await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;

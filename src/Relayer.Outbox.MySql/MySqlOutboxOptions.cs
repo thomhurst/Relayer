@@ -21,6 +21,12 @@ public sealed class MySqlOutboxOptions
         get; init;
     }
 
+    /// <summary>Retain sent IDs, destinations and completion times. Disabled by default; enable on every dispatcher and maintenance worker for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Prefix for table names. Each endpoint can use a separate prefix in the same database.</summary>
     public string TablePrefix
     {

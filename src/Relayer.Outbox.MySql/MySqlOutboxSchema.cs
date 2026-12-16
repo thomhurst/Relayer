@@ -52,6 +52,10 @@ public static class MySqlOutboxSchema
                 PRIMARY KEY (consumer, message_id),
                 INDEX processed_idx (processed_at)
             ) ENGINE=InnoDB;
+            CREATE TABLE IF NOT EXISTS {SentTable(options ?? new())} (
+                id BINARY(16) PRIMARY KEY, destination LONGTEXT NOT NULL, sent_at DATETIME(6) NOT NULL,
+                INDEX sent_idx (sent_at)
+            ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
             """;
     }
 
@@ -87,6 +91,11 @@ public static class MySqlOutboxSchema
     internal static string InboxTable(MySqlOutboxOptions options)
     {
         return Identifier(options, "inbox");
+    }
+
+    internal static string SentTable(MySqlOutboxOptions options)
+    {
+        return Identifier(options, "sent");
     }
 
     internal static string Table(MySqlOutboxOptions options)

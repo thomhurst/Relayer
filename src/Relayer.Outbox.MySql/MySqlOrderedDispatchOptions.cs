@@ -33,6 +33,12 @@ public sealed class MySqlOrderedDispatchOptions
         get; init;
     } = 10;
 
+    /// <summary>Retain sent IDs, destinations and completion times. Must match every other dispatcher and maintenance worker for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Maximum sequential sends in one bounded lane transaction.</summary>
     public int BatchSize
     {
@@ -64,7 +70,7 @@ public sealed class MySqlOrderedDispatchOptions
             throw new ArgumentOutOfRangeException(nameof(PollInterval), "PollInterval must be at least 1 ms and less than LeaseDuration / 3.");
         }
 
-        var store = new MySqlOutboxOptions { TablePrefix = TablePrefix, Lanes = Lanes };
+        var store = new MySqlOutboxOptions { TablePrefix = TablePrefix, Lanes = Lanes, RetainSentMessages = RetainSentMessages };
         _ = MySqlOutboxSchema.CreateScript(store);
         return store;
     }

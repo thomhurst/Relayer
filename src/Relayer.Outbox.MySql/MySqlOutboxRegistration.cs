@@ -99,6 +99,7 @@ public static class MySqlOutboxRegistration
                 TablePrefix = configuration?[nameof(defaults.TablePrefix)] ?? defaults.TablePrefix,
                 DispatchStoreName = configuration?[nameof(defaults.DispatchStoreName)] ?? defaults.DispatchStoreName,
                 MaxDispatchAttempts = configuration?.Read<int>(nameof(defaults.MaxDispatchAttempts)) ?? defaults.MaxDispatchAttempts,
+                RetainSentMessages = configuration?.Read<bool>(nameof(defaults.RetainSentMessages)) ?? defaults.RetainSentMessages,
                 Lanes = configuration?.Read<int>(nameof(defaults.Lanes)) ?? defaults.Lanes
             };
         }

@@ -196,7 +196,6 @@ public class MessageLookupTests
     }
 
     [Test]
-    [Arguments("mysql", "--sent-history", null, "--sent-history is not supported with --provider mysql.")]
     [Arguments("mysql", "--schema", "app", "--schema is not supported with --provider mysql.")]
     [Arguments("oracle", "--prefix", "app_", "Unknown provider: oracle. Supported --provider values: postgres, sqlserver, mysql.")]
     public async Task Lookup_command_rejects_unsupported_choices(string provider, string option, string? value, string expected)

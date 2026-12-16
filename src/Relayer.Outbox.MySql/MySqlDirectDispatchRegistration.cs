@@ -42,8 +42,9 @@ public static partial class MySqlOutboxServiceCollectionExtensions
         OutboxClaimDuration.Validate(dispatchOptions.ClaimDuration, nameof(dispatchOptions.ClaimDuration),
             requireMicrosecondPrecision: true);
         storeOptions ??= new();
-        var snapshot = new MySqlOutboxOptions { MaxDispatchAttempts = storeOptions.MaxDispatchAttempts, TablePrefix = storeOptions.TablePrefix, Lanes = storeOptions.Lanes };
+        var snapshot = new MySqlOutboxOptions { MaxDispatchAttempts = storeOptions.MaxDispatchAttempts, TablePrefix = storeOptions.TablePrefix, Lanes = storeOptions.Lanes, RetainSentMessages = storeOptions.RetainSentMessages };
         _ = MySqlOutboxSchema.CreateScript(snapshot);
+        MySqlSentHistory.Register(services, dataSource, snapshot);
         services.AddRelayerMySqlOutboxStore(storeName, dataSource, snapshot);
         services.AddSingleton(new DispatchSettings(storeName, dispatchOptions));
         services.AddOptions<MySqlDirectDispatchOptions>();

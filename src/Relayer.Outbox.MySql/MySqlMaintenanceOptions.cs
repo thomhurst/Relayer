@@ -15,6 +15,12 @@ public sealed class MySqlMaintenanceOptions
         get; init;
     } = 10;
 
+    /// <summary>Retain sent IDs, destinations and completion times, and delete them after SentRetention. Must match every dispatcher for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Maximum rows scanned per recovery pass or deleted per retention statement.</summary>
     public int BatchSize
     {
@@ -69,6 +75,12 @@ public sealed class MySqlMaintenanceOptions
         get; init;
     } = TimeSpan.FromDays(7);
 
+    /// <summary>Sent metadata retention from sent_at. Must be positive; cleanup requires RetainSentMessages.</summary>
+    public TimeSpan SentRetention
+    {
+        get; init;
+    } = TimeSpan.FromDays(7);
+
     internal MySqlOutboxOptions Validate()
     {
         if (CleanupBatchLimit is < 1 or > 100)
@@ -94,6 +106,7 @@ public sealed class MySqlMaintenanceOptions
         ValidateDelay(SweepInterval, nameof(SweepInterval));
         OutboxClaimDuration.Validate(ClaimDuration, nameof(ClaimDuration));
         ValidateDelay(CleanupInterval, nameof(CleanupInterval));
+        ValidateDuration(SentRetention, nameof(SentRetention));
 
         if (DeadRetention is { } dead)
         {
@@ -107,7 +120,7 @@ public sealed class MySqlMaintenanceOptions
 
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxDispatchAttempts);
         ArgumentNullException.ThrowIfNull(TablePrefix);
-        var store = new MySqlOutboxOptions { TablePrefix = TablePrefix, MaxDispatchAttempts = MaxDispatchAttempts };
+        var store = new MySqlOutboxOptions { TablePrefix = TablePrefix, MaxDispatchAttempts = MaxDispatchAttempts, RetainSentMessages = RetainSentMessages };
         _ = MySqlOutboxSchema.CreateScript(store);
         return store;
     }
