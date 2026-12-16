@@ -409,6 +409,13 @@ public sealed class NatsDeadLetterTests
     [Arguments("dead.a,dead.b", null, "stored", true)]
     [Arguments("dead.*", "dead.*", "stored", true)]
     [Arguments("dead.>", "dead.a", "stored", false)]
+    // Wider patterns that have only dead.a in common.
+    [Arguments("dead.*", "*.a", "stored", false)]
+    [Arguments("dead.>", "*.a", "stored", false)]
+    [Arguments("*.a", "dead.>", "stored", false)]
+    [Arguments("dead.*,other.*", "*.a", "stored", true)]
+    [Arguments("dead.>", "*.*", "stored", true)]
+    [Arguments("dead.>", "*.>", "stored", true)]
     // The stored subject is also published directly.
     [Arguments("dead.a,stored", "dead.a", "stored", true)]
     // The transform leaves dead.a alone but can rewrite another subject to it.

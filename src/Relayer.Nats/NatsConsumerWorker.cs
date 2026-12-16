@@ -151,8 +151,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         var produced = string.Join('.', destination.Split('.').Select(static token =>
             !IsTemplate(token) ? token : token.StartsWith('$') ? "*" : ">"));
 
-        return source != subject && SubjectsOverlap(storedSubject, produced) &&
-            captured.Any(item => item != subject && SubjectsOverlap(item, source));
+        // Two patterns can both be wider than the subject and still have only the subject in common, such as orders.* and *.dead.
+        return SubjectsOverlap(storedSubject, produced) &&
+            captured.Any(item => IntersectSubjects(item, source) is { } common && common != subject);
     }
 
     private static bool IsTemplate(string token)
@@ -181,7 +182,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
 
         // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.
-        if (stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern[0] == '$')) == true)
+        if (stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern.StartsWith('$'))) == true)
         {
             return true;
         }
@@ -193,32 +194,45 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
 
         IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
-        return filters.Any(pattern => pattern[0] is not ('*' or '>') && SubjectsOverlap(subject, pattern));
+        return filters.Any(pattern => !pattern.StartsWith('*') && !pattern.StartsWith('>') && SubjectsOverlap(subject, pattern));
     }
 
-    // Each side can be a literal subject or a pattern.
     private static bool SubjectsOverlap(string first, string second)
+    {
+        return IntersectSubjects(first, second) is not null;
+    }
+
+    // The subject or pattern that matches exactly what both sides match, or null when they have nothing in common.
+    private static string? IntersectSubjects(string first, string second)
     {
         var firstTokens = first.Split('.');
         var secondTokens = second.Split('.');
+        var common = new List<string>(Math.Max(firstTokens.Length, secondTokens.Length));
 
         for (var i = 0; i < Math.Min(firstTokens.Length, secondTokens.Length); i++)
         {
             var firstToken = firstTokens[i];
             var secondToken = secondTokens[i];
 
-            if (firstToken == ">" || secondToken == ">")
+            if (firstToken == ">")
             {
-                return true;
+                return string.Join('.', common.Concat(secondTokens.Skip(i)));
+            }
+
+            if (secondToken == ">")
+            {
+                return string.Join('.', common.Concat(firstTokens.Skip(i)));
             }
 
             if (firstToken != "*" && secondToken != "*" && firstToken != secondToken)
             {
-                return false;
+                return null;
             }
+
+            common.Add(firstToken == "*" ? secondToken : firstToken);
         }
 
-        return firstTokens.Length == secondTokens.Length;
+        return firstTokens.Length == secondTokens.Length ? string.Join('.', common) : null;
     }
 
     private async Task RunAsync(INatsJSConsumer consumer, int loop, CancellationToken pull, CancellationToken processing)
