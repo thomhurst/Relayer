@@ -269,7 +269,7 @@ internal sealed class GooglePubSubDeadLetterManager : IDeadLetterManager
 #pragma warning disable CS0612, CS0618 // Discouraged for receiving, because it can miss messages. The pull above has already waited for them.
             request.ReturnImmediately = true;
 #pragma warning restore CS0612, CS0618
-            return await client.PullAsync(request, CancellationToken.None).ConfigureAwait(false);
+            return await client.PullAsync(request, s_pullLimit).ConfigureAwait(false);
         }
 
         // Returns false when the hold has ended. Pub/Sub can accept an extension that comes too late,

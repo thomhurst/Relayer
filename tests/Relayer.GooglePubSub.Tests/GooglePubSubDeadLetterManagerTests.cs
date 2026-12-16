@@ -112,6 +112,9 @@ public sealed class GooglePubSubDeadLetterManagerTests
 
         await Assert.That(async () => await Manager(provider).PeekAsync(DeadSubscription)).Throws<RpcException>();
         await Assert.That(async () => await Manager(provider).PurgeAsync(DeadSubscription)).Throws<RpcException>();
+        // The caller cannot cancel a pull, so each one needs its own limit.
+        await Assert.That(subscriber.PullLimits).Count().IsEqualTo(6);
+        await Assert.That(subscriber.PullLimits).All(static limit => limit == TimeSpan.FromSeconds(3));
     }
 
     [Test]
@@ -335,6 +338,11 @@ public sealed class GooglePubSubDeadLetterManagerTests
             get;
         } = new();
 
+        internal ConcurrentQueue<TimeSpan?> PullLimits
+        {
+            get;
+        } = new();
+
         internal Action? OnPull
         {
             get; init;
@@ -361,6 +369,7 @@ public sealed class GooglePubSubDeadLetterManagerTests
             var immediate = request.ReturnImmediately;
 #pragma warning restore CS0612, CS0618
             Calls.Enqueue($"pull {(immediate ? "now " : "")}{request.MaxMessages}");
+            PullLimits.Enqueue(callSettings?.Expiration?.Timeout);
             OnPull?.Invoke();
 
             if (_ids.TryDequeue(out var id))
