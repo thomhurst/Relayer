@@ -618,7 +618,9 @@ on the database:
   Database.
 - **Snapshot isolation not allowed:** it takes brief shared locks. If an ordered worker is sending the requested message,
   the lookup waits for that send, up to the connection string's `Command Timeout`. Sends of other messages do not delay it. Lane
-  details can include a lease that its worker has not committed yet.
+  details can include a lease that its worker has not committed yet. If the message moves at the same moment, SQL Server
+  can cancel the lookup to end a deadlock with the worker (error 1205). The worker continues, and the lookup runs again,
+  up to four attempts in total. If the last attempt also deadlocks, `FindAsync` throws the `SqlException`.
 
 The database principal needs `SELECT` on the outbox, dead, `ordered_leases` and inbox tables, and on `outbox_sent` when
 you request sent history. Calls inside an ambient
