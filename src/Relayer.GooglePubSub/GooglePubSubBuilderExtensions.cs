@@ -31,6 +31,12 @@ public static class GooglePubSubBuilderExtensions
         });
         builder.Services.AddSingleton<ITransport>(provider => provider.GetRequiredKeyedService<GooglePubSubTransport>(name));
         builder.Services.AddKeyedSingleton<IGooglePubSubClients>(name, (provider, _) => provider.GetRequiredKeyedService<GooglePubSubTransport>(name));
+        builder.Services.AddKeyedSingleton<IDeadLetterManager>(name, (provider, _) =>
+        {
+            var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
+            return new GooglePubSubDeadLetterManager(provider.GetRequiredKeyedService<GooglePubSubTransport>(name), definition.Consumers,
+                provider.GetService<TimeProvider>());
+        });
         builder.Services.AddSingleton<IHostedService>(provider => new GooglePubSubHostedService(provider, name));
         return builder;
     }
@@ -137,6 +143,12 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
         }
     }
 
+    // Pub/Sub rejects a publish that contains one of its own attributes.
+    internal static bool IsServiceAttribute(string name)
+    {
+        return name.StartsWith("goog", StringComparison.Ordinal);
+    }
+
     private static OutgoingMessage Copy(MessageContext context)
     {
         return Copy(context.GooglePubSub().Message);
@@ -148,7 +160,7 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
 
         foreach (var header in message.Attributes)
         {
-            if (!header.Key.StartsWith("goog", StringComparison.Ordinal) && !GooglePubSubFailureHeaders.IsHistory(header.Key))
+            if (!IsServiceAttribute(header.Key) && !GooglePubSubFailureHeaders.IsHistory(header.Key))
             {
                 count++;
             }
@@ -159,7 +171,7 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
 
         foreach (var header in message.Attributes)
         {
-            if (!header.Key.StartsWith("goog", StringComparison.Ordinal) && !GooglePubSubFailureHeaders.IsHistory(header.Key))
+            if (!IsServiceAttribute(header.Key) && !GooglePubSubFailureHeaders.IsHistory(header.Key))
             {
                 headers[index++] = new(header.Key, new(header.Value));
             }

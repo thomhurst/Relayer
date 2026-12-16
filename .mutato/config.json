@@ -53,6 +53,7 @@
     "GooglePubSubAllocationTests",
     "GooglePubSubCircuitTests",
     "GooglePubSubConformanceTests",
+    "GooglePubSubDeadLetterTests",
     "GooglePubSubHealthTests",
     "GooglePubSubRequestResponseTests",
     "GooglePubSubSendDurationTests",

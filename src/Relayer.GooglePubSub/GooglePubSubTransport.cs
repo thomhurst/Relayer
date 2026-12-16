@@ -178,6 +178,11 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
         return GetSubscription(source).Topic;
     }
 
+    internal IEnumerable<KeyValuePair<string, Subscription>> SubscriptionsOn(string topic)
+    {
+        return _subscriptions.Where(item => item.Value.Topic == topic);
+    }
+
     private Subscription GetSubscription(string source)
     {
         return _subscriptions.TryGetValue(source, out var subscription) ? subscription

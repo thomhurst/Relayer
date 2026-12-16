@@ -135,6 +135,90 @@ Relayer emits `gcp_pubsub` process/send spans and an `ack` settlement span when 
 
 Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The native subscriber stops, so messages stay in the subscription instead of going to the dead-letter topic, and one message tests recovery after the break. Each returned message uses one delivery attempt of a native `DeadLetterPolicy`, so Pub/Sub can still forward a message during a long outage. See [consumer circuit breaking](../guides/failure-handling.md#google-pubsub) for configuration and recovery.
 
+## Inspect and redrive dead letters
+
+Each named Pub/Sub transport registers a keyed `IDeadLetterManager`. Use it to list the dead-letter subscriptions of the configured consumers, look at their messages, send messages back for another try, or delete them.
+
+Pub/Sub can read a topic only through a subscription, and a subscription receives only the messages that are published after it exists. Declare one subscription on the dead-letter topic before the first failure:
+
+```csharp
+options.Subscriptions.Add(new Subscription
+{
+    SubscriptionName = SubscriptionName.FromProjectSubscription("my-project", "orders-dead"),
+    TopicAsTopicName = deadLetter,
+    AckDeadlineSeconds = 60,
+    ExpirationPolicy = new ExpirationPolicy(), // Keep the subscription when nobody uses it for 31 days.
+});
+```
+
+Then resolve the manager with the transport name:
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+
+var deadLetters = "projects/my-project/subscriptions/orders-dead";
+var manager = host.Services.GetRequiredKeyedService<IDeadLetterManager>("events");
+var sources = manager.List();
+var page = await manager.PeekAsync(deadLetters, maxMessages: 20, cancellationToken: token);
+
+var redriven = await manager.RedriveAsync(deadLetters,
+    message => message.MessageId == selectedMessageId,
+    maxMessages: 20, cancellationToken: token);
+var removed = await manager.PurgeAsync(deadLetters, maxMessages: 20, cancellationToken: token);
+```
+
+The source ID is the full name of the dead-letter subscription. The limit is 1 to 100 messages, and 20 by default. `MessageId` is the ID that Pub/Sub gave to the dead copy. `Features.GetRequired<PubsubMessage>()` exposes the native message, with the CloudEvents attributes of the original message and the [failure headers](../guides/failure-handling.md).
+
+To serve these operations over HTTP, pass the transport name to [`MapRelayerDeadLetters`](service-bus.md#optional-http-management).
+
+### Requirements
+
+`List` omits a dead-letter topic that has no declared subscription. Resolving the manager fails when Relayer cannot manage a dead-letter topic correctly:
+
+- Several declared subscriptions are on the same dead-letter topic. Each one holds its own copy of every message.
+- The dead-letter subscription sets `EnableMessageOrdering`. When Pub/Sub delivers a message again, it also delivers [every later message with the same ordering key again, even acknowledged ones](https://docs.cloud.google.com/pubsub/docs/ordering). A redriven message would then stay in the subscription. Redrive keeps ordering keys without this setting.
+- Consumers of different source topics share the dead-letter topic, so Relayer cannot tell where to redrive a message.
+- A consumer uses its source topic as its dead-letter topic.
+
+Also leave these two settings unset on the dead-letter subscription:
+
+- `RetryPolicy`: Pub/Sub delays every returned message by the backoff, so a peek hides the messages for that time.
+- `DeadLetterPolicy`: every peek counts as a delivery attempt, and Pub/Sub forwards the message after `MaxDeliveryAttempts`.
+
+The credentials of your API clients need these IAM permissions:
+
+| Permission | On | Used by |
+| --- | --- | --- |
+| `pubsub.subscriptions.consume` | Dead-letter subscription | Peek, redrive and purge |
+| `pubsub.topics.publish` | Source topic | Redrive |
+
+The predefined roles `roles/pubsub.subscriber` and `roles/pubsub.publisher` contain them.
+
+### Peek hides and returns messages
+
+Peek pulls the messages, and sets their acknowledgement deadline to zero before it returns, also after an error or a cancellation. This has visible effects:
+
+- Other subscribers cannot receive the messages during the peek. If the process stops or Pub/Sub cannot be reached, the messages return within 60 seconds. If the answer to a pull is lost, its messages return after the subscription's own acknowledgement deadline.
+- There is no position to continue from. `NextCursor` is always null, and a cursor that you pass in is rejected. To see more messages, raise `maxMessages`.
+- One pull can return fewer messages than are stored. Relayer pulls until it has `maxMessages` messages, a pull finds none within three seconds, or 30 seconds have passed. A call that finds fewer messages than you ask for therefore takes about three seconds, and a cancellation takes effect after the current pull.
+
+### Redrive and purge
+
+Redrive pulls one batch of at most `maxMessages` messages and passes each one to the filter once. It publishes each selected message to the topic of the consumer's subscription. Only after Pub/Sub accepts the new message does it acknowledge the dead copy. The new message keeps the body, the attributes and the ordering key, except attributes that start with `goog`, which Pub/Sub rejects. Messages that the filter does not select become available again.
+
+:::warning
+
+Every subscription on the source topic receives a redriven message, not only the one whose consumer failed. Make the handlers of all these subscriptions idempotent.
+
+:::
+
+A failed publish, an exception in the filter, or a cancellation ends the call with that exception. The current message and the remaining messages stay in the dead-letter subscription. Messages that were already redriven are not rolled back. Relayer extends the hold while the filter runs, but a single filter call must finish within 60 seconds.
+
+Redrive is at-least-once. If the acknowledgement fails after the publish, the message is in both places. Fix the cause of the failure first: a message that fails again goes back to the dead-letter topic.
+
+Purge permanently acknowledges at most `maxMessages` messages. To empty a subscription, use the native `Seek` with a time in the future.
+
 ## Health
 
 Reference `Relayer.GooglePubSub.HealthChecks` and register before host startup:
