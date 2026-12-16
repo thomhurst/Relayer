@@ -125,6 +125,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
+| [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) | RabbitMQ batch handlers collect copied deliveries | Accepted |
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
 
 ---
@@ -2671,6 +2672,25 @@ Extends D28 to NATS JetStream consumers (#2268).
 **Consequences.** `AckWait` must cover the wait and the handling of the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, leaves the whole batch to `AckWait`. A message that the server sends in the moment that a stop cancels an idle wait also returns after `AckWait`.
 
 **Alternatives rejected.** `BatchReceiveExecutor` would cap the batch at the endpoint's `MaxBatchSize`. For NATS that is the publish window of 64 and has no meaning for a fetch. Its remaining work, the choice between native and client-side batching, does not apply, because NATS always has a native fetch. Filling a batch from `ConsumeAsync` would add a timer and a buffer that the native fetch already has.
+
+## D117. RabbitMQ batch handlers collect copied deliveries
+
+Implements `IBatchHandler<TMessage>` for RabbitMQ queue consumers (#2269).
+
+**Context.** RabbitMQ.Client 7.3.0 delivers one message for each callback and has no batch receive. It reuses the body memory when the callback returns, and a dispatcher with a concurrency of one does not deliver the next message before then. The core's `BatchReceiveExecutor` collects single messages up to a size and a wait.
+
+**Decision.** Native callbacks copy each message into a queue and return. The core executor collects batches from that queue, and the core batch pipeline (D28) processes them.
+
+- **Body.** The callback copies the body into pooled storage, which the batch returns after it settles. Holding the callback instead would need one native dispatcher for each message of a batch, and parallel dispatchers do not keep the queue order. Single-message consumers keep reading the native memory.
+- **Concurrency.** `Concurrency` sets the number of batches that run at once. `ConsumerDispatchConcurrency` must stay 1, so that messages are collected in queue order. One worker collects at a time, so each batch holds consecutive messages.
+- **Prefetch.** Startup rejects a `PrefetchCount` below the batch size times `Concurrency`, because such batches could never fill. Zero, the native value for no limit, is accepted. Relayer does not raise the value itself, because it cannot tell the default from a chosen value.
+- **Acknowledgement.** Each message is acknowledged separately. With `multiple: true`, one acknowledgement would also cover earlier messages that failed or that another batch still holds.
+- **Recovery.** Delivery tags keep rising across recovery, and the client ignores settlement of tags from a lost channel. When the recovered subscription starts, messages up to the last received tag are dropped before a handler sees them, because the broker delivers them again.
+- **Failure outside the failure pipeline.** When a dead-letter copy or an acknowledgement fails, the messages that were not settled return to the queue after the same one-second backoff as a single message. The batch pipeline reports which ones were settled, because settling a message twice makes the broker close the channel.
+- **Stop.** Collection ends at once, running batches finish, and one `basic.nack` with `multiple: true` returns the rest. Every other message of the channel is settled by then. Closing the channel would return them too, but newer brokers count that toward a quorum queue's delivery limit (D112).
+- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+
+**Consequences.** A batch that was filling when the connection dropped can be smaller, because the dropped messages had taken up room in it. Single-message consumers keep their path and its cost.
 
 ## D118. Pub/Sub dead-letter management holds one bounded batch
 

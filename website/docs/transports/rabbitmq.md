@@ -178,8 +178,9 @@ services.AddRelayer(relayer =>
 });
 ```
 
-Use single-message handlers. `ChannelOptions` passes through unchanged; its native `ConsumerDispatchConcurrency`
-must match `Concurrency`. Startup rejects mismatches and batch handlers. Defaults are one callback and a
+An `IHandler<TMessage>` receives one message at a time. To process several messages in one call, use a
+[batch handler](#batch-handlers). `ChannelOptions` passes through unchanged; for single-message handlers, its native
+`ConsumerDispatchConcurrency` must match `Concurrency`, and startup rejects a mismatch. Defaults are one callback and a
 prefetch count of one. RabbitMQ.Client owns dispatch concurrency, prefetch backpressure, automatic connection
 and topology recovery, and native cancellation. `Exclusive` and `Arguments` pass to `BasicConsumeAsync`.
 Queue routing stays native.
@@ -235,6 +236,44 @@ A suspended consumer callback must return `Task`. D52 treats that task as native
 against the equivalent raw callback. The upstream [8.0 consumer API proposal](https://github.com/rabbitmq/rabbitmq-dotnet-client/issues/964) discusses a `ValueTask` boundary. `RabbitMqReceiveBenchmarks` compares native JSON receive/ack with the
 registered pipeline using `MemoryDiagnoser`. Both fixed and high-cardinality routing keys use equivalent native JSON/ack work. Warm pipeline, body binding and optional health
 tracking add no per-message objects of their own.
+
+### Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call, for example to write them to a database together:
+
+```csharp
+rabbit.Consume("audit", consumer =>
+{
+    consumer.Batch(50, TimeSpan.FromMilliseconds(200)); // Up to 50 messages, at most 200 ms after the first.
+    consumer.Options.PrefetchCount = 100;
+    consumer.Handler<AuditHandler>();
+});
+```
+
+RabbitMQ delivers one message at a time, so Relayer collects each batch in queue order. The wait starts with the first message of a batch. When it ends, the handler receives the messages that have arrived. With `TimeSpan.Zero`, the handler receives the messages that are ready.
+
+**Set `PrefetchCount` to at least the batch size times `Concurrency`.** The broker sends no more unacknowledged messages than that, so batches could never fill with a smaller value, and startup rejects it. A higher value lets the next batch arrive while the current one runs. Zero means no limit: the broker then sends the whole queue into the application's memory.
+
+`Concurrency` sets how many batches run at once. Leave `ConsumerDispatchConcurrency` at its default of 1, because native callbacks only collect the messages.
+
+Failures are handled per message. Items marked with `item.Fail(error)`, unreadable bodies and unknown message types are retried or copied to the dead-letter destination, and the other messages succeed. After every message has an outcome, Relayer acknowledges each one separately. If a dead-letter copy cannot be written, the messages that are not yet acknowledged return to the queue after one second, including those that the handler had already processed. Handlers must therefore tolerate repeats.
+
+When the connection drops, the broker delivers unacknowledged messages again after recovery. Relayer drops messages from the lost connection that no handler has received, so the next batch can be smaller than usual. A running batch finishes, and its messages are delivered again.
+
+When the host stops, running batches finish within the stop deadline. Messages that no handler has received return to the queue at once.
+
+RabbitMQ closes the channel when a message stays unacknowledged longer than the broker's [delivery acknowledgement timeout](https://www.rabbitmq.com/docs/consumers#acknowledgement-timeout), which is 30 minutes by default. Keep the wait plus the handling time well below it.
+
+Startup rejects combinations that batches do not support:
+
+- a `PrefetchCount` that is too small, or a `ConsumerDispatchConcurrency` other than 1
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+
+Each body is copied into pooled memory, because the native client reuses its own buffer when the callback returns. It is valid until the handler returns. Each batch has one `process` span, which contains one `ack` span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded.
 
 ### Consumer failure circuit
 
@@ -390,6 +429,10 @@ There is no retention option.
 `TransportPoolRetentionBenchmarks` measures warmed pool reuse at concurrency 1 and 256 and repeated
 512-operation bursts with `MemoryDiagnoser`. Measurements isolate pooling from broker I/O and do not
 establish whole-path throughput parity.
+
+### Batch handler overhead
+
+`RabbitMqBatchReceiveBenchmarks` compares a [batch handler](#batch-handlers) with the same batching written directly on RabbitMQ.Client. Both copy each body, open one scope for each batch, deserialize every message and acknowledge each one separately. Set `RELAYER_RABBITMQ_URI` to a disposable broker and run it with `--filter "*RabbitMqBatchReceiveBenchmarks*"`.
 
 ## Compare receive throughput
 
