@@ -159,9 +159,9 @@ To serve these operations over HTTP, pass the transport name to [`MapRelayerDead
 
 ### Where a redriven message goes
 
-Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so redrive accepts only a subject that a consumer of this dead-letter subject can receive. The subject must match the consumer's filter and one of the subjects of its stream. Otherwise the call fails and the message stays in place. A wildcard does not include subjects that start with `$`, such as the JetStream API.
+Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so redrive accepts only a subject that a consumer of this dead-letter subject can receive. The consumer's stream must capture the subject, and the consumer's filter must match it as the stream stores it. Otherwise the call fails and the message stays in place. A wildcard does not include subjects that start with `$`, such as the JetStream API.
 
-A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`.
+A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`. The call fails if a subject transform of the mirror, the source or the stream that captures the subject can rewrite it.
 
 Redrive reads the configuration of the consumers and their streams, so the connection needs permission for the JetStream stream and consumer info requests.
 
@@ -173,7 +173,7 @@ JetStream cannot publish to one consumer. A redriven message goes to every consu
 
 :::
 
-If the consumer's own stream has a subject transform, the consumer receives the rewritten subject, and redrive publishes to that one. When that stream does not capture it, the call fails and the message stays in place.
+If the consumer's own stream has a subject transform, the consumer receives the rewritten subject, and redrive publishes to that one. Publishing applies the transform again. The call fails and the message stays in place when the stream does not capture that subject, when the consumer's filter does not match the result, or when the transform's destination is a template such as `orders.processed.>`. Leave such messages out with the filter argument, and publish them again yourself to a subject that the stream captures.
 
 ### Redrive and purge
 
@@ -202,7 +202,9 @@ The connection needs permission to publish to these subjects, or to the equivale
 | `$JS.API.STREAM.MSG.GET.<dead-letter stream>` | Every operation |
 | `$JS.API.STREAM.MSG.DELETE.<dead-letter stream>` | Redrive |
 | `$JS.API.STREAM.PURGE.<dead-letter stream>` | Purge |
-| `$JS.API.CONSUMER.INFO.<stream>.<consumer>` | Redrive of copies without the subject header |
+| `$JS.API.STREAM.INFO.<consumer's stream>` | Redrive |
+| `$JS.API.CONSUMER.INFO.<stream>.<consumer>` | Redrive |
+| `$JS.API.STREAM.INFO.<origin stream>` | Redrive for a consumer on a mirror or a stream with sources |
 | The original subjects | Redrive |
 
 Grant the delete permission before you redrive. Without it, each redrive publishes the message again and the dead-letter copy stays.

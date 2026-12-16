@@ -251,6 +251,144 @@ public sealed class NatsDeadLetterTests
     }
 
     [Test]
+    // The consumer filters the stored subject, not the published one.
+    [Arguments("orders.>", "orders.>", "orders.processed.>", "orders.processed.*", "orders.processed.a", false)]
+    [Arguments("orders.*", "orders.*", "processed", "orders.*", "orders.a", false)]
+    [Arguments("orders.*", "orders.*", "processed", "processed", "orders.a", true)]
+    [Arguments("orders.*", "orders.*", "processed", "processed", "processed", false)]
+    [Arguments("orders.*", "orders.*", "orders.all", "orders.all", "orders.all", true)]
+    [Arguments("orders.*", null, "orders.all", "orders.all", "orders.all", true)]
+    [Arguments("orders.*", "orders.b", "orders.all", "orders.a", "orders.a", true)]
+    public async Task Redrive_destination_must_reach_the_consumer_after_the_stream_transform(string subjects, string? from, string to,
+        string filter, string subject, bool allowed)
+    {
+        var stream = new StreamConfig("orders", [subjects])
+        {
+            SubjectTransform = new()
+            {
+                Src = from,
+                Dest = to
+            }
+        };
+
+        await Assert.That(NatsConsumerWorker.CanReceive(new("worker")
+        {
+            FilterSubject = filter
+        }, stream, subject)).IsEqualTo(allowed);
+    }
+
+    [Test]
+    [Arguments(null, null, null, true)]
+    [Arguments("orders.a", null, null, true)]
+    [Arguments("orders.b", null, null, false)]
+    [Arguments(null, "orders.*", "orders.all", false)]
+    [Arguments(null, "orders.>", "orders.copy.>", false)]
+    [Arguments(null, "orders.*", "orders.a", true)]
+    // A source with transforms copies only the subjects that they match.
+    [Arguments(null, "orders.b", "orders.b", false)]
+    public async Task Redrive_destination_must_keep_its_subject_through_a_mirror_or_source(string? filter, string? from, string? to, bool allowed)
+    {
+        var origin = new StreamSource
+        {
+            Name = "origin",
+            FilterSubject = filter,
+            SubjectTransforms = to is null ? null : [new()
+            {
+                Src = from,
+                Dest = to
+            }]
+        };
+        var consumer = new ConsumerConfig("worker")
+        {
+            FilterSubject = "orders.>"
+        };
+
+        await Assert.That(NatsConsumerWorker.CanReceive(consumer, new()
+        {
+            Name = "copy",
+            Mirror = origin
+        }, "orders.a")).IsEqualTo(allowed);
+        await Assert.That(NatsConsumerWorker.CanReceive(consumer, new()
+        {
+            Name = "copy",
+            Sources = [origin]
+        }, "orders.a")).IsEqualTo(allowed);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Redrive_keeps_a_message_that_a_stream_transform_would_hide_from_its_consumer(bool mirrored)
+    {
+        StreamConfig? origin = null;
+        await using var fixture = await Fixture.StartAsync(".processed.*", streamConfiguration: config =>
+        {
+            var root = config.Subjects!.Single()[..^2];
+            var transformed = new StreamConfig(mirrored ? config.Name + "_origin" : config.Name!, [root + ".>"])
+            {
+                SubjectTransform = new()
+                {
+                    Src = root + ".>",
+                    Dest = root + ".processed.>"
+                }
+            };
+
+            if (mirrored)
+            {
+                origin = transformed;
+                config.Subjects = null;
+                config.Mirror = new()
+                {
+                    Name = transformed.Name!
+                };
+                return;
+            }
+
+            config.Subjects = transformed.Subjects;
+            config.SubjectTransform = transformed.SubjectTransform;
+        });
+
+        if (origin is not null)
+        {
+            await fixture.JetStream.CreateStreamAsync(origin, fixture.Token);
+        }
+
+        // The consumer received this subject after the transform. Publishing to it applies the transform again.
+        var sequence = await fixture.DeadAsync("kept", new()
+        {
+            [OriginalSubject] = fixture.Root + ".processed.created"
+        });
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining(mirrored ? "can rewrite that subject" : "no consumer");
+
+        await fixture.AssertDeadAsync(sequence);
+        var stream = await fixture.JetStream.GetStreamAsync(origin?.Name ?? fixture.Stream, cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Redrive_returns_a_message_of_a_mirror_through_its_origin()
+    {
+        await using var fixture = await Fixture.StartAsync(streamConfiguration: config =>
+        {
+            config.Subjects = null;
+            config.Mirror = new()
+            {
+                Name = config.Name + "_origin"
+            };
+        });
+        await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_origin", [fixture.Root + ".*"]), fixture.Token);
+        await fixture.DeadAsync("mirrored");
+
+        await Assert.That(await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token)).IsEqualTo(1);
+
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_origin", cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(1L);
+        await fixture.AssertDeadAsync();
+    }
+
+    [Test]
     public async Task Redrive_keeps_a_message_that_no_stream_acknowledges()
     {
         await using var fixture = await Fixture.StartAsync();
@@ -611,14 +749,15 @@ public sealed class NatsDeadLetterTests
         internal IDeadLetterManager Manager => _host!.Services.GetRequiredKeyedService<IDeadLetterManager>("events");
 
         internal static async Task<Fixture> StartAsync(string? filter = ".*", Control? control = null,
-            Action<StreamConfig>? deadConfiguration = null, Action<NatsTransportOptions>? configure = null)
+            Action<StreamConfig>? deadConfiguration = null, Action<NatsTransportOptions>? configure = null,
+            Action<StreamConfig>? streamConfiguration = null)
         {
             var broker = await NatsSessionBroker.Current;
             var fixture = new Fixture(broker.Options());
 
             try
             {
-                await fixture.StartAsync(broker.Options(), filter, control, deadConfiguration, configure);
+                await fixture.StartAsync(broker.Options(), filter, control, deadConfiguration, configure, streamConfiguration);
                 return fixture;
             }
             catch
@@ -629,9 +768,11 @@ public sealed class NatsDeadLetterTests
         }
 
         private async Task StartAsync(NatsOpts connection, string? filter, Control? control,
-            Action<StreamConfig>? deadConfiguration, Action<NatsTransportOptions>? configure)
+            Action<StreamConfig>? deadConfiguration, Action<NatsTransportOptions>? configure, Action<StreamConfig>? streamConfiguration)
         {
-            await JetStream.CreateStreamAsync(new(Stream, [Root + ".*"]), Token);
+            var events = new StreamConfig(Stream, [Root + ".*"]);
+            streamConfiguration?.Invoke(events);
+            await JetStream.CreateStreamAsync(events, Token);
             var dead = new StreamConfig(DeadStream, [Dead, OtherDead]);
             deadConfiguration?.Invoke(dead);
             await JetStream.CreateStreamAsync(dead, Token);

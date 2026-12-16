@@ -104,6 +104,7 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
 
             readers ??= await GetReadersAsync(context, source, cancellationToken).ConfigureAwait(false);
             var destination = FindOriginalSubject(readers, source, subject, message, headers);
+            await CheckOriginAsync(context, readers, source, message, destination, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             await PublishAsync(context, destination, message, headers, cancellationToken).ConfigureAwait(false);
             await DeleteAsync(stream, message, destination).ConfigureAwait(false);
@@ -184,24 +185,9 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
 
     private static async ValueTask<(INatsJSStream Stream, string Subject)> FindAsync(NatsJSContext context, string source, CancellationToken token)
     {
-        // JetStream does not let two streams of an account capture the same subject.
-        string? name = null;
-
-        await foreach (var candidate in context.ListStreamNamesAsync(source, token).ConfigureAwait(false))
-        {
-            name = candidate;
-            break;
-        }
-
-        // The native listing can end without an error when it is cancelled.
-        token.ThrowIfCancellationRequested();
-
-        if (name is null)
-        {
-            throw new InvalidOperationException($"No JetStream stream captures NATS dead-letter subject '{source}'. Add the subject to a stream.");
-        }
-
-        var stream = await context.GetStreamAsync(name, cancellationToken: token).ConfigureAwait(false);
+        var stream = await FindStreamAsync(context, source, token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"No JetStream stream captures NATS dead-letter subject '{source}'. Add the subject to a stream.");
+        var name = stream.Info.Config.Name;
         var transform = stream.Info.Config.SubjectTransform;
         var subject = NatsConsumerWorker.GetStoredSubject(source, transform)
             ?? throw new InvalidOperationException($"Cannot find dead-letter subject '{source}' in NATS stream '{name}', because the stream's subject transform to '{transform!.Dest}' is a template. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
@@ -213,6 +199,23 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         }
 
         return (stream, subject);
+    }
+
+    // Null when no stream of this account captures the subject.
+    private static async ValueTask<INatsJSStream?> FindStreamAsync(NatsJSContext context, string subject, CancellationToken token)
+    {
+        // JetStream does not let two streams of an account capture the same subject.
+        string? name = null;
+
+        await foreach (var candidate in context.ListStreamNamesAsync(subject, token).ConfigureAwait(false))
+        {
+            name = candidate;
+            break;
+        }
+
+        // The native listing can end without an error when it is cancelled.
+        token.ThrowIfCancellationRequested();
+        return name is null ? null : await context.GetStreamAsync(name, cancellationToken: token).ConfigureAwait(false);
     }
 
     private static async ValueTask<StoredMessage?> ReadAsync(INatsJSStream stream, string subject, ulong sequence, CancellationToken token)
@@ -306,10 +309,28 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         // that only this connection may publish to.
         if (!readers.Any(reader => NatsConsumerWorker.CanReceive(reader.Consumer, reader.Stream, subject)))
         {
-            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': no consumer of this dead-letter subject receives that subject from its stream. The message stays in place. Check the consumer filters and the stream subjects. Exclude the message with the redrive filter, or publish it again yourself.");
+            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': no consumer of this dead-letter subject receives that subject from its stream. The message stays in place. Check the consumer filters, the stream subjects and the stream subject transforms. Exclude the message with the redrive filter, or publish it again yourself.");
         }
 
         return subject;
+    }
+
+    // A mirror or an aggregate stream does not show the transform of the stream that captures the subject.
+    private static async ValueTask CheckOriginAsync(NatsJSContext context, List<(ConsumerConfig Consumer, StreamConfig Stream)> readers,
+        string source, StoredMessage message, string subject, CancellationToken token)
+    {
+        if (readers.Any(reader => NatsConsumerWorker.Captures(reader.Stream, subject) &&
+            NatsConsumerWorker.CanReceive(reader.Consumer, reader.Stream, subject)))
+        {
+            return;
+        }
+
+        // An origin in another account is not visible here. Publishing then needs its own acknowledgement.
+        if (await FindStreamAsync(context, subject, token).ConfigureAwait(false) is { Info.Config: var origin } &&
+            NatsConsumerWorker.GetStoredSubject(subject, origin.SubjectTransform) != subject)
+        {
+            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': the subject transform of NATS stream '{origin.Name}' can rewrite that subject, so the consumer might not receive it. The message stays in place. Exclude it with the redrive filter, or publish it again yourself.");
+        }
     }
 
     private static string? FindConsumerSubject(List<(ConsumerConfig Consumer, StreamConfig Stream)> readers)

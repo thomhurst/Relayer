@@ -176,25 +176,35 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     // True when the consumer can receive a message that is published to this literal subject.
     internal static bool CanReceive(ConsumerConfig config, StreamConfig stream, string subject)
     {
-        if (!MatchesConsumerFilter(config, subject))
+        // The consumer filters the subject that the stream stores, which can differ from the published one.
+        if (Captures(stream, subject))
         {
-            return false;
-        }
-
-        // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.
-        if (stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern.StartsWith('$'))) == true)
-        {
-            return true;
+            return GetStoredSubject(subject, stream.SubjectTransform) is { } stored && MatchesConsumerFilter(config, stored);
         }
 
         // A mirror or an aggregate stream does not list the subjects of its origin, so only a specific consumer filter limits them.
-        if (stream.Mirror is null && stream.Sources is not { Count: > 0 })
+        IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
+        IEnumerable<StreamSource> origins = stream.Mirror is { } mirror ? [mirror] : stream.Sources ?? [];
+        return filters.Any(pattern => !pattern.StartsWith('*') && !pattern.StartsWith('>') && SubjectsOverlap(subject, pattern)) &&
+            GetStoredSubject(subject, stream.SubjectTransform) == subject && origins.Any(origin => KeepsSubject(origin, subject));
+    }
+
+    // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.
+    internal static bool Captures(StreamConfig stream, string subject)
+    {
+        return stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern.StartsWith('$'))) == true;
+    }
+
+    // True when a mirror or source copies the subject from its origin without a change. Its transforms are also its filters.
+    private static bool KeepsSubject(StreamSource origin, string subject)
+    {
+        if (origin.SubjectTransforms is { Count: > 0 } transforms)
         {
-            return false;
+            var applied = transforms.FirstOrDefault(item => item.Src is not { Length: > 0 } source || SubjectsOverlap(subject, source));
+            return applied is not null && GetStoredSubject(subject, applied) == subject;
         }
 
-        IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
-        return filters.Any(pattern => !pattern.StartsWith('*') && !pattern.StartsWith('>') && SubjectsOverlap(subject, pattern));
+        return origin.FilterSubject is not { Length: > 0 } filter || SubjectsOverlap(subject, filter);
     }
 
     private static bool SubjectsOverlap(string first, string second)
