@@ -85,6 +85,9 @@ jobs:
     name: Build & Test (${{ matrix.framework }})
     needs: changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # TUnit publishes its HTML report to the pull request
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -155,6 +158,7 @@ jobs:
         if: steps.plan.outputs.tests == 'true'
         shell: bash
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Experimental TUnit feature: tune the parallel test limit to the runner's load and
           # throughput instead of a fixed 2x processor count. The run summary logs each change.
           TUNIT_ADAPTIVE_PARALLELISM: '1'
