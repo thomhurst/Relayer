@@ -7,6 +7,8 @@ namespace Relayer.Outbox.MySql;
 internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxDispatchBatch>
 {
     private readonly MySqlOutboxStore _store;
+    private readonly MySqlConnector.MySqlDataSource _dataSource;
+    private readonly MySqlOutboxOptions _storeOptions;
     private readonly MySqlDirectDispatchOptions _options;
     private readonly MySqlDatabaseTarget _target;
     private readonly string _prefix;
@@ -19,6 +21,8 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
         : base(options.QueueCapacity, options.BatchSize, options.ClaimDuration, transports, logger, instrumentation)
     {
         _store = store ?? new(dataSource, storeOptions);
+        _dataSource = dataSource;
+        _storeOptions = storeOptions;
         _target = new(ValidateDataSource(dataSource));
         _prefix = storeOptions.TablePrefix;
         _options = options;
@@ -70,6 +74,7 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
         await _store.ValidateDispatchSessionAsync(cancellationToken).ConfigureAwait(false);
+        await MySqlSentHistory.ValidateWorkerAsync(_dataSource, _storeOptions, cancellationToken).ConfigureAwait(false);
         await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 

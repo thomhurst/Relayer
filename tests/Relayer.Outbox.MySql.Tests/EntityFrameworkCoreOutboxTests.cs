@@ -413,14 +413,16 @@ public class EntityFrameworkCoreOutboxTests
         await using (var db = new MigrationContext(options))
         {
             await db.Database.MigrateAsync();
-            // Replaying the migration must leave the deployed schema unchanged.
+            // A database that was deployed before sent history existed gets the table from the next migration.
+            await migrated.Execute("DROP TABLE ef_sent");
+            // Replaying the migration must otherwise leave the deployed schema unchanged.
             await migrated.Execute("DELETE FROM `__EFMigrationsHistory`");
             await db.Database.MigrateAsync();
             await Assert.That(db.GetService<IMigrator>().GenerateScript(options: MigrationsSqlGenerationOptions.Idempotent))
                 .Contains("CREATE TABLE IF NOT EXISTS `ef_outbox`");
         }
 
-        foreach (var table in new[] { "ef_outbox", "ef_dead", "ef_leases", "ef_inbox" })
+        foreach (var table in new[] { "ef_outbox", "ef_dead", "ef_leases", "ef_inbox", "ef_sent" })
         {
             await Assert.That(await Read(migrated.Source, table)).IsEqualTo(await Read(scripted.Source, table));
         }

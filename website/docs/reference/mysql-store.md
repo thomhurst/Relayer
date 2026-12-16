@@ -395,7 +395,7 @@ After any failure, finish or restore the backup before restarting. Fresh databas
 
 ## Recovery, poison rows and retention
 
-Apply `MySqlOutboxSchema.CreateScript(options)` during upgrade: it creates missing `dead` and `leases`
+Apply `MySqlOutboxSchema.CreateScript(options)` during upgrade: it creates missing `dead`, `sent` and `leases`
 tables without altering existing definitions. Register maintenance with the same application-owned
 data source, prefix and attempt limit as other stores and dispatchers:
 
@@ -515,6 +515,57 @@ with finer timer precision receives the exact remaining wait.
 MySQL Event Scheduler executes scheduled SQL but cannot call application transports. It is
 neither enabled nor required; recovery uses bounded application passes.
 
+### Sent-message history
+
+By default the worker deletes a row after the broker accepts its message, and nothing records that it was sent. To keep a
+small record of each sent message, set `RetainSentMessages = true` on the `MySqlOutboxOptions` passed to direct dispatch
+and to every durable store, and on `MySqlOrderedDispatchOptions` and `MySqlMaintenanceOptions`:
+
+```csharp
+using Relayer.Outbox.MySql;
+
+services.AddRelayerMySqlDirectDispatch("orders", dataSource,
+    new MySqlOutboxOptions { TablePrefix = "orders_", RetainSentMessages = true });
+services.AddRelayerMySqlMaintenance("orders", dataSource,
+    new MySqlMaintenanceOptions
+    {
+        TablePrefix = "orders_",
+        RetainSentMessages = true,
+        SentRetention = TimeSpan.FromDays(7)
+    });
+```
+
+With `UseMySqlOutbox<TContext>`, set it on the ordered dispatch and maintenance options; direct dispatch then uses it
+too. Registration fails when workers in one application use different values for the same server, port, database and
+table prefix. Relayer cannot compare workers in separate processes, or ordered workers whose connection string does not
+name the database. Configure those identically yourself.
+
+Rerun the [schema script](#deployment-and-registration) before you enable the option on an existing database, or call
+`CreateRelayerMySqlSchema` from a new [EF Core migration](ef-core-outbox.md#mysql-migration). The script adds the `sent`
+table, which holds only the message ID, destination and `sent_at`, the MySQL UTC time of completion.
+
+The worker records the message and deletes its row in one transaction, so a worker that lost its claim records nothing,
+and a failure keeps the row and adds no record. A message that is sent again after a failure has one record. If your
+application reuses a message ID, the record describes the latest send.
+
+Direct dispatch and recovery complete each batch of sent messages in one transaction. If that transaction fails, every
+message of the batch is sent again. With the option off, each message commits separately, so only the messages that did
+not complete are sent again.
+
+Every worker's database user needs `INSERT` and `UPDATE` on the `sent` table, and the maintenance user also needs
+`SELECT` and `DELETE`. The server needs row-based binary logging, which is the MySQL default. Each worker checks this when it
+starts by running the insert without any rows. A missing table or permission therefore fails startup instead of failing
+after a message was sent.
+
+Maintenance deletes records older than `SentRetention` (seven days by default, and always positive) with the batch limits
+described above. Keep maintenance running with `RetainSentMessages` enabled while records exist. If you disable the
+option, existing records stay until you delete them.
+
+When the option is disabled, workers run the same SQL as before and do not need the table. When it is enabled, each
+message adds one metadata row and one index entry, and each direct or recovery batch adds two round trips to begin and
+commit its transaction. `MySqlOutboxCompletionBenchmarks` compares both settings.
+[Message lookup](#find-a-missing-message) can report these records.
+
 ## Find a missing message
 
 Use `MySqlMessageLookup.FindAsync` to see what the database knows about one message ID. It changes no rows and does not
@@ -541,20 +592,27 @@ dotnet relayer message locate --provider mysql --id 01900000-0000-7000-8000-0000
 ```
 
 The result contains the state, destination, due time, claim, attempts, last error, failure time, lane details and
-inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead` or `not present`. These have the same
+inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead`, `sent` or `not present`. These have the same
 meaning as in the [PostgreSQL lookup](postgres-store.md#find-a-missing-message), which also explains how to look up one
 destination of a message that was sent to several.
 
-`not present` means that the message was never committed or was already sent. Only PostgreSQL and SQL Server can keep a history of sent
-messages, so the tool rejects `--sent-history` here. Receipts are returned even when the outbox row is gone, until
+`sent` needs [sent-message history](#sent-message-history). Set `RetainSentMessages = true` on the lookup options, or pass
+`--sent-history` to the tool. The result then has the destination and `SentAt` (the tool prints `Sent:`). It means that the
+broker accepted the message and the worker completed the row, not that a consumer processed the message. If the `sent`
+table is missing, the lookup fails and says how to create it. When an application reuses a message ID, a current outbox or
+dead row comes first.
+
+`not present` means that the message was never committed, or that it was sent and has no record: history is disabled, was
+not requested in this lookup, or has expired. Receipts are returned even when the outbox row is gone, until
 [inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
 with the consumer name.
 
 The lookup reads one consistent snapshot in a read-only transaction. It never waits for a worker, and a message that
-moves between the `outbox` and `dead` tables during the lookup is always found. The tool rejects `--schema`: select the
+moves between the `outbox`, `dead` and `sent` tables during the lookup is always found. The tool rejects `--schema`: select the
 database in the connection string.
 
-The database user needs `SELECT` on the `outbox`, `dead`, `leases` and `inbox` tables. Calls inside an ambient
+The database user needs `SELECT` on the `outbox`, `dead`, `leases` and `inbox` tables, and on `sent` when you request sent
+history. Calls inside an ambient
 `TransactionScope` are rejected. Results include destinations, consumer names, claim tokens and error text, so authorize
 access before you expose them.
 

@@ -17,6 +17,7 @@ public static class MySqlOutboxBuilderExtensions
     /// Deploy the outbox schema before starting the host. For independent worker deployment, use the individual registrations instead.
     /// The worker options tune direct dispatch, ordered dispatch and maintenance. Table prefix, lanes, the ordered
     /// lease duration and the attempt limit come from <paramref name="options"/>; leave them unset on the worker options.
+    /// Set RetainSentMessages to the same value on the ordered dispatch and maintenance options; it then applies to direct dispatch.
     /// </remarks>
     public static IRelayerBuilder UseMySqlOutbox<
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors |
@@ -48,7 +49,20 @@ public static class MySqlOutboxBuilderExtensions
         OutboxComposition.RejectStoreSetting(maintenanceSettings.TablePrefix, maintenanceDefaults.TablePrefix, writer.TablePrefix, nameof(maintenance), nameof(maintenanceSettings.TablePrefix));
         OutboxComposition.RejectStoreSetting(maintenanceSettings.MaxDispatchAttempts, maintenanceDefaults.MaxDispatchAttempts, writer.MaxDispatchAttempts, nameof(maintenance), nameof(maintenanceSettings.MaxDispatchAttempts));
 
-        var store = MySqlOutboxConfiguration.CreateStoreOptions(writer);
+        var retainSent = maintenanceSettings.RetainSentMessages;
+
+        if (orderedSettings.RetainSentMessages != retainSent)
+        {
+            throw new ArgumentException("Set RetainSentMessages to the same value on the ordered dispatch and maintenance options.", nameof(maintenance));
+        }
+
+        var store = new MySqlOutboxOptions
+        {
+            TablePrefix = writer.TablePrefix,
+            Lanes = writer.Lanes,
+            MaxDispatchAttempts = writer.MaxDispatchAttempts,
+            RetainSentMessages = retainSent
+        };
         var ordered = new MySqlOrderedDispatchOptions
         {
             TablePrefix = writer.TablePrefix,
@@ -56,12 +70,14 @@ public static class MySqlOutboxBuilderExtensions
             LeaseDuration = writer.LeaseDuration,
             MaxDispatchAttempts = writer.MaxDispatchAttempts,
             PollInterval = orderedSettings.PollInterval,
-            BatchSize = orderedSettings.BatchSize
+            BatchSize = orderedSettings.BatchSize,
+            RetainSentMessages = retainSent
         };
         var recovery = new MySqlMaintenanceOptions
         {
             TablePrefix = writer.TablePrefix,
             MaxDispatchAttempts = writer.MaxDispatchAttempts,
+            RetainSentMessages = retainSent,
             BatchSize = maintenanceSettings.BatchSize,
             CleanupBatchLimit = maintenanceSettings.CleanupBatchLimit,
             RecoveryDelay = maintenanceSettings.RecoveryDelay,
@@ -70,7 +86,8 @@ public static class MySqlOutboxBuilderExtensions
             ClaimDuration = maintenanceSettings.ClaimDuration,
             CleanupInterval = maintenanceSettings.CleanupInterval,
             DeadRetention = maintenanceSettings.DeadRetention,
-            InboxRetention = maintenanceSettings.InboxRetention
+            InboxRetention = maintenanceSettings.InboxRetention,
+            SentRetention = maintenanceSettings.SentRetention
         };
         // Validate before mutating the service collection.
         _ = new MySqlOutboxConfiguration(writer);

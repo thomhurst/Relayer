@@ -72,7 +72,8 @@ public class MySqlRecoveryConnectionBenchmarks
         await _admission.DisposeAsync();
         await using var drop = _source.CreateCommand($"""
             DROP TABLE IF EXISTS {MySqlOutboxSchema.Table(_options)}, {MySqlOutboxSchema.DeadTable(_options)},
-                {MySqlOutboxSchema.LeaseTable(_options)}, {MySqlOutboxSchema.InboxTable(_options)}
+                {MySqlOutboxSchema.LeaseTable(_options)}, {MySqlOutboxSchema.InboxTable(_options)},
+                {MySqlOutboxSchema.SentTable(_options)}
             """);
         await drop.ExecuteNonQueryAsync();
         await _source.DisposeAsync();

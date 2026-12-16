@@ -441,7 +441,8 @@ send exactly as shown in [Save without an explicit transaction](#save-without-an
 
 Pass `EntityFrameworkCoreOutboxOptions` to set the store name, table prefix, lanes, ordered lease duration and attempt
 limit. `MySqlDirectDispatchOptions`, `MySqlOrderedDispatchOptions` and `MySqlMaintenanceOptions` tune the workers; leave
-their store settings unset. Call `UseMySqlOutbox` once per context to share one store between several contexts.
+their store settings unset. `RetainSentMessages` must match on the ordered dispatch and maintenance options, and it then
+applies to direct dispatch too; see [sent-message history](mysql-store.md#sent-message-history). Call `UseMySqlOutbox` once per context to share one store between several contexts.
 
 For separate writer and worker deployments, use the individual registrations. Enlistment alone stores messages
 without starting a worker:

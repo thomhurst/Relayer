@@ -10,6 +10,7 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
 {
     private readonly MySqlDataSource _source;
     private readonly MySqlOrderedDispatchOptions _options;
+    private readonly MySqlOutboxOptions _store;
     private readonly MySqlLaneCoordinator _coordinator;
     private readonly MySqlOrderedLane _lane;
     private readonly Dictionary<string, ITransport> _transports = new(StringComparer.Ordinal);
@@ -35,9 +36,9 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
         _instrumentation = instrumentation;
         _hostLifetime = hostLifetime;
         _options = options;
-        var store = options.Validate();
+        _store = options.Validate();
         _coordinator = new(source, options);
-        _lane = new(source, store, options.LeaseDuration, options.MaxDispatchAttempts);
+        _lane = new(source, _store, options.LeaseDuration, options.MaxDispatchAttempts);
         _rows = new OutboxRecord[options.BatchSize];
         _ready = new bool[options.Lanes];
         _logger = logger;
@@ -55,6 +56,12 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
         {
             throw new InvalidOperationException("Ordered outbox dispatch requires at least one named ITransport adapter.");
         }
+    }
+
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await MySqlSentHistory.ValidateWorkerAsync(_source, _store, cancellationToken).ConfigureAwait(false);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)

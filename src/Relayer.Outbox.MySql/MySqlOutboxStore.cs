@@ -18,6 +18,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
     private readonly MySqlDataSource _dataSource;
     private readonly string _failureSql;
     private readonly int _failureLimit;
+    private readonly bool _retainSent;
     private readonly MySqlStoreParameters _read;
     private readonly MySqlStoreParameters _claim;
     private readonly MySqlStoreParameters _renew;
@@ -49,9 +50,11 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         ArgumentNullException.ThrowIfNull(dataSource);
         ValidateDataSource(dataSource);
         _dataSource = dataSource;
-        var table = MySqlOutboxSchema.Table(options ?? new());
-        var dead = MySqlOutboxSchema.DeadTable(options ?? new());
-        _failureLimit = (options ?? new()).MaxDispatchAttempts;
+        options ??= new();
+        var table = MySqlOutboxSchema.Table(options);
+        var dead = MySqlOutboxSchema.DeadTable(options);
+        _failureLimit = options.MaxDispatchAttempts;
+        _retainSent = options.RetainSentMessages;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_failureLimit);
 
         static string EligibleAt(string now)
@@ -85,7 +88,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
             SELECT NOT EXISTS (SELECT 1 FROM {table} WHERE id=@id);
             """;
         _claimBatch = new($"UPDATE {table} SET claim_token = @token, claim_expires_at = {dispatchExpires} WHERE id = @id AND lane IS NULL AND {EligibleAt(dispatchNow)}");
-        _completeBatch = new($"DELETE FROM {table} WHERE {dispatchFence}");
+        _completeBatch = new(MySqlSentHistory.Complete(options, dispatchFence), transactional: _retainSent);
         _count = new($"SELECT COUNT(*) FROM {table} WHERE {eligible}");
         _boundedCount = new($"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {eligible} LIMIT @countLimit) AS pending");
         _boundedCount.Command.Parameters.Add("countLimit", MySqlDbType.Int64);
@@ -230,7 +233,20 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
     public ValueTask<bool> CompleteAsync(OutboxClaim claim, DateTimeOffset now, CancellationToken cancellationToken)
     {
         Validate(claim);
-        return MutateAsync(_complete, claim, now, cancellationToken);
+        return _retainSent ? CompleteAndRecordAsync(claim, now, cancellationToken) : MutateAsync(_complete, claim, now, cancellationToken);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> CompleteAndRecordAsync(OutboxClaim claim, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        EnsureAvailable(cancellationToken);
+        _completeBatch.Prepare(new ReadOnlySpan<OutboxClaim>(in claim), now, now);
+        var recoveryConnection = RecoveryConnection;
+        await using var ownedConnection = recoveryConnection is null
+            ? await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        return await _completeBatch.ExecuteAsync(recoveryConnection ?? ownedConnection!, default, cancellationToken).ConfigureAwait(false) == 1;
     }
 
     /// <inheritdoc />
@@ -496,7 +512,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         }
         finally
         {
-            // Each native mutation autocommits, so earlier acknowledged deletes survive later failures.
+            // Without history each native mutation autocommits, so earlier acknowledged deletes survive later failures.
             for (var i = 0; i < outcomes.Length; i++)
             {
                 if (outcomes[i])

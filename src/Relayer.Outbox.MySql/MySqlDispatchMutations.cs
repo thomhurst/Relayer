@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using MySqlConnector;
@@ -7,7 +8,7 @@ namespace Relayer.Outbox.MySql;
 
 // Native MySqlBatch owns packet construction and cancellation. ROW_COUNT() supplies each
 // conditional mutation's outcome because MySqlBatchCommand.RecordsAffected is always zero.
-internal sealed class MySqlDispatchMutations(string conditionalMutationSql) : IDisposable
+internal sealed class MySqlDispatchMutations(string conditionalMutationSql, bool transactional = false) : IDisposable
 {
     internal const string AutocommitRequired = "MySQL outbox dispatch requires autocommit=1. Check the server default and the data source's connection-opened callback.";
     // A disabled session leaves the row untouched and reports a configuration error distinct from a lost claim.
@@ -34,9 +35,43 @@ internal sealed class MySqlDispatchMutations(string conditionalMutationSql) : ID
         }
     }
 
+    internal ValueTask<long> ExecuteAsync(MySqlConnection connection, Memory<bool> outcomes,
+        CancellationToken cancellationToken)
+    {
+        return transactional
+            ? ExecuteInTransactionAsync(connection, outcomes, cancellationToken)
+            : ExecuteBatchAsync(connection, outcomes, cancellationToken);
+    }
+
+    // Commits every mutation or none, so a failure reports no outcome.
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<long> ExecuteAsync(MySqlConnection connection, Memory<bool> outcomes,
+    private async ValueTask<long> ExecuteInTransactionAsync(MySqlConnection connection, Memory<bool> outcomes,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        _batch.Transaction = transaction;
+
+        try
+        {
+            var total = await ExecuteBatchAsync(connection, outcomes, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return total;
+        }
+        catch
+        {
+            outcomes.Span.Clear();
+            throw;
+        }
+        finally
+        {
+            _batch.Transaction = null;
+        }
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<long> ExecuteBatchAsync(MySqlConnection connection, Memory<bool> outcomes,
         CancellationToken cancellationToken)
     {
         _batch.Connection = connection;

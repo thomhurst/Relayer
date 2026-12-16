@@ -62,10 +62,13 @@ public class EntityFrameworkCoreRegistrationTests
             },
             orderedDispatch: new()
             {
+                RetainSentMessages = true,
                 BatchSize = 7
             },
             maintenance: new()
             {
+                RetainSentMessages = true,
+                SentRetention = TimeSpan.FromDays(2),
                 BatchSize = 9
             }));
         var ordered = provider.GetRequiredService<IOptionsMonitor<MySqlOrderedDispatchOptions>>().Get("orders");
@@ -73,6 +76,10 @@ public class EntityFrameworkCoreRegistrationTests
         await Assert.That((ordered.TablePrefix, ordered.Lanes, ordered.LeaseDuration, ordered.MaxDispatchAttempts, ordered.BatchSize))
             .IsEqualTo(("orders_", 16, TimeSpan.FromSeconds(45), 4, 7));
         await Assert.That((maintenance.TablePrefix, maintenance.MaxDispatchAttempts, maintenance.BatchSize)).IsEqualTo(("orders_", 4, 9));
+        await Assert.That(ordered.RetainSentMessages).IsTrue();
+        await Assert.That((maintenance.RetainSentMessages, maintenance.SentRetention)).IsEqualTo((true, TimeSpan.FromDays(2)));
+        // Registration rejects workers that disagree, so every worker of this store now retains history.
+        await Assert.That(provider.GetServices<MySqlSentHistory>().Count(static worker => worker.Retain)).IsEqualTo(3);
         var workers = provider.GetServices<IHostedService>().ToArray();
         await Assert.That(workers.OfType<MySqlDirectDispatcher>().Count()).IsEqualTo(1);
         await Assert.That(workers.OfType<MySqlOrderedDispatcher>().Count()).IsEqualTo(1);
@@ -107,6 +114,8 @@ public class EntityFrameworkCoreRegistrationTests
             .Throws<ArgumentException>().WithMessageContaining("Set Lanes on EntityFrameworkCoreOutboxOptions");
         await Assert.That(() => Compose(relayer => relayer.UseMySqlOutbox<OrdersContext>(source, new() { Schema = "messaging" })))
             .Throws<ArgumentException>().WithMessageContaining("Remove Schema 'messaging'");
+        await Assert.That(() => Compose(relayer => relayer.UseMySqlOutbox<OrdersContext>(source, maintenance: new() { RetainSentMessages = true })))
+            .Throws<ArgumentException>().WithMessageContaining("RetainSentMessages");
         await Assert.That(() => Compose(relayer => relayer.UseMySqlOutbox<OrdersContext>(source)
             .UseMySqlOutbox<AuditContext>(other))).Throws<InvalidOperationException>()
             .WithMessageContaining("different MySqlDataSource");

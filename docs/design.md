@@ -478,7 +478,7 @@ The direct path hands its buffers to a named hosted worker after commit (D33). I
 
 A **sweeper** (also leased) picks up anything that was committed but not dispatched within a threshold, for example because the instance crashed. Postgres `LISTEN/NOTIFY` and SQL Server Service Broker can optionally replace the sweeper's poll.
 
-After dispatch, rows are deleted in batches; PostgreSQL can opt in to keeping minimal sent metadata. One leased **cleanup** job handles retention for that metadata, the dead table and the inbox. Pending and parked outbox rows never expire by age (CAP #1811, Rebus.SqlServer #101; D38).
+After dispatch, rows are deleted in batches; PostgreSQL, SQL Server and MySQL can opt in to keeping minimal sent metadata. One leased **cleanup** job handles retention for that metadata, the dead table and the inbox. Pending and parked outbox rows never expire by age (CAP #1811, Rebus.SqlServer #101; D38).
 
 **Poison rows:** after a configurable number of attempts, the row is moved to `relayer_outbox_dead` and an alert metric is raised. For ordered routes, only later rows **with the same ordering key** are parked; the rest of the lane continues. Parked keys can be inspected and released through `IDeadLetterManager`.
 
