@@ -69,7 +69,7 @@ internal sealed partial class RabbitMqConsumer
         return ":" + source + ".dead-letter";
     }
 
-    internal static void Validate(ConsumerDefinition<RabbitMqConsumerOptions> consumer, IEnumerable<RabbitMqQueue>? queues = null)
+    internal static void Validate(ConsumerDefinition<RabbitMqConsumerOptions> consumer, HandlerRegistry handlers, IEnumerable<RabbitMqQueue>? queues = null)
     {
         ArgumentNullException.ThrowIfNull(consumer.Options.ChannelOptions);
         ArgumentNullException.ThrowIfNull(consumer.Failure);
@@ -82,12 +82,11 @@ internal sealed partial class RabbitMqConsumer
             throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': remove CircuitBreaker or declare the queue with AutoDelete = false. The circuit breaker pauses by cancelling the consumer, and the broker deletes an auto-delete queue and its messages when its last consumer is cancelled.");
         }
 
-        if (consumer.BatchSize != 1)
+        if (consumer.SelectBatchHandler(handlers, "RabbitMQ", "Batch(maxSize, maxWait)", "a separate queue") is not null)
         {
-            throw new NotSupportedException($"RabbitMQ consumer '{consumer.Source}': native callbacks support single-message handlers only.");
+            ValidateBatch(consumer);
         }
-
-        if (consumer.Options.ChannelOptions.ConsumerDispatchConcurrency != consumer.Concurrency)
+        else if (consumer.Options.ChannelOptions.ConsumerDispatchConcurrency != consumer.Concurrency)
         {
             throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': ChannelOptions.ConsumerDispatchConcurrency must equal Concurrency({consumer.Concurrency}).");
         }
@@ -107,6 +106,28 @@ internal sealed partial class RabbitMqConsumer
         if (exchange.Length == 0 && string.Equals(routingKey, consumer.Source, StringComparison.Ordinal))
         {
             throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': DeadLetterEndpoint '{destination}' routes to the source queue. Choose a separate destination or leave DeadLetterEndpoint unset.");
+        }
+    }
+
+    private static void ValidateBatch(ConsumerDefinition<RabbitMqConsumerOptions> consumer)
+    {
+        if (consumer.Options.CircuitBreaker is not null)
+        {
+            throw new NotSupportedException($"RabbitMQ consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
+        }
+
+        if (consumer.Options.ChannelOptions.ConsumerDispatchConcurrency != 1)
+        {
+            throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': set ChannelOptions.ConsumerDispatchConcurrency to 1, its default. Native callbacks only collect the messages of a batch, in queue order. Concurrency({consumer.Concurrency}) sets how many batches run at once.");
+        }
+
+        var required = (long)consumer.BatchSize * consumer.Concurrency;
+        var prefetch = consumer.Options.PrefetchCount;
+
+        if (prefetch != 0 && prefetch < required)
+        {
+            var fix = required <= ushort.MaxValue ? $"Set PrefetchCount to at least {required}" : $"Lower the batch size or Concurrency until their product is at most {ushort.MaxValue}, and set PrefetchCount to at least that product";
+            throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': PrefetchCount {prefetch} is too small for Batch({consumer.BatchSize}) with Concurrency({consumer.Concurrency}). The broker sends no more unacknowledged messages than that, so the batches could never fill. {fix}.");
         }
     }
 
@@ -139,6 +160,11 @@ internal sealed partial class RabbitMqConsumer
             channel.CallbackExceptionAsync += CallbackFailedAsync;
             _channel = channel;
 
+            if (_receiveBatch is not null)
+            {
+                _batches = new(this, channel);
+            }
+
             if (_circuit is null)
             {
                 await SubscribeAsync(channel, token).ConfigureAwait(false);
@@ -152,6 +178,8 @@ internal sealed partial class RabbitMqConsumer
         }
         catch
         {
+            _batches?.Stop();
+            _batches = null;
             connection.ConnectionShutdownAsync -= ConnectionShutdownAsync;
             _connection = null;
             _channel = null;
@@ -167,8 +195,19 @@ internal sealed partial class RabbitMqConsumer
         // A probe needs one message. A larger prefetch would return the rest to the queue after each failed probe.
         var probing = _circuit is { State: not 0 };
         await channel.BasicQosAsync(0, probing ? (ushort)1 : _options.PrefetchCount, false, token).ConfigureAwait(false);
-        var native = new NativeConsumer(this, channel);
-        native.ReceivedAsync += ProcessAsync;
+        NativeConsumer native;
+
+        if (_batches is { } batches)
+        {
+            native = new BatchConsumer(this, channel, batches);
+            native.ReceivedAsync += batches.ReceivedAsync;
+        }
+        else
+        {
+            native = new NativeConsumer(this, channel);
+            native.ReceivedAsync += ProcessAsync;
+        }
+
         native.UnregisteredAsync += CancelledAsync;
         _probing = probing;
         _native = native;
@@ -222,29 +261,34 @@ internal sealed partial class RabbitMqConsumer
 
     private Task CallbackFailedAsync(object sender, CallbackExceptionEventArgs args)
     {
+        ReportFailure(args.Exception, sender as IChannel);
+        return Task.CompletedTask;
+    }
+
+    // Returns whether the failure is terminal for this consumer.
+    private bool ReportFailure(Exception failure, IChannel? channel)
+    {
         // Forced shutdown disposes the native channel while callbacks may still be settling.
         // RabbitMQ requeues their unacknowledged deliveries when the channel closes.
         // The native event sender still identifies that channel after StopAsync clears _channel.
         if (Volatile.Read(ref _stopping) != 0 && _abort.IsCancellationRequested &&
-            (args.Exception is OperationCanceledException cancelled && cancelled.CancellationToken == _abort.Token ||
-             args.Exception is AlreadyClosedException closed &&
+            (failure is OperationCanceledException cancelled && cancelled.CancellationToken == _abort.Token ||
+             failure is AlreadyClosedException closed &&
              closed.ShutdownReason is { Initiator: ShutdownInitiator.Application, ReplyCode: 200 } closeReason &&
-             sender is IChannel channel && ReferenceEquals(closeReason, channel.CloseReason)))
+             ReferenceEquals(closeReason, channel?.CloseReason)))
         {
-            return Task.CompletedTask;
+            return false;
         }
         // The native client restores subscriptions and redelivers after an outage only with both recovery
         // settings enabled. Keep its shutdown reason even after recovery so a delayed callback cannot fault the host.
         // Errors that escape processing recovery (including a closed consumer channel) remain terminal.
-        var failure = args.Exception;
-
         if (_automaticRecovery && failure is AlreadyClosedException error &&
             error.ShutdownReason is { Initiator: not ShutdownInitiator.Application, ReplyCode: not 403 } reason &&
             (ReferenceEquals(reason, _connection?.CloseReason) || ReferenceEquals(reason, Volatile.Read(ref _connectionShutdown))))
         {
             if (_topologyRecovery)
             {
-                return Task.CompletedTask;
+                return false;
             }
 
             failure = CreateTopologyRecoveryDisabledException(error);
@@ -252,7 +296,7 @@ internal sealed partial class RabbitMqConsumer
 
         Volatile.Write(ref _failure, failure);
         _completion.TrySetException(failure);
-        return Task.CompletedTask;
+        return true;
     }
 
     private InvalidOperationException CreateTopologyRecoveryDisabledException(AlreadyClosedException error)
@@ -276,7 +320,7 @@ internal sealed partial class RabbitMqConsumer
 
     // UnregisteredAsync also runs on native channel shutdown during recovery. Only an actual
     // broker basic.cancel is terminal; a delayed shutdown notification must not fault a recovered consumer.
-    private sealed class NativeConsumer(RabbitMqConsumer owner, IChannel channel) : AsyncEventingBasicConsumer(channel)
+    private class NativeConsumer(RabbitMqConsumer owner, IChannel channel) : AsyncEventingBasicConsumer(channel)
     {
         private volatile bool _cancelling;
 
@@ -473,6 +517,7 @@ internal sealed partial class RabbitMqConsumer
 
         Interlocked.Exchange(ref _stopping, 1);
         using var registration = token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _abort);
+        _batches?.Stop();
 
         try
         {
@@ -502,6 +547,11 @@ internal sealed partial class RabbitMqConsumer
                 }
             }
 
+            if (_batches is { } batches)
+            {
+                await StopBatchesAsync(channel, batches, token).ConfigureAwait(false);
+            }
+
             if (channel.IsOpen)
             {
                 await channel.CloseAsync(token).ConfigureAwait(false);
@@ -525,6 +575,7 @@ internal sealed partial class RabbitMqConsumer
             await channel.DisposeAsync().ConfigureAwait(false);
             _channel = null;
             _native = null;
+            _batches = null;
             _subscribed = false;
             _completion.TrySetResult();
         }
