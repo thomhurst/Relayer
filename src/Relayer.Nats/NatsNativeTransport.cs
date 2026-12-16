@@ -81,10 +81,13 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             ArgumentNullException.ThrowIfNull(consumer.Options.Settings);
             consumer.Options.CircuitBreaker?.Validate();
 
-            if (!consumer.Options.Settings.DrainOnCancel || consumer.BatchSize != 1)
+            if (!consumer.Options.Settings.DrainOnCancel)
             {
-                throw new NotSupportedException($"NATS consumer '{consumer.Source}': use single-message handlers and native Settings.DrainOnCancel = true.");
+                throw new NotSupportedException($"NATS consumer '{consumer.Source}': use native Settings.DrainOnCancel = true.");
             }
+
+            // Rejects batch settings that the native client cannot honor, before any request.
+            _ = NatsBatchRequests.Create(consumer);
 
             ArgumentNullException.ThrowIfNull(consumer.Failure);
 

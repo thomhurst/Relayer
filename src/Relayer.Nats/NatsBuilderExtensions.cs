@@ -46,6 +46,8 @@ public sealed class NatsConsumerOptions
     } = "";
 
     /// <summary>Unchanged native pull buffering and drain settings. DrainOnCancel must be true.</summary>
+    /// <remarks>With a batch handler, <c>Batch(maxSize, maxWait)</c> sets the native size and wait, so leave the message, byte,
+    /// threshold and expiry settings at their defaults. The heartbeat, priority group, 503 limit and notification handler still apply.</remarks>
     public NatsJSConsumeOpts Settings
     {
         get; set;
@@ -56,7 +58,7 @@ public sealed class NatsConsumerOptions
     };
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
-    /// <remarks>While the circuit is open, the consumer pulls no messages, so the stream keeps them. After the break,
+    /// <remarks>Requires single-message handlers. While the circuit is open, the consumer pulls no messages, so the stream keeps them. After the break,
     /// one message tests recovery. Only failures classified as retryable count.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
@@ -99,7 +101,7 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
         foreach (var declaration in definition.Consumers)
         {
             var consumer = (ConsumerDefinition<NatsConsumerOptions>)declaration;
-            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
+            var batchHandler = consumer.SelectBatchHandler(registry, "NATS", "Batch(maxSize, maxWait)", "a separate durable consumer");
             var endpoint = new MessagingEndpoint
             {
                 System = "nats",
@@ -117,31 +119,50 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 ServerAddress = endpoint.ServerAddress,
                 ServerPort = endpoint.ServerPort
             });
+            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy)
+            {
+                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
+                EnlistDeadLetterCount = batchHandler is null ? null : () => telemetry.RecordDeadLettered(),
+            };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
-                .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint)
-                .Telemetry(telemetry);
+                .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint);
             var worker = transport.CreateConsumer(consumer.Options.Stream, consumer.Source, consumer.Options.Settings,
                 consumer.Concurrency, consumer.Failure.DeadLetterEndpoint);
             pipeline.Settle(worker.SettleContextAsync);
-            pipeline.ConfigureConsumer(provider, consumer);
 
-            foreach (var handler in registry.Descriptors)
+            if (batchHandler is null)
             {
-                if (consumer.Selects(handler))
-                {
-                    pipeline.Handler(handler);
-                }
+                pipeline.Telemetry(telemetry);
             }
 
-            var composed = pipeline.Build(consumer.Concurrency);
-            var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(composed, new("ce-"), consumer.Concurrency);
-            worker.Receive = receive.ProcessAsync;
+            pipeline.ConfigureConsumer(provider, consumer);
 
-            if (consumer.Options.CircuitBreaker is { } circuit)
+            if (batchHandler is not null)
             {
-                worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
+                var batch = new ReceivePipeline<NatsDelivery, NatsBinding>(pipeline.BuildBatch(batchHandler, consumer), new("ce-"),
+                    checked(consumer.BatchSize * consumer.Concurrency));
+                worker.ConfigureBatch(NatsBatchRequests.Create(consumer)!, batch.ProcessBatchAsync);
+            }
+            else
+            {
+                foreach (var handler in registry.Descriptors)
+                {
+                    if (consumer.Selects(handler))
+                    {
+                        pipeline.Handler(handler);
+                    }
+                }
+
+                var composed = pipeline.Build(consumer.Concurrency);
+                var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(composed, new("ce-"), consumer.Concurrency);
+                worker.Receive = receive.ProcessAsync;
+
+                if (consumer.Options.CircuitBreaker is { } circuit)
+                {
+                    worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
+                }
             }
 
             if (transport.HealthTracking)

@@ -124,6 +124,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
+| [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
 
 ---
 
@@ -2636,3 +2637,23 @@ Implements `IDeadLetterManager` for Amazon SQS (#2262).
 **Consequences.** A peek hides messages from other receivers for a moment and raises their receive count. If the process stops during a call, the messages return within 60 seconds. A FIFO queue offers at most ten messages of one group while those are hidden, so peek and redrive reach no further in that group. Purge deletes each native batch before the next receive and has no such limit. Normal message handling does not change.
 
 **Alternative rejected.** A random deduplication ID for each redrive also avoids the five-minute window, but a repeated redrive after a failed delete would then deliver the message twice.
+
+## D116. NATS batch handlers take native fetches
+
+Extends D28 to NATS JetStream consumers (#2268).
+
+**Context.** NATS.Client.JetStream 3.4.1 has `FetchAsync`, which ends after `MaxMsgs` messages or after `Expires`, and `FetchNoWaitAsync`, which ends when nothing more is ready. The client rejects an `Expires` below one second. Its other receive call, `ConsumeAsync`, is an endless stream of single messages without a batch or a maximum wait.
+
+**Decision.** Pass each native fetch to the core batch pipeline (D28), without a second batching loop. Single-message consumers keep `ConsumeAsync`.
+
+- `Batch(maxSize, maxWait)` sets `MaxMsgs` and `Expires`. Unlike Kafka (D99), NATS has a native maximum wait, so positive waits of at least one second are supported. The wait starts with the request, not with the first message.
+- `TimeSpan.Zero` means "process what is ready". `FetchNoWaitAsync` takes the batch. When nothing is ready, `NextAsync` waits for one message on the server and another `FetchNoWaitAsync` takes the rest, so an idle consumer does not poll.
+- Each message is settled with its own confirmed ACK, as for single messages. A failed ACK leaves only its own message to `AckWait`.
+- Startup compares the batch with the live consumer. It rejects a size above `MaxBatch` or `MaxAckPending`, a wait above `MaxExpires`, and a wait that is not shorter than `AckWait`. It also rejects the pinned-client policy, which native fetches do not support, and native settings that `Batch` replaces.
+- A circuit breaker is rejected, because the core circuit admits and holds single deliveries.
+- A native fetch ends at once and without an error when no server answers for the consumer (503). `ConsumeAsync` retries that slowly and fails after `MaxConsecutive503Errors`. The batch loop does the same with a delay that grows from 1 to 15 seconds.
+- A native fetch discards what it receives after its token is cancelled. A stop therefore ends an idle wait at once, but gives a fetch that already has messages, or that does not wait, one second to finish.
+
+**Consequences.** `AckWait` must cover the wait and the handling of the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, leaves the whole batch to `AckWait`. A message that the server sends in the moment that a stop cancels an idle wait also returns after `AckWait`.
+
+**Alternatives rejected.** `BatchReceiveExecutor` would cap the batch at the endpoint's `MaxBatchSize`. For NATS that is the publish window of 64 and has no meaning for a fetch. Its remaining work, the choice between native and client-side batching, does not apply, because NATS always has a native fetch. Filling a batch from `ConsumeAsync` would add a timer and a buffer that the native fetch already has.

@@ -210,7 +210,8 @@ services.AddRelayer(relayer =>
 This uses single-message handling with the default concurrency of one. On Kafka, `Concurrency(n)`
 sets the native partitioned runtime's consumer-wide handler limit with key ordering (§7), and batch
 handlers run on the runtime's native batches (D99); native fetch batching is not application batch handling. On SQS
-standard queues, a batch handler receives the messages of one native receive (D113). The in-memory
+standard queues, a batch handler receives the messages of one native receive (D113). On NATS
+JetStream, a batch handler receives the messages of one native fetch, with a native maximum wait (D116). The in-memory
 transport accumulates batches with the core receive executor, so batch handlers can be tested without a broker. Other transports validate concurrency and batching against
 their own native execution support. See [configuration](../website/docs/guides/configuration.md)
 for core declarations and [Kafka](../website/docs/transports/kafka.md) for adapter configuration.

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
@@ -44,6 +45,11 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
 
         var consumer = await context.GetConsumerAsync(stream, name, token).ConfigureAwait(false);
         Validate(consumer.Info.Config, stream, name);
+
+        if (_batch is not null)
+        {
+            ValidateBatch(consumer.Info.Config, _batch, stream, name);
+        }
 
         if (deadLetterSubject is not null)
         {
@@ -172,9 +178,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     {
         try
         {
-            await (_circuit is null
-                ? ReceiveAsync(consumer, settings, loop, probe: false, pull, processing)
-                : RunCircuitAsync(consumer, loop, pull, processing)).ConfigureAwait(false);
+            await (_batch is not null ? ReceiveBatchesAsync(consumer, _batch, loop, pull, processing)
+                : _circuit is not null ? RunCircuitAsync(consumer, loop, pull, processing)
+                : ReceiveAsync(consumer, settings, loop, probe: false, pull, processing)).ConfigureAwait(false);
         }
         catch
         {
@@ -268,6 +274,8 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             throw new NotSupportedException("NATS settlement uses confirmed ACK after durable work. NAK cannot update failure headers; use in-process retries and a DeadLetterEndpoint, or native message APIs explicitly.");
         }
 
+        // A batch shares one process span, so a failed settlement marks it here instead of through its message.
+        var batchProcess = _batch is null ? null : Activity.Current;
         using var activity = (redeliver ? _nak! : _ack).Start();
         var confirmed = new AckOpts
         {
@@ -284,6 +292,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             // be retried by a parallel recovery loop: native AckWait owns redelivery.
             MessageOperationTracing.Fail(activity, "_OTHER");
             (context as DefaultMessageContext)?.CoreProcessing.RecordSettlementFailure(error);
+            MessageOperationTracing.Fail(batchProcess, "_OTHER");
 
             if (logger is not null)
             {
@@ -312,6 +321,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
 
     [LoggerMessage(Level = LogLevel.Error, Message = "NATS processing or settlement failed for {Stream}/{Consumer}; delivery remains unacknowledged and native AckWait controls redelivery.")]
     private static partial void ProcessingFailed(ILogger logger, Exception exception, string stream, string consumer);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "NATS batch processing or settlement failed for {Stream}/{Consumer}; unacknowledged messages remain in the stream and native AckWait controls redelivery.")]
+    private static partial void BatchProcessingFailed(ILogger logger, Exception exception, string stream, string consumer);
 
     internal async Task StopAsync(CancellationToken token)
     {
