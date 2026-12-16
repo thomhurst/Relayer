@@ -108,8 +108,9 @@ When the host stops, the consumer stops fetching and finishes the batch that it 
 Startup rejects combinations that batches do not support:
 
 - a wait between zero and one second
-- `MaxMsgs`, `MaxBytes`, `Expires`, `ThresholdMsgs` or `ThresholdBytes` in `Settings` that conflict with `Batch`. `Expires` is allowed with a wait of `TimeSpan.Zero`, where it limits how long one idle request stays open.
-- a size above the durable consumer's `MaxBatch` or `MaxAckPending`, or a wait above its `MaxExpires`
+- `MaxMsgs`, `MaxBytes`, `Expires`, `ThresholdMsgs` or `ThresholdBytes` in `Settings` that conflict with `Batch`. `Expires` is allowed with a wait of `TimeSpan.Zero`, where it limits how long one idle request stays open (30 seconds by default, at least one second).
+- an `IdleHeartbeat` in `Settings` above half of the batch wait, or of `Expires` with a wait of `TimeSpan.Zero`
+- a size above the durable consumer's `MaxBatch` or `MaxAckPending`, or a wait above its `MaxExpires`. With a wait of `TimeSpan.Zero`, the idle request must fit: set `Expires` in `Settings` to at most `MaxExpires` when that limit is below 30 seconds.
 - a durable consumer with the pinned-client priority policy
 - `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including the database inbox and transaction boundaries

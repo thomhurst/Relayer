@@ -382,6 +382,8 @@ public sealed class NatsBatchHandlerTests
     [Arguments("threshold", "ThresholdMsgs")]
     [Arguments("expires", "Expires")]
     [Arguments("heartbeat", "IdleHeartbeat to at most half")]
+    [Arguments("idle-expires", "Expires to at least 1 second")]
+    [Arguments("idle-heartbeat", "IdleHeartbeat to at most half")]
     [Arguments("circuit", "remove CircuitBreaker")]
     [Arguments("single-handler", "Batch requires exactly one IBatchHandler<TMessage>")]
     [Arguments("no-batch", "Add Batch(maxSize, maxWait)")]
@@ -391,8 +393,13 @@ public sealed class NatsBatchHandlerTests
         {
             Url = "nats://does-not-exist.invalid:4222"
         });
-        using var host = fixture.Host(scenario == "no-batch" ? 1 : 10, scenario == "wait" ? TimeSpan.FromMilliseconds(999) : s_second * 4,
-            batchHandler: scenario != "single-handler", configure: consumer =>
+        var wait = scenario switch
+        {
+            "wait" => TimeSpan.FromMilliseconds(999),
+            "idle-expires" or "idle-heartbeat" => TimeSpan.Zero,
+            _ => s_second * 4
+        };
+        using var host = fixture.Host(scenario == "no-batch" ? 1 : 10, wait, batchHandler: scenario != "single-handler", configure: consumer =>
             {
                 var settings = consumer.Options.Settings;
                 consumer.Options.Settings = scenario switch
@@ -402,6 +409,8 @@ public sealed class NatsBatchHandlerTests
                     "threshold" => settings with { ThresholdMsgs = 1 },
                     "expires" => settings with { Expires = s_second },
                     "heartbeat" => settings with { IdleHeartbeat = s_second * 3 },
+                    "idle-expires" => settings with { Expires = TimeSpan.FromMilliseconds(999) },
+                    "idle-heartbeat" => settings with { Expires = s_second * 4, IdleHeartbeat = s_second * 3 },
                     _ => settings
                 };
                 consumer.Options.CircuitBreaker = scenario == "circuit" ? new() : null;
@@ -454,6 +463,55 @@ public sealed class NatsBatchHandlerTests
         await using var native = await fixture.ProvisionAsync(token, ackWait: s_second * 2);
         using var host = fixture.Host(10, s_second * 2);
         await Assert.That(async () => await host.StartAsync(token)).Throws<InvalidOperationException>().WithMessageContaining("AckWait (00:00:02)");
+    }
+
+    [Test]
+    public async Task Idle_request_of_a_zero_wait_must_fit_the_live_consumer()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, maxExpires: s_second * 2);
+
+        using (var rejected = fixture.Host(10, TimeSpan.Zero))
+        {
+            // Without Settings.Expires, an idle request asks the server to wait for 30 seconds.
+            await Assert.That(async () => await rejected.StartAsync(token)).Throws<InvalidOperationException>()
+                .WithMessageContaining("Settings.Expires to at most 00:00:02");
+        }
+
+        // Receives a copy of every pull request for this consumer.
+        await using var requests = await native.SubscribeCoreAsync<byte[]>($"$JS.API.CONSUMER.MSG.NEXT.{fixture.Stream}.worker", cancellationToken: token);
+        await native.PingAsync(token);
+        using var host = fixture.Host(10, TimeSpan.Zero, configure: consumer => consumer.Options.Settings = consumer.Options.Settings with
+        {
+            Expires = s_second * 2
+        });
+        await host.StartAsync(token);
+
+        // The third request follows the first idle one, so the server accepted that one and let it expire.
+        for (var i = 0; i < 3; i++)
+        {
+            await requests.Msgs.ReadAsync(token);
+        }
+
+        await fixture.PublishAsync(1, 1, token);
+        await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).IsEquivalentTo(new[] { 1 });
+        await fixture.WaitForAcknowledgedAsync(token);
+        await host.StopAsync(token);
+    }
+
+    [Test]
+    public async Task Long_idle_request_uses_a_heartbeat_that_the_native_client_accepts()
+    {
+        using var host = new Fixture(new()).Host(10, TimeSpan.Zero, configure: consumer => consumer.Options.Settings = consumer.Options.Settings with
+        {
+            Expires = TimeSpan.FromMinutes(5)
+        });
+        var requests = NatsBatchRequests.Create(Definition(host))!;
+        await Assert.That(requests.First.Expires).IsEqualTo(TimeSpan.FromMinutes(5));
+        await Assert.That(requests.First.IdleHeartbeat).IsEqualTo(TimeSpan.FromSeconds(30));
     }
 
     [Test]
@@ -546,7 +604,8 @@ public sealed class NatsBatchHandlerTests
         } = new();
 
         // The returned connection stays usable for the whole test. It is separate from the consumer's connection.
-        internal async Task<NatsConnection> ProvisionAsync(CancellationToken token, TimeSpan? ackWait = null, bool deadLetters = true)
+        internal async Task<NatsConnection> ProvisionAsync(CancellationToken token, TimeSpan? ackWait = null, bool deadLetters = true,
+            TimeSpan maxExpires = default)
         {
             var native = new NatsConnection(options);
             _jetStream = new(native);
@@ -559,7 +618,8 @@ public sealed class NatsBatchHandlerTests
 
             await _jetStream.CreateConsumerAsync(Stream, new("worker")
             {
-                AckWait = ackWait ?? TimeSpan.FromSeconds(30)
+                AckWait = ackWait ?? TimeSpan.FromSeconds(30),
+                MaxExpires = maxExpires
             }, token);
             return native;
         }

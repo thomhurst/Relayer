@@ -39,6 +39,11 @@ internal sealed partial class NatsConsumerWorker
             throw new InvalidOperationException($"{location}: the batch wait ({batch.Wait}) exceeds the JetStream consumer's MaxExpires ({config.MaxExpires}). Raise MaxExpires or shorten the wait.");
         }
 
+        if (config.MaxExpires > TimeSpan.Zero && batch.Wait == TimeSpan.Zero && batch.First.Expires > config.MaxExpires)
+        {
+            throw new InvalidOperationException($"{location}: an idle consumer waits {batch.First.Expires} for the next message, which exceeds the JetStream consumer's MaxExpires. Set Settings.Expires to at most {config.MaxExpires}, or raise MaxExpires.");
+        }
+
         if (batch.Wait >= config.AckWait)
         {
             throw new InvalidOperationException($"{location}: the batch wait ({batch.Wait}) must be shorter than the JetStream consumer's AckWait ({config.AckWait}). Otherwise the server delivers the first messages again before the batch is handled. AckWait must cover the wait and the handling of the whole batch.");

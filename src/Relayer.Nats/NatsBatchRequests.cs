@@ -9,6 +9,8 @@ internal sealed class NatsBatchRequests
     // Native requests reject a longer heartbeat, which the client derives from waits above one minute.
     private static readonly TimeSpan s_maxHeartbeat = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_minWait = TimeSpan.FromSeconds(1);
+    // The native default, set explicitly so that startup checks the value that the server receives.
+    private static readonly TimeSpan s_idleWait = TimeSpan.FromSeconds(30);
 
     internal required int Size
     {
@@ -64,9 +66,17 @@ internal sealed class NatsBatchRequests
             throw new NotSupportedException($"NATS consumer '{consumer.Source}': remove MaxMsgs, MaxBytes, Expires, ThresholdMsgs and ThresholdBytes from Settings. Batch(maxSize, maxWait) sets the native size and wait.");
         }
 
-        if (wait != TimeSpan.Zero && settings.IdleHeartbeat is { } heartbeat && heartbeat > wait / 2)
+        // How long the server holds a request: the batch wait, or the idle request of a wait of zero.
+        var held = wait == TimeSpan.Zero ? settings.Expires ?? s_idleWait : wait;
+
+        if (held < s_minWait)
         {
-            throw new NotSupportedException($"NATS consumer '{consumer.Source}': set Settings.IdleHeartbeat to at most half of the batch wait, or remove it. The server rejects longer heartbeats.");
+            throw new NotSupportedException($"NATS consumer '{consumer.Source}': set Settings.Expires to at least 1 second, or remove it. An idle consumer waits that long for a message, and the NATS client rejects shorter waits.");
+        }
+
+        if (settings.IdleHeartbeat is { } heartbeat && heartbeat > held / 2)
+        {
+            throw new NotSupportedException($"NATS consumer '{consumer.Source}': set Settings.IdleHeartbeat to at most half of the native request's wait ({held}), or remove it. The server rejects longer heartbeats.");
         }
 
         if (consumer.Options.CircuitBreaker is not null)
@@ -74,13 +84,14 @@ internal sealed class NatsBatchRequests
             throw new NotSupportedException($"NATS consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
         }
 
+        var idleHeartbeat = settings.IdleHeartbeat ?? (held / 2 > s_maxHeartbeat ? s_maxHeartbeat : null);
         var batch = new NatsJSFetchOpts
         {
             MaxMsgs = consumer.BatchSize,
             NotificationHandler = settings.NotificationHandler,
             PriorityGroup = settings.PriorityGroup,
             Expires = wait,
-            IdleHeartbeat = settings.IdleHeartbeat ?? (wait / 2 > s_maxHeartbeat ? s_maxHeartbeat : null),
+            IdleHeartbeat = idleHeartbeat,
         };
 
         if (wait == TimeSpan.Zero)
@@ -105,8 +116,8 @@ internal sealed class NatsBatchRequests
             },
             First = new()
             {
-                Expires = settings.Expires,
-                IdleHeartbeat = settings.IdleHeartbeat,
+                Expires = held,
+                IdleHeartbeat = idleHeartbeat,
                 NotificationHandler = settings.NotificationHandler,
                 PriorityGroup = settings.PriorityGroup,
             },
