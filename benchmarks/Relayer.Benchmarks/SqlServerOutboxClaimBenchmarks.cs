@@ -32,7 +32,11 @@ public class SqlServerOutboxClaimBenchmarks
     [GlobalSetup]
     public async Task Setup()
     {
-        _options = new() { TablePrefix = "claim_" + Guid.NewGuid().ToString("N") + "_", RetainSentMessages = RetainSentMessages };
+        _options = new()
+        {
+            TablePrefix = "claim_" + Guid.NewGuid().ToString("N") + "_",
+            RetainSentMessages = RetainSentMessages
+        };
         var connectionString = Environment.GetEnvironmentVariable("RELAYER_SQLSERVER_BENCHMARK_CONNECTION")
             ?? throw new InvalidOperationException("Set RELAYER_SQLSERVER_BENCHMARK_CONNECTION to an isolated SQL Server database.");
         _connection = new(connectionString);
