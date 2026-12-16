@@ -14,7 +14,7 @@ A transport is an adapter over one native client. Each transport package depends
 | `Relayer.AmazonSqs` | Amazon SQS and SNS | `AWSSDK.SQS` and `AWSSDK.SimpleNotificationService` | [SQS receiving, native sending and topology](amazon-sqs.md), SNS publishing, SQS dead-letter management and optional SQS health implemented |
 | `Relayer.RabbitMQ` | RabbitMQ | `RabbitMQ.Client` | [Native topology, confirmed sends, receivers, dead-letter management and optional health](rabbitmq.md) implemented; optional native delays supported |
 | `Relayer.RabbitMQ.Streams` | RabbitMQ Streams | `RabbitMQ.Stream.Client` | [Native connection and stream topology](rabbitmq-streams.md) implemented; [message execution is planned](https://github.com/thomhurst/Relayer/issues/316) and awaits native graceful shutdown |
-| `Relayer.Nats` | NATS JetStream | `NATS.Client.JetStream` | [Native JetStream execution, connection, topology and optional health](nats.md) implemented; hosted performance comparison accepted in #468 |
+| `Relayer.Nats` | NATS JetStream | `NATS.Client.JetStream` | [Native JetStream execution, connection, topology, dead-letter management and optional health](nats.md) implemented; hosted performance comparison accepted in #468 |
 | `Relayer.Pulsar` (planned) | Apache Pulsar | Client assessment: DotPulsar 5.3.4 | [Implementation awaits a verified Native AOT byte-message path](pulsar.md); no adapter implemented |
 | `Relayer.GooglePubSub` | [Google Cloud Pub/Sub](google-pubsub.md) | `Google.Cloud.PubSub.V1` | Native publishing, streaming pull, durable failure copies, dead-letter management, topology and [optional health](google-pubsub.md#health) implemented; prepared-client AOT coverage |
 

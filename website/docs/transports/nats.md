@@ -126,6 +126,91 @@ Each batch has one `process` span, which contains one `ack` span for each messag
 
 Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to pause a consumer when most of its messages fail, for example because a database is down. The consumer stops pulling, so messages stay in the stream instead of going to the dead-letter subject, and one message tests recovery after the break. Relayer returns unfinished messages with a confirmed native NAK. See [consumer circuit breaking](../guides/failure-handling.md#nats-jetstream) for configuration and recovery.
 
+## Inspect and redrive dead letters
+
+Each named NATS transport registers a keyed `IDeadLetterManager`. Use it to list the dead-letter subjects of the configured consumers, look at their messages, send messages back for another try, or delete them.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using NATS.Client.Core;
+using NATS.Client.JetStream.Models;
+using Relayer;
+
+// After the host starts.
+var manager = host.Services.GetRequiredKeyedService<IDeadLetterManager>("events");
+var sources = manager.List();
+var page = await manager.PeekAsync("orders.dead", maxMessages: 20, cancellationToken: token);
+var stored = page.Messages[0].Features.GetRequired<StoredMessage>();
+var headers = page.Messages[0].Features.GetRequired<NatsHeaders>();
+
+var redriven = await manager.RedriveAsync("orders.dead",
+    message => message.MessageId == selectedMessageId,
+    maxMessages: 20, cancellationToken: token);
+var removed = await manager.PurgeAsync("orders.dead", maxMessages: 20, cancellationToken: token);
+```
+
+The source ID is the `DeadLetterEndpoint` subject. Consumers can share one, and several can share a stream. `Destination` names the streams of the consumers, because each message returns to its own subject. Calls use the transport's connection, so start the host first. The limit is 1 to 100 messages, and 20 by default.
+
+`MessageId` is the message's sequence in the dead-letter stream. `StoredMessage` holds the stored subject, sequence and time. `NatsHeaders` holds the headers, including the CloudEvents attributes and the [failure headers](../guides/failure-handling.md).
+
+Peek changes nothing in the stream. Pass `NextCursor` to read the next page; it is null at the end. Redrive and purge always start at the oldest message of the subject. A redrive filter cannot reach messages behind the first 100, so redrive or purge the earlier ones first.
+
+To serve these operations over HTTP, pass the transport name to [`MapRelayerDeadLetters`](service-bus.md#optional-http-management).
+
+### Where a redriven message goes
+
+Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so redrive accepts only a subject that a consumer of this dead-letter subject can receive. The consumer's stream must capture the subject, and the consumer's filter must match it as the stream stores it. Otherwise the call fails and the message stays in place. A wildcard does not include subjects that start with `$`, such as the JetStream API.
+
+A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`. The call fails if a subject transform of the mirror, the source or the stream that captures the subject can rewrite it. It also fails if the stream that captures the subject does not feed the consumer's stream, for example because the subject has moved to another stream. The message stays in place.
+
+Relayer cannot read the configuration of an origin in another account or JetStream domain. It sends the origin's name with the message, and JetStream accepts the message only if a stream with that name captures the subject. If several such origins are possible, the call fails.
+
+Redrive reads the configuration of the consumers and their streams, so the connection needs permission for the JetStream stream and consumer info requests.
+
+Copies from earlier Relayer versions do not have this header. Redrive then uses the consumer's filter if it is one literal subject, such as `orders.placed`. With a wildcard, several filters or no filter, the call fails and the message stays in place. The same applies if a stream transform rewrites the dead-letter subject. Use the filter argument to leave these messages out.
+
+:::warning Every consumer of the subject receives the message
+
+JetStream cannot publish to one consumer. A redriven message goes to every consumer whose filter matches the subject, including those that handled it before. Keep all of those handlers idempotent.
+
+:::
+
+If the consumer's own stream has a subject transform, the consumer receives the rewritten subject, and redrive publishes to that one. Publishing applies the transform again. The call fails and the message stays in place when the stream does not capture that subject, when the consumer's filter does not match the result, or when the transform's destination is a template such as `orders.processed.>`. Leave such messages out with the filter argument, and publish them again yourself to a subject that the stream captures.
+
+### Redrive and purge
+
+Redrive passes each message to the filter once. It publishes each selected message, waits for the JetStream acknowledgement, and only then deletes the dead-letter copy. The new message keeps the body, the headers and the creation trace context. Relayer removes the same native publish controls as for [dead-letter copies](#native-access-and-tracing), such as `Nats-Msg-Id` and `Nats-TTL`. It then sets `Nats-Expected-Stream` to the stream that must accept the message.
+
+A failed publish, an exception in the filter, or a cancellation ends the call with that exception. The current message and the remaining messages stay in place. Messages that were already redriven are not rolled back. Fix the cause of the failure first: a message that fails again goes back to the dead-letter subject.
+
+Redrive is at-least-once. If JetStream accepts the message but does not confirm the deletion, the error names the message, and another redrive can send it again.
+
+Purge permanently deletes at most `maxMessages` of the oldest messages of the subject. It does not touch other subjects in the stream.
+
+A stream with `DenyDelete` rejects redrive, and a stream with `DenyPurge` rejects purge. A `Sealed` stream rejects both. Relayer checks this before it changes anything and names the setting.
+
+A dead-letter subject that a stream transform rewrites works when the destination is literal. With a template destination, such as `archive.>`, Relayer cannot tell which messages belong to the subject, and the call fails.
+
+The call also fails if the transform can store another subject of the stream under the same stored subject. For example, a transform from `dead.*` to `archive.dead` merges `dead.orders` and `dead.billing`, so purging one would delete the messages of the other. Nothing is read or changed. Store each dead-letter subject under its own subject.
+
+### Permissions
+
+The connection needs permission to publish to these subjects, or to the equivalent ones under a custom JetStream API prefix:
+
+| Subject | Used by |
+| --- | --- |
+| `$JS.API.STREAM.NAMES` | Every operation |
+| `$JS.API.STREAM.INFO.<dead-letter stream>` | Every operation |
+| `$JS.API.STREAM.MSG.GET.<dead-letter stream>` | Every operation |
+| `$JS.API.STREAM.MSG.DELETE.<dead-letter stream>` | Redrive |
+| `$JS.API.STREAM.PURGE.<dead-letter stream>` | Purge |
+| `$JS.API.STREAM.INFO.<consumer's stream>` | Redrive |
+| `$JS.API.CONSUMER.INFO.<stream>.<consumer>` | Redrive |
+| `$JS.API.STREAM.INFO.<origin stream>` | Redrive for a consumer on a mirror or a stream with sources. Includes the streams between the consumer's stream and the origin |
+| The original subjects | Redrive |
+
+Grant the delete permission before you redrive. Without it, each redrive publishes the message again and the dead-letter copy stays.
+
 ## Health
 
 Reference `Relayer.Nats.HealthChecks` alongside `Relayer.HealthChecks` and register before host startup:
