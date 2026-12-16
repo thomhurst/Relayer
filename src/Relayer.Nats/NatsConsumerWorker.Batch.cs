@@ -1,0 +1,94 @@
+using NATS.Client.JetStream;
+using NATS.Client.JetStream.Models;
+using Relayer.Transports;
+
+namespace Relayer.Nats;
+
+// The batch pipeline's ProcessBatchAsync.
+internal delegate ValueTask NatsBatchReceiveDelegate(ReadOnlyMemory<NatsDelivery> deliveries, Memory<Disposition> dispositions,
+    CancellationToken cancellationToken);
+
+// Runs a batch handler on native fetches. The pipeline settles every message of a batch separately through SettleContextAsync.
+internal sealed partial class NatsConsumerWorker
+{
+    private NatsBatchRequests? _batch;
+    private NatsBatchReceiveDelegate? _receiveBatch;
+
+    internal void ConfigureBatch(NatsBatchRequests batch, NatsBatchReceiveDelegate receive)
+    {
+        _batch = batch;
+        _receiveBatch = receive;
+    }
+
+    internal static void ValidateBatch(ConsumerConfig config, NatsBatchRequests batch, string stream, string name)
+    {
+        var location = $"NATS consumer '{stream}/{name}'";
+
+        if (config.PriorityPolicy == ConsumerConfigPriorityPolicy.PinnedClient)
+        {
+            throw new NotSupportedException($"{location}: remove Batch and use IHandler<TMessage>, or choose another PriorityPolicy. The NATS client cannot fetch batches from a consumer with the pinned-client policy.");
+        }
+
+        if ((config.MaxBatch > 0 && batch.Size > config.MaxBatch) || (config.MaxAckPending > 0 && batch.Size > config.MaxAckPending))
+        {
+            throw new InvalidOperationException($"{location}: a batch of {batch.Size} can never fill, because the JetStream consumer allows MaxBatch={config.MaxBatch} and MaxAckPending={config.MaxAckPending}. Raise those limits or lower the batch size.");
+        }
+
+        if (config.MaxExpires > TimeSpan.Zero && batch.Wait > config.MaxExpires)
+        {
+            throw new InvalidOperationException($"{location}: the batch wait ({batch.Wait}) exceeds the JetStream consumer's MaxExpires ({config.MaxExpires}). Raise MaxExpires or shorten the wait.");
+        }
+
+        if (config.MaxExpires > TimeSpan.Zero && batch.Wait == TimeSpan.Zero && batch.First.Expires > config.MaxExpires)
+        {
+            throw new InvalidOperationException($"{location}: an idle consumer waits {batch.First.Expires} for the next message, which exceeds the JetStream consumer's MaxExpires. Set Settings.Expires to at most {config.MaxExpires}, or raise MaxExpires.");
+        }
+
+        if (batch.Wait >= config.AckWait)
+        {
+            throw new InvalidOperationException($"{location}: the batch wait ({batch.Wait}) must be shorter than the JetStream consumer's AckWait ({config.AckWait}). Otherwise the server delivers the first messages again before the batch is handled. AckWait must cover the wait and the handling of the whole batch.");
+        }
+    }
+
+    private async Task ReceiveBatchesAsync(INatsJSConsumer consumer, NatsBatchRequests batch, int loop, CancellationToken pull, CancellationToken processing)
+    {
+        var active = _active;
+        var dispositions = new Disposition[batch.Size];
+        using var receiver = new NatsBatchReceiver(consumer, batch, pull);
+
+        while (!pull.IsCancellationRequested)
+        {
+            if (await receiver.ReceiveAsync().ConfigureAwait(false) == 0)
+            {
+                continue;
+            }
+
+            if (active is not null)
+            {
+                Volatile.Write(ref active[loop], _clock!.GetUtcNow().UtcTicks);
+            }
+
+            try
+            {
+                await _receiveBatch!(receiver.Deliveries, dispositions, processing).ConfigureAwait(false);
+            }
+            catch (Exception error) when (!processing.IsCancellationRequested)
+            {
+                // The messages that were not acknowledged before the failure stay with native AckWait.
+                if (logger is not null)
+                {
+                    BatchProcessingFailed(logger, error, stream, name);
+                }
+            }
+            finally
+            {
+                receiver.Clear();
+
+                if (active is not null)
+                {
+                    Volatile.Write(ref active[loop], 0);
+                }
+            }
+        }
+    }
+}

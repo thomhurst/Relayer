@@ -28,6 +28,7 @@
     "AmazonSendCancellationFlociTests",
     "OrderRecoveryTests(OrderRecoveryFixture)",
     "NatsAllocationTests",
+    "NatsBatchHandlerTests",
     "NatsBatchTracingTests",
     "NatsCircuitTests",
     "NatsConformanceTests",

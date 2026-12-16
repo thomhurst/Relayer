@@ -63,7 +63,7 @@ When tracing is enabled, a batch for one subject emits a logical send span with 
 
 Receivers require durable pull consumers with explicit per-message acknowledgement, full payloads and unlimited `MaxDeliver`. Unsupported modes fail before consumption: auto/no acknowledgement can settle before durable work, and finite `MaxDeliver` can strand a poison message before its durable failure copy succeeds. Native flow control, delivery attempts, reconnect and acknowledgement timing remain NATS behavior. Configure `AckWait` for the processing duration, or call native `AckProgressAsync` through the delivery feature for long work; Relayer adds no renewal loop.
 
-`consumer.Options.Settings` passes native `NatsJSConsumeOpts` unchanged. `DrainOnCancel = true` is required and enabled by default. `Concurrency(n)` starts `n` native pull enumerations against the durable consumer, each processing one delivery at a time. Native buffer limits apply per enumeration. Shutdown requests pull cancellation for every durable consumer before waiting for workers to drain. JetStream drains through its native protocol. When the stop deadline expires, Relayer cancels the token of every running handler and `StopAsync` reports the cancellation. Disposing the transport afterwards waits for those handlers to end and does not report it again. Incomplete work remains available for native redelivery.
+`consumer.Options.Settings` passes native `NatsJSConsumeOpts` unchanged. `DrainOnCancel = true` is required and enabled by default. `Concurrency(n)` starts `n` native pull enumerations against the durable consumer, each processing one delivery at a time. To handle several messages in one call, use a [batch handler](#batch-handlers). Native buffer limits apply per enumeration. Shutdown requests pull cancellation for every durable consumer before waiting for workers to drain. JetStream drains through its native protocol. When the stop deadline expires, Relayer cancels the token of every running handler and `StopAsync` reports the cancellation. Disposing the transport afterwards waits for those handlers to end and does not report it again. Incomplete work remains available for native redelivery.
 
 Hosted NATS keeps its connection open until all hosted services finish `StopAsync`, including for send-only registrations. Handlers in other hosted consumers can flush buffered JetStream sends within the shutdown deadline, even when services stop concurrently.
 If shutdown starts with an expired token, NATS can still begin shutdown when no other transport lifecycle operation is running. It requests pull cancellation and closes the connection in `StoppedAsync` when all consumers have drained, including for send-only registrations.
@@ -79,6 +79,48 @@ Relayer checks literal transform destinations. If the transform applies to the d
 This check requires permission to request `$JS.API.STREAM.NAMES` when a dead-letter subject is configured and `$JS.API.STREAM.INFO.<stream>` when the consumer's own stream captures it. With a custom JetStream API prefix, grant the equivalent permissions under that prefix.
 
 JetStream NAK cannot persist changed failure headers. Portable `RedeliveryDelays` and portable manual retry therefore fail explicitly; use in-process retries and durable dead-letter copies. Native NAK remains accessible through `context.Nats().Message`. Relayer does not advertise native dead-lettering with error metadata, portable keyed ordering, native transactions, scheduled sends or tombstones. Use the durable outbox for scheduling. Subject/stream order remains native, without a portable per-key guarantee.
+
+### Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call, for example to write them to a database together:
+
+```csharp
+nats.Consume("audit", consumer =>
+{
+    consumer.Options.Stream = "events";
+    consumer.Batch(100, TimeSpan.FromSeconds(2)); // Up to 100 messages, after at most 2 seconds.
+    consumer.Failures(new() { DeadLetterEndpoint = "events.dead" });
+    consumer.Handler<AuditHandler>();
+});
+```
+
+A batch holds the messages of one native fetch, and `Concurrency` sets how many batches run at once. `Batch` sets the native `MaxMsgs` and `Expires`:
+
+- **A wait of at least one second** runs the handler when the batch is full or the wait ends, whichever is first. The wait starts when Relayer asks for the batch, not when its first message arrives. The NATS client does not support shorter waits.
+- **`TimeSpan.Zero`** runs the handler with the messages that are ready. When none is ready, the server holds one request until the next message arrives, so an idle consumer does not poll.
+
+**`AckWait` on the durable consumer must cover the wait and the whole batch:** the handler call, its in-process retries and their delays, dead-letter copies and the acknowledgements. Relayer does not extend it. If it expires first, NATS delivers the messages again. Startup fails if the wait alone is not shorter than `AckWait`.
+
+Failures are handled per message. Items marked with `item.Fail(error)`, unreadable bodies and unknown message types are retried or copied to the dead-letter subject, and the other messages succeed. After every message has an outcome, Relayer confirms each one with its own acknowledgement. If one acknowledgement fails, only that message returns after `AckWait`. If a dead-letter copy cannot be written, or the host's stop deadline passes, the messages that are not yet acknowledged return. Handlers must therefore tolerate repeats of messages that had already succeeded.
+
+When the host stops, the consumer stops fetching and finishes the batch that it has received. If a batch is still filling, Relayer gives it up to one second to finish and then handles what arrived. A message that the server sends at the moment when an idle consumer stops can return after `AckWait`.
+
+Startup rejects combinations that batches do not support:
+
+- a wait between zero and one second
+- `MaxMsgs`, `MaxBytes`, `Expires`, `ThresholdMsgs` or `ThresholdBytes` in `Settings` that conflict with `Batch`. `Expires` is allowed with a wait of `TimeSpan.Zero`, where it limits how long one idle request stays open (30 seconds by default, at least one second).
+- an `IdleHeartbeat` in `Settings` above half of the batch wait, or of `Expires` with a wait of `TimeSpan.Zero`
+- a size above the durable consumer's `MaxBatch` or `MaxAckPending`, or a wait above its `MaxExpires`. With a wait of `TimeSpan.Zero`, the idle request must fit: set `Expires` in `Settings` to at most `MaxExpires` when that limit is below 30 seconds.
+- a durable consumer with the pinned-client priority policy
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+
+If the server stops answering for the consumer, for example because the consumer was deleted, Relayer retries with a growing delay. After `Settings.MaxConsecutive503Errors` attempts (default 10) the consumer fails, as a single-message consumer does.
+
+Each batch has one `process` span, which contains one `ack` span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded. The [liveness check](#health) measures the time of a whole batch.
 
 ### Consumer failure circuit
 
@@ -141,6 +183,6 @@ If a standalone JetStream server rejects a stream configured with more than one 
 
 [D52](https://github.com/thomhurst/Relayer/blob/main/docs/decisions.md#d52-allocations-a-native-api-requires-count-as-native-client-cost) classifies strings required by `NatsHeaders` for changing CloudEvents attributes as native-client cost. The native receive API also boxes JetStream deliveries and materializes raw payload memory. Relayer retains at most 64 reusable send operations per subject, each owning its native header dictionary and publication continuation. Completion state returns to that endpoint after the caller consumes the send, including when initiation and completion run on different threads. Overflow allocates additional operations and header dictionaries; retention stays bounded. Settlement state uses the runtime async pool. These mechanisms do not establish whole-path allocation parity or waive the performance budget.
 
-`NatsSendBenchmarks` compares native publication and the full Relayer JSON/CloudEvents send path with matching native header conversions (`NATS_URL` selects the real server). `NatsReceiveBenchmarks` compares already-delivered JSON dispatch with the core receive path. `NatsWireReceiveBenchmarks` additionally compares real native pull, JSON dispatch and confirmed ACK paths, preparing publications outside each measured iteration. All use `MemoryDiagnoser`; local results are diagnostic. Allocation tests pin header conversion against equivalent native string conversion. [nats.net#1285](https://github.com/nats-io/nats.net/issues/1285) requests byte-backed headers as an optimization, not an execution prerequisite.
+`NatsSendBenchmarks` compares native publication and the full Relayer JSON/CloudEvents send path with matching native header conversions (`NATS_URL` selects the real server). `NatsReceiveBenchmarks` compares already-delivered JSON dispatch with the core receive path. `NatsWireReceiveBenchmarks` additionally compares real native pull, JSON dispatch and confirmed ACK paths, preparing publications outside each measured iteration. `NatsBatchHandlerBenchmarks` compares a [batch handler](#batch-handlers) with a raw client that fetches, deserializes, handles and confirms the same batch. All use `MemoryDiagnoser`; local results are diagnostic. Allocation tests pin header conversion against equivalent native string conversion. [nats.net#1285](https://github.com/nats-io/nats.net/issues/1285) requests byte-backed headers as an optimization, not an execution prerequisite.
 
 Real-server tests cover topology, read-only configuration checks, recovery, hosted failure copies and every applicable reusable conformance case; unsupported capabilities skip explicitly. Outage recovery failures report the outstanding message values. The NATS fixture captures native connection logs and snapshots worker completion, connection state and consumer pending/acknowledgement counts after scenario shutdown. Set `NATS_URL` when running the Native AOT smoke to exercise real JSON send/receive and confirmed settlement.

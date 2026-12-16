@@ -343,7 +343,7 @@ Check these settings before you enable the circuit:
 
 ### NATS JetStream
 
-NATS JetStream consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+NATS JetStream consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/nats.md#batch-handlers):
 
 ```csharp
 nats.Consume("orders-worker", consumer =>
