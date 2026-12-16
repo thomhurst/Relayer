@@ -545,7 +545,7 @@ inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead`
 meaning as in the [PostgreSQL lookup](postgres-store.md#find-a-missing-message), which also explains how to look up one
 destination of a message that was sent to several.
 
-`not present` means that the message was never committed or was already sent. Only PostgreSQL can keep a history of sent
+`not present` means that the message was never committed or was already sent. Only PostgreSQL and SQL Server can keep a history of sent
 messages, so the tool rejects `--sent-history` here. Receipts are returned even when the outbox row is gone, until
 [inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
 with the consumer name.

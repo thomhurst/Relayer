@@ -12,7 +12,7 @@ internal static class MessageLocateCommand
 {
     internal const string Usage = """
         dotnet relayer message locate --id <UUID> [--provider postgres] [--schema public] [--prefix relayer_] [--sent-history] (uses RELAYER_POSTGRES_CONNECTION_STRING)
-        dotnet relayer message locate --id <UUID> --provider sqlserver [--schema dbo] [--prefix relayer_] (uses RELAYER_SQLSERVER_CONNECTION_STRING)
+        dotnet relayer message locate --id <UUID> --provider sqlserver [--schema dbo] [--prefix relayer_] [--sent-history] (uses RELAYER_SQLSERVER_CONNECTION_STRING)
         dotnet relayer message locate --id <UUID> --provider mysql [--prefix relayer_] (uses RELAYER_MYSQL_CONNECTION_STRING)
         """;
 
@@ -78,9 +78,9 @@ internal static class MessageLocateCommand
             return RelayerCommand.Fail(error, $"Unknown provider: {provider}. {RelayerCommand.SupportedProviders}");
         }
 
-        if (sentHistory && provider != "postgres")
+        if (sentHistory && provider == "mysql")
         {
-            return RelayerCommand.Fail(error, $"--sent-history is not supported with --provider {provider}. Only PostgreSQL keeps sent history.");
+            return RelayerCommand.Fail(error, "--sent-history is not supported with --provider mysql. Only PostgreSQL and SQL Server can keep sent history.");
         }
 
         if (schema is not null && provider == "mysql")
@@ -104,10 +104,10 @@ internal static class MessageLocateCommand
         {
             Write(output, provider switch
             {
-                "sqlserver" => await FindSqlServerAsync(connectionString, schema, prefix, messageId).ConfigureAwait(false),
+                "sqlserver" => await FindSqlServerAsync(connectionString, schema, prefix, sentHistory, messageId).ConfigureAwait(false),
                 "mysql" => await FindMySqlAsync(connectionString, prefix, messageId).ConfigureAwait(false),
                 _ => await FindPostgreSqlAsync(connectionString, schema, prefix, sentHistory, messageId).ConfigureAwait(false)
-            }, keepsHistory: provider == "postgres");
+            }, keepsHistory: provider != "mysql");
             return 0;
         }
         catch (ArgumentException exception)
@@ -138,15 +138,16 @@ internal static class MessageLocateCommand
             found.EarlierRows, [.. found.InboxReceipts.Select(static receipt => (receipt.Consumer, receipt.ProcessedAt))]);
     }
 
-    private static async Task<Location> FindSqlServerAsync(string connectionString, string? schema, string prefix, Guid messageId)
+    private static async Task<Location> FindSqlServerAsync(string connectionString, string? schema, string prefix, bool sentHistory, Guid messageId)
     {
         var found = await new SqlServerMessageLookup(connectionString, new()
         {
             Schema = schema,
-            TablePrefix = prefix
+            TablePrefix = prefix,
+            RetainSentMessages = sentHistory
         }).FindAsync(messageId).ConfigureAwait(false);
         return new(found.MessageId, found.State, found.Destination, found.DeliverAt, found.ClaimToken, found.ClaimExpiresAt,
-            found.Attempts, found.LastError, SentAt: null, found.FailedAt, found.Lane, found.LaneOwner, found.LaneExpiresAt,
+            found.Attempts, found.LastError, found.SentAt, found.FailedAt, found.Lane, found.LaneOwner, found.LaneExpiresAt,
             found.EarlierRows, [.. found.InboxReceipts.Select(static receipt => (receipt.Consumer, receipt.ProcessedAt))]);
     }
 

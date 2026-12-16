@@ -35,6 +35,12 @@ public sealed class SqlServerOutboxOptions
         get; init;
     } = 32;
 
+    /// <summary>Retain sent IDs, destinations and completion times. Disabled by default; enable on every dispatcher and maintenance worker for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Prefix for table and index names.</summary>
     public string TablePrefix
     {

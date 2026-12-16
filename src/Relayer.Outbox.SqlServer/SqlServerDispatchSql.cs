@@ -2,6 +2,14 @@ namespace Relayer.Outbox.SqlServer;
 
 internal static class SqlServerDispatchSql
 {
+    // Only a row that this statement deletes is recorded, so a worker that lost its claim records nothing.
+    internal static string Complete(SqlServerOutboxOptions options, string fenced, string now)
+    {
+        var output = options.RetainSentMessages
+            ? $" OUTPUT deleted.id, deleted.destination, {now} INTO {SqlServerOutboxSchema.SentTable(options)} (id, destination, sent_at)" : "";
+        return $"DELETE FROM {SqlServerOutboxSchema.Table(options)}{output} WHERE {fenced}";
+    }
+
     // Native clients own retries within a send. Persist the next eligible time after they fail,
     // using the existing claim fence and due-time barrier rather than an in-process retry loop.
     // Guard POWER itself: SQL may evaluate it before selecting the outer CASE branch.

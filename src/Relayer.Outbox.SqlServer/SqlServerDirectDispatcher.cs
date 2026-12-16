@@ -10,6 +10,8 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
 {
     private readonly SqlServerOutboxStore _store;
     private readonly string _claimSql;
+    private readonly string _connectionString;
+    private readonly SqlServerOutboxOptions _storeOptions;
     private readonly Func<Exception, bool>? _retrySendFailure;
     private long _recoveredCompletions;
     private List<Guid>? _recoveredIds;
@@ -28,6 +30,8 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         : base(options.QueueCapacity, options.BatchSize, options.ClaimDuration, transports, logger, instrumentation, timeProvider ?? TimeProvider.System)
     {
         _store = store ?? new(connectionString, storeOptions);
+        _connectionString = connectionString;
+        _storeOptions = storeOptions;
         _retrySendFailure = storeOptions.RetrySendFailure;
         _target = new(ValidateConnectionString(connectionString));
         _schema = storeOptions.Schema ?? "dbo";
@@ -38,6 +42,12 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         {
             _ordered = ordered;
         }
+    }
+
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await SqlServerSentHistory.ValidateWorkerAsync(_connectionString, _storeOptions, cancellationToken).ConfigureAwait(false);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal void ValidateStore(string? schema, string prefix)

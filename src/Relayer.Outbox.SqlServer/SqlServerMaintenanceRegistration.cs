@@ -13,7 +13,7 @@ namespace Relayer.Outbox.SqlServer;
 
 public static partial class SqlServerOutboxServiceCollectionExtensions
 {
-    /// <summary>Registers leased unordered recovery and bounded dead-row/inbox retention against existing tables.</summary>
+    /// <summary>Registers leased unordered recovery and bounded dead-row, inbox and sent-history retention against existing tables.</summary>
     /// <remarks>Use the same schema and prefix as the writer. Unordered sends with a delivery time need this worker. Ordered recovery requires the ordered lane dispatcher.</remarks>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported.")]
@@ -25,7 +25,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         _ = SqlServerDirectDispatcher.ValidateConnectionString(connectionString);
         options ??= new();
-        _ = options.Validate();
+        var store = options.Validate();
 
         foreach (var descriptor in services)
         {
@@ -35,6 +35,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             }
         }
 
+        SqlServerSentHistory.Register(services, connectionString, store);
         services.AddOptions<SqlServerMaintenanceOptions>(name);
         services.AddSingleton(new MaintenanceRegistration(name, options));
         services.TryAddSingleton<IOptionsFactory<SqlServerMaintenanceOptions>>(provider => new MaintenanceOptionsFactory(
@@ -68,6 +69,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             Schema = configuration[nameof(defaults.Schema)],
             TablePrefix = configuration[nameof(defaults.TablePrefix)] ?? defaults.TablePrefix,
             MaxDispatchAttempts = ReadValue(nameof(defaults.MaxDispatchAttempts), defaults.MaxDispatchAttempts),
+            RetainSentMessages = ReadValue(nameof(defaults.RetainSentMessages), defaults.RetainSentMessages),
             BatchSize = ReadValue(nameof(defaults.BatchSize), defaults.BatchSize),
             CleanupBatchLimit = ReadValue(nameof(defaults.CleanupBatchLimit), defaults.CleanupBatchLimit),
             RecoveryDelay = ReadValue(nameof(defaults.RecoveryDelay), defaults.RecoveryDelay),
@@ -76,7 +78,8 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             ClaimDuration = ReadValue(nameof(defaults.ClaimDuration), defaults.ClaimDuration),
             CleanupInterval = ReadValue(nameof(defaults.CleanupInterval), defaults.CleanupInterval),
             DeadRetention = ReadRetention(nameof(defaults.DeadRetention), defaults.DeadRetention),
-            InboxRetention = ReadRetention(nameof(defaults.InboxRetention), defaults.InboxRetention)
+            InboxRetention = ReadRetention(nameof(defaults.InboxRetention), defaults.InboxRetention),
+            SentRetention = ReadValue(nameof(defaults.SentRetention), defaults.SentRetention)
         });
 
         T ReadValue<T>(string key, T fallback) where T : IParsable<T>

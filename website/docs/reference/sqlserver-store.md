@@ -289,7 +289,7 @@ configuration remains separate from this worker.
 ## Recovery, poison rows and retention
 
 Deploy `SqlServerOutboxSchema.CreateScript(options)` explicitly, including on existing stores: it now
-creates missing `outbox_dead` and `leases` tables and retention indexes without changing existing columns.
+creates missing `outbox_dead`, `outbox_sent` and `leases` tables and retention indexes without changing existing columns.
 Register a named worker using the connection string and store settings from the direct-dispatch example:
 
 ```csharp
@@ -409,6 +409,48 @@ retained row counts and database load.
 System-clock idle waits round fractional milliseconds up. A custom `TimeProvider`
 with finer timer precision receives the exact remaining wait.
 
+### Sent-message history
+
+By default the worker deletes a row after the broker accepts its message, and nothing records that it was sent. To keep a
+small record of each sent message, set `RetainSentMessages = true` on the `SqlServerOutboxOptions` passed to direct
+dispatch and to every durable store, and on `SqlServerOrderedDispatchOptions` and `SqlServerMaintenanceOptions`:
+
+```csharp
+services.AddRelayerSqlServerDirectDispatch("orders", connectionString,
+    new SqlServerOutboxOptions { RetainSentMessages = true });
+services.AddRelayerSqlServerMaintenance("orders", connectionString,
+    new SqlServerMaintenanceOptions
+    {
+        RetainSentMessages = true,
+        SentRetention = TimeSpan.FromDays(7)
+    });
+```
+
+With `UseSqlServerOutbox<TContext>`, set it on the ordered dispatch and maintenance options; direct dispatch then uses it
+too. Registration fails when workers in one application use different values for the same server, database, schema and
+table prefix. Relayer cannot compare workers in separate processes, so configure those identically yourself.
+
+Rerun the [schema script](#deployment-and-registration) before you enable the option on an existing database, or call
+`CreateRelayerSqlServerSchema` from a new [EF Core migration](ef-core-outbox.md#sql-server-migration). The script adds the
+`outbox_sent` table, which holds only the message ID, destination and `sent_at`.
+
+The worker records the message in the same SQL statement that deletes its row, so a worker that lost its claim records
+nothing, and a pass that rolls back keeps neither change. A message that is sent again after a crash has one record. If
+your application reuses a message ID, each completed send has its own record.
+
+SQL Server does not allow enabled triggers, foreign keys or check constraints on a table that this kind of statement
+writes to. Do not add them to `outbox_sent`. Every worker login needs `INSERT` on the table, and the maintenance login
+also needs `SELECT` and `DELETE`. Each worker runs a completion that matches no rows when it starts. A missing table, a missing
+permission or a trigger therefore fails startup instead of failing after a message was sent.
+
+Maintenance deletes records older than `SentRetention` (seven days by default, and always positive) with the batch limits
+described above. Keep maintenance running with `RetainSentMessages` enabled while records exist. If you disable the
+option, existing records stay until you delete them.
+
+When the option is disabled, workers run the same SQL as before and do not need the table. When it is enabled, each
+message adds one metadata row and one index entry in the same round trip. `SqlServerOutboxClaimBenchmarks` and
+`SqlServerOrderedDispatchBenchmarks` compare both settings. [Message lookup](#find-a-missing-message) can report these
+records.
 
 ## Storage and UUID ordering
 
@@ -547,12 +589,18 @@ dotnet relayer message locate --provider sqlserver --id 01900000-0000-7000-8000-
 ```
 
 The result contains the state, destination, due time, claim, attempts, last error, failure time, lane details and
-inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead` or `not present`. These have the same
+inbox receipts. The state is `pending`, `scheduled`, `claimed`, `parked`, `dead`, `sent` or `not present`. These have the same
 meaning as in the [PostgreSQL lookup](postgres-store.md#find-a-missing-message), which also explains how to look up one
 destination of a message that was sent to several.
 
-`not present` means that the message was never committed or was already sent. Only PostgreSQL can keep a history of sent
-messages, so the tool rejects `--sent-history` here. Receipts are returned even when the outbox row is gone, until
+`sent` needs [sent-message history](#sent-message-history). Set `RetainSentMessages = true` on the lookup options, or pass
+`--sent-history` to the tool. The result then has the destination and `SentAt` (the tool prints `Sent:`). It means that the
+broker accepted the message and the worker completed the row, not that a consumer processed the message. If the history
+table is missing, the lookup fails and says how to create it. When an application reuses a message ID, a current outbox or
+dead row comes first, then the latest send.
+
+`not present` means that the message was never committed, or that it was sent and has no record: history is disabled, was
+not requested in this lookup, or has expired. Receipts are returned even when the outbox row is gone, until
 [inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
 with the consumer name.
 
@@ -566,7 +614,8 @@ on the database:
   the lookup waits for that send, up to the connection string's `Command Timeout`. Sends of other messages do not delay it. Lane
   details can include a lease that its worker has not committed yet.
 
-The database principal needs `SELECT` on the outbox, dead, `ordered_leases` and inbox tables. Calls inside an ambient
+The database principal needs `SELECT` on the outbox, dead, `ordered_leases` and inbox tables, and on `outbox_sent` when
+you request sent history. Calls inside an ambient
 `TransactionScope` are rejected. Results include destinations, consumer names, claim tokens and error text, so authorize
 access before you expose them.
 

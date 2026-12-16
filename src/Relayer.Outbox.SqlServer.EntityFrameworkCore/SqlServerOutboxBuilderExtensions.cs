@@ -17,6 +17,7 @@ public static class SqlServerOutboxBuilderExtensions
     /// The worker options tune direct dispatch, ordered dispatch and maintenance. Schema, table prefix, lanes, the ordered
     /// lease duration and the attempt limit come from <paramref name="options"/>; leave them unset on the worker options.
     /// Set RetrySendFailure to the same delegate on the ordered dispatch and maintenance options; direct dispatch uses it too.
+    /// RetainSentMessages must also match on those options, and it then applies to direct dispatch.
     /// </remarks>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
@@ -58,13 +59,21 @@ public static class SqlServerOutboxBuilderExtensions
             throw new ArgumentException("Set RetrySendFailure to the same delegate on the ordered dispatch and maintenance options.", nameof(maintenance));
         }
 
+        var retainSent = maintenanceSettings.RetainSentMessages;
+
+        if (orderedSettings.RetainSentMessages != retainSent)
+        {
+            throw new ArgumentException("Set RetainSentMessages to the same value on the ordered dispatch and maintenance options.", nameof(maintenance));
+        }
+
         var store = new SqlServerOutboxOptions
         {
             Schema = writer.Schema,
             TablePrefix = writer.TablePrefix,
             Lanes = writer.Lanes,
             MaxDispatchAttempts = writer.MaxDispatchAttempts,
-            RetrySendFailure = retrySendFailure
+            RetrySendFailure = retrySendFailure,
+            RetainSentMessages = retainSent
         };
         var ordered = new SqlServerOrderedDispatchOptions
         {
@@ -75,7 +84,8 @@ public static class SqlServerOutboxBuilderExtensions
             MaxDispatchAttempts = writer.MaxDispatchAttempts,
             PollInterval = orderedSettings.PollInterval,
             BatchSize = orderedSettings.BatchSize,
-            RetrySendFailure = retrySendFailure
+            RetrySendFailure = retrySendFailure,
+            RetainSentMessages = retainSent
         };
         var recovery = new SqlServerMaintenanceOptions
         {
@@ -83,6 +93,7 @@ public static class SqlServerOutboxBuilderExtensions
             TablePrefix = writer.TablePrefix,
             MaxDispatchAttempts = writer.MaxDispatchAttempts,
             RetrySendFailure = retrySendFailure,
+            RetainSentMessages = retainSent,
             BatchSize = maintenanceSettings.BatchSize,
             CleanupBatchLimit = maintenanceSettings.CleanupBatchLimit,
             RecoveryDelay = maintenanceSettings.RecoveryDelay,
@@ -91,7 +102,8 @@ public static class SqlServerOutboxBuilderExtensions
             ClaimDuration = maintenanceSettings.ClaimDuration,
             CleanupInterval = maintenanceSettings.CleanupInterval,
             DeadRetention = maintenanceSettings.DeadRetention,
-            InboxRetention = maintenanceSettings.InboxRetention
+            InboxRetention = maintenanceSettings.InboxRetention,
+            SentRetention = maintenanceSettings.SentRetention
         };
         // Validate before mutating the service collection.
         _ = new SqlServerOutboxConfiguration(writer);

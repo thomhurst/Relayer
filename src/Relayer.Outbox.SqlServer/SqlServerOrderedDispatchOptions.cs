@@ -47,6 +47,12 @@ public sealed class SqlServerOrderedDispatchOptions
         get; init;
     }
 
+    /// <summary>Retain sent IDs, destinations and completion times. Must match every other dispatcher and maintenance worker for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Maximum sequential sends in one bounded lane transaction.</summary>
     public int BatchSize
     {
@@ -78,7 +84,7 @@ public sealed class SqlServerOrderedDispatchOptions
             throw new ArgumentOutOfRangeException(nameof(PollInterval), "PollInterval must be at least 1 ms and less than LeaseDuration / 3.");
         }
 
-        var store = new SqlServerOutboxOptions { Schema = Schema, TablePrefix = TablePrefix, Lanes = Lanes };
+        var store = new SqlServerOutboxOptions { Schema = Schema, TablePrefix = TablePrefix, Lanes = Lanes, RetainSentMessages = RetainSentMessages };
         _ = SqlServerOutboxSchema.CreateScript(store);
         return store;
     }

@@ -92,7 +92,7 @@ public class SqlServerOutboxReadBenchmarks
 
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
-        await using var command = new SqlCommand($"DROP TABLE IF EXISTS [dbo].[{_options.TablePrefix}outbox], [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}outbox_dead], [dbo].[{_options.TablePrefix}leases]", connection);
+        await using var command = new SqlCommand($"DROP TABLE IF EXISTS [dbo].[{_options.TablePrefix}outbox], [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}outbox_dead], [dbo].[{_options.TablePrefix}outbox_sent], [dbo].[{_options.TablePrefix}leases]", connection);
         await command.ExecuteNonQueryAsync();
     }
 }

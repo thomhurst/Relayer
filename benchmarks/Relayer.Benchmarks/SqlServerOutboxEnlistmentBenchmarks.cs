@@ -226,7 +226,7 @@ public class SqlServerOutboxCommitBenchmarks
     {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
-        await using var drop = new SqlCommand($"DROP TABLE IF EXISTS [dbo].[{_options.TablePrefix}batch_log], {_table}, [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}leases], [dbo].[{_options.TablePrefix}ordered_leases], [dbo].[{_options.TablePrefix}outbox_dead]; DROP SEQUENCE IF EXISTS [dbo].[{_options.TablePrefix}outbox_sequence]", connection);
+        await using var drop = new SqlCommand($"DROP TABLE IF EXISTS [dbo].[{_options.TablePrefix}batch_log], {_table}, [dbo].[{_options.TablePrefix}inbox], [dbo].[{_options.TablePrefix}leases], [dbo].[{_options.TablePrefix}ordered_leases], [dbo].[{_options.TablePrefix}outbox_dead], [dbo].[{_options.TablePrefix}outbox_sent]; DROP SEQUENCE IF EXISTS [dbo].[{_options.TablePrefix}outbox_sequence]", connection);
         await drop.ExecuteNonQueryAsync();
         _nativeRows.Dispose();
         _scope.Dispose();

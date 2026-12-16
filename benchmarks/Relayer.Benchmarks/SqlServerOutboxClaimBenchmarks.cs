@@ -10,7 +10,7 @@ namespace Relayer.Benchmarks;
 [MemoryDiagnoser]
 public class SqlServerOutboxClaimBenchmarks
 {
-    private readonly SqlServerOutboxOptions _options = new() { TablePrefix = "claim_" + Guid.NewGuid().ToString("N") + "_" };
+    private SqlServerOutboxOptions _options = null!;
     private SqlConnection _connection = null!;
     private SqlServerOutboxStore _store = null!;
     private string _claimSql = null!;
@@ -23,9 +23,16 @@ public class SqlServerOutboxClaimBenchmarks
         get; set;
     }
 
+    [Params(false, true)]
+    public bool RetainSentMessages
+    {
+        get; set;
+    }
+
     [GlobalSetup]
     public async Task Setup()
     {
+        _options = new() { TablePrefix = "claim_" + Guid.NewGuid().ToString("N") + "_", RetainSentMessages = RetainSentMessages };
         var connectionString = Environment.GetEnvironmentVariable("RELAYER_SQLSERVER_BENCHMARK_CONNECTION")
             ?? throw new InvalidOperationException("Set RELAYER_SQLSERVER_BENCHMARK_CONNECTION to an isolated SQL Server database.");
         _connection = new(connectionString);
@@ -73,7 +80,7 @@ public class SqlServerOutboxClaimBenchmarks
         await using var drop = new SqlCommand($"""
             DROP TABLE IF EXISTS {SqlServerOutboxSchema.Table(_options)}, {SqlServerOutboxSchema.InboxTable(_options)},
                 {SqlServerOutboxSchema.LeaseTable(_options)}, {SqlServerOutboxSchema.OrderedLeaseTable(_options)},
-                {SqlServerOutboxSchema.DeadTable(_options)};
+                {SqlServerOutboxSchema.DeadTable(_options)}, {SqlServerOutboxSchema.SentTable(_options)};
             DROP SEQUENCE IF EXISTS {SqlServerOutboxSchema.Sequence(_options)};
             """, _connection);
         await drop.ExecuteNonQueryAsync();

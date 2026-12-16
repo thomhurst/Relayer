@@ -29,6 +29,12 @@ public sealed class SqlServerMaintenanceOptions
         get; init;
     }
 
+    /// <summary>Retain sent IDs, destinations and completion times, and delete them after SentRetention. Must match every dispatcher for this store.</summary>
+    public bool RetainSentMessages
+    {
+        get; init;
+    }
+
     /// <summary>Maximum rows scanned per recovery pass or deleted per retention statement.</summary>
     public int BatchSize
     {
@@ -83,6 +89,12 @@ public sealed class SqlServerMaintenanceOptions
         get; init;
     } = TimeSpan.FromDays(7);
 
+    /// <summary>Sent metadata retention from sent_at. Must be positive; cleanup requires RetainSentMessages.</summary>
+    public TimeSpan SentRetention
+    {
+        get; init;
+    } = TimeSpan.FromDays(7);
+
     internal SqlServerOutboxOptions Validate()
     {
         if (CleanupBatchLimit is < 1 or > 100)
@@ -108,6 +120,7 @@ public sealed class SqlServerMaintenanceOptions
         ValidateDelay(SweepInterval, nameof(SweepInterval));
         OutboxClaimDuration.Validate(ClaimDuration, nameof(ClaimDuration));
         ValidateDelay(CleanupInterval, nameof(CleanupInterval));
+        ValidateDuration(SentRetention, nameof(SentRetention));
 
         if (DeadRetention is { } dead)
         {
@@ -121,7 +134,7 @@ public sealed class SqlServerMaintenanceOptions
 
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxDispatchAttempts);
         ArgumentNullException.ThrowIfNull(TablePrefix);
-        var store = new SqlServerOutboxOptions { Schema = Schema, TablePrefix = TablePrefix, MaxDispatchAttempts = MaxDispatchAttempts, RetrySendFailure = RetrySendFailure };
+        var store = new SqlServerOutboxOptions { Schema = Schema, TablePrefix = TablePrefix, MaxDispatchAttempts = MaxDispatchAttempts, RetrySendFailure = RetrySendFailure, RetainSentMessages = RetainSentMessages };
         _ = SqlServerOutboxSchema.CreateScript(store);
         return store;
     }
