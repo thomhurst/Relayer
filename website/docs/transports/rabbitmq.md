@@ -215,9 +215,10 @@ redelivery without terminating the host when both `ConnectionFactory.AutomaticRe
 `ConnectionFactory.TopologyRecoveryEnabled` are true. RabbitMQ.Client restores subscriptions as part of
 topology recovery. With either setting disabled, an unexpected connection shutdown faults the receiver
 and reaches the hosted service even when no handler is active. Enable both settings for consumers that
-must resume after an outage. Channel protocol errors and other unrecoverable native callback errors still
-fault the receiver. Failed poison copies on an open consumer channel use the backoff and requeue policy above.
+must resume after an outage. Other unrecoverable native callback errors still fault the receiver. Failed poison copies on an open consumer channel use the backoff and requeue policy above.
 Normal host shutdown does not fault completion. When cancellation forces the consumer channel to close before a delivery can be acknowledged, RabbitMQ requeues the unacknowledged delivery. Cancellation of that callback or an acknowledgement interrupted by the channel’s normal close does not fault consumer completion. Automatic recovery remains owned by RabbitMQ.Client.
+
+The broker can also close only a consumer's channel, for example when application code acknowledges a message twice. RabbitMQ.Client does not reopen that channel while the connection stays open. The consumer fails at once and the failure reaches the hosted service, even when the consumer is idle, runs a handler or is paused by its circuit breaker. The exception names the queue, and its inner exception has the broker's reason.
 
 Process and settle destinations are the consumed queue, with names `process {queue}`, `ack {queue}` and
 `nack {queue}`. Each consumer composes these operations once at startup; distinct exchanges or routing keys
@@ -356,7 +357,8 @@ services.AddRelayerHealthChecks();
 ```
 
 Connectivity reads the existing native connection's `IsOpen` state. It never connects independently or publishes,
-consumes, settles or declares probe messages. Closed/recovering connections report unhealthy. Liveness is
+consumes, settles or declares probe messages. Closed/recovering connections report unhealthy, and so does a
+connection with a started consumer whose channel is closed. Liveness is
 unavailable before startup, during native recovery and after shutdown; idle receivers explicitly report healthy.
 Active receivers report the oldest callback's activation time across concurrent workers, so newer completions
 cannot hide a stalled older callback. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle. `ConsumerStallTimeout` determines when that snapshot becomes unhealthy.

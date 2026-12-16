@@ -29,6 +29,8 @@ internal sealed partial class RabbitMqConsumer
     private Exception? _failure;
     private Exception? _processingFailure;
     private int _recovering;
+    // The native client is restoring the connection, and retries when the broker closes a channel meanwhile.
+    private volatile bool _connectionRecovering;
     private static readonly TimeSpan s_failureBackoff = TimeSpan.FromSeconds(1);
     private readonly ILogger? _logger;
     private int _callbacks;
@@ -132,7 +134,9 @@ internal sealed partial class RabbitMqConsumer
         var channel = await connection.CreateChannelAsync(_options.ChannelOptions, token).ConfigureAwait(false);
         _connection = connection;
         _connectionShutdown = null;
+        _connectionRecovering = false;
         connection.ConnectionShutdownAsync += ConnectionShutdownAsync;
+        connection.RecoverySucceededAsync += RecoveredAsync;
 
         try
         {
@@ -148,11 +152,14 @@ internal sealed partial class RabbitMqConsumer
                 await StartCircuitAsync(connection, channel, token).ConfigureAwait(false);
             }
 
+            // Native recovery keeps this handler, and the event calls it at once if the channel has already closed.
+            channel.ChannelShutdownAsync += (_, reason) => ChannelShutdownAsync(channel, reason);
             Volatile.Write(ref _running, 1);
         }
         catch
         {
             connection.ConnectionShutdownAsync -= ConnectionShutdownAsync;
+            connection.RecoverySucceededAsync -= RecoveredAsync;
             _connection = null;
             _channel = null;
             _native = null;
@@ -217,6 +224,49 @@ internal sealed partial class RabbitMqConsumer
             _completion.TrySetException(failure);
         }
 
+        return Task.CompletedTask;
+    }
+
+    // Runs on the connection's receive loop, so a running handler cannot delay it. A connection loss closes the
+    // channel before native recovery starts.
+    private Task ChannelShutdownAsync(IChannel channel, ShutdownEventArgs reason)
+    {
+        // A notification from a channel that StopAsync has released must not fail a restarted consumer.
+        if (Volatile.Read(ref _stopping) != 0 || !ReferenceEquals(channel, _channel))
+        {
+            return Task.CompletedTask;
+        }
+
+        if (ReferenceEquals(reason, _connection?.CloseReason))
+        {
+            // ConnectionShutdownAsync fails the consumer when the native client does not restore it.
+            _connectionRecovering = true;
+            return Task.CompletedTask;
+        }
+
+        if (!_connectionRecovering)
+        {
+            var failure = new InvalidOperationException(
+                $"The channel of RabbitMQ consumer '{Declaration.Source}' closed while its connection stayed open, and the native client does not reopen it. Recreate the host after correcting the cause.",
+                new AlreadyClosedException(reason));
+            Volatile.Write(ref _failure, failure);
+            _completion.TrySetException(failure);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task RecoveredAsync(object sender, AsyncEventArgs args)
+    {
+        _connectionRecovering = false;
+
+        // Recovery can succeed although the broker closed the restored channel in the meantime.
+        if (_channel is { IsOpen: false, CloseReason: { } reason } channel)
+        {
+            _ = ChannelShutdownAsync(channel, reason);
+        }
+
+        Volatile.Read(ref _control)?.Writer.TryWrite(true);
         return Task.CompletedTask;
     }
 
@@ -428,17 +478,25 @@ internal sealed partial class RabbitMqConsumer
         }
     }
 
+    // False while native recovery restores the channel, and for good after the broker closes only the channel.
+    internal bool HasUsableChannel => Volatile.Read(ref _running) == 0 || Volatile.Read(ref _stopping) != 0 || _channel?.IsOpen != false;
+
     internal (bool IsIdle, DateTimeOffset LastProgressAt)? GetHealthState()
     {
-        // A circuit stops the native consumer on purpose. Report the paused consumer as idle.
-        if (!TrackHealth || Volatile.Read(ref _running) == 0 || _channel?.IsOpen != true || _circuit is null && _native?.IsRunning != true)
+        if (!TrackHealth || Volatile.Read(ref _running) == 0)
         {
             return null;
         }
 
         if (Volatile.Read(ref _failure) is { } failure)
         {
-            throw new InvalidOperationException("RabbitMQ receive callback failed.", failure);
+            throw new InvalidOperationException("RabbitMQ consumer failed.", failure);
+        }
+
+        // A circuit stops the native consumer on purpose. Report the paused consumer as idle.
+        if (_channel?.IsOpen != true || _circuit is null && _native?.IsRunning != true)
+        {
+            return null;
         }
 
         if (Volatile.Read(ref _recovering) != 0 || Volatile.Read(ref _processingFailure) is not null)
@@ -514,11 +572,7 @@ internal sealed partial class RabbitMqConsumer
             if (_connection is { } connection)
             {
                 connection.ConnectionShutdownAsync -= ConnectionShutdownAsync;
-
-                if (_circuit is not null && _automaticRecovery)
-                {
-                    connection.RecoverySucceededAsync -= RecoveredAsync;
-                }
+                connection.RecoverySucceededAsync -= RecoveredAsync;
             }
 
             _connection = null;

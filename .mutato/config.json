@@ -47,6 +47,7 @@
     "OutboxDispatchShutdownTests(SqlServerFixture)",
     "OutboxMaintenanceStartupTests(SqlServerFixture)",
     "PooledBuilderCompletionTests",
+    "RabbitMqChannelClosedTests",
     "RabbitMqCircuitTests",
     "RabbitMqConformanceTests",
     "RabbitMqDeadLetterTests",
