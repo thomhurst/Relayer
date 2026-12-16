@@ -8,7 +8,8 @@ namespace Relayer.Outbox.MySql;
 
 // Native MySqlBatch owns packet construction and cancellation. ROW_COUNT() supplies each
 // conditional mutation's outcome because MySqlBatchCommand.RecordsAffected is always zero.
-internal sealed class MySqlDispatchMutations(string conditionalMutationSql, bool transactional = false) : IDisposable
+// Set recordsHistory when one mutation is an insert into the sent history and a delete, which must commit together.
+internal sealed class MySqlDispatchMutations(string conditionalMutationSql, bool recordsHistory = false) : IDisposable
 {
     internal const string AutocommitRequired = "MySQL outbox dispatch requires autocommit=1. Check the server default and the data source's connection-opened callback.";
     // A disabled session leaves the row untouched and reports a configuration error distinct from a lost claim.
@@ -38,7 +39,8 @@ internal sealed class MySqlDispatchMutations(string conditionalMutationSql, bool
     internal ValueTask<long> ExecuteAsync(MySqlConnection connection, Memory<bool> outcomes,
         CancellationToken cancellationToken)
     {
-        return transactional
+        // Several mutations share one durable commit. A single one commits itself, without two more round trips.
+        return recordsHistory || _batch.BatchCommands.Count > 1
             ? ExecuteInTransactionAsync(connection, outcomes, cancellationToken)
             : ExecuteBatchAsync(connection, outcomes, cancellationToken);
     }
@@ -49,7 +51,10 @@ internal sealed class MySqlDispatchMutations(string conditionalMutationSql, bool
     private async ValueTask<long> ExecuteInTransactionAsync(MySqlConnection connection, Memory<bool> outcomes,
         CancellationToken cancellationToken)
     {
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        // The history insert must not take gap locks. Without history, use the native default level:
+        // MySQL rejects READ COMMITTED writes under statement-based binary logging.
+        var isolation = recordsHistory ? IsolationLevel.ReadCommitted : IsolationLevel.RepeatableRead;
+        await using var transaction = await connection.BeginTransactionAsync(isolation, cancellationToken).ConfigureAwait(false);
         _batch.Transaction = transaction;
 
         try
