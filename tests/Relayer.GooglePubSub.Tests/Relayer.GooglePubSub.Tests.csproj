@@ -9,9 +9,11 @@
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <PackageReference Include="Testcontainers" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
     <ProjectReference Include="../../src/Relayer.GooglePubSub/Relayer.GooglePubSub.csproj" />
     <ProjectReference Include="../../src/Relayer.GooglePubSub.HealthChecks/Relayer.GooglePubSub.HealthChecks.csproj" />
+    <ProjectReference Include="../../src/Relayer.AspNetCore/Relayer.AspNetCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
   </ItemGroup>

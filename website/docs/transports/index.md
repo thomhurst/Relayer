@@ -16,7 +16,7 @@ A transport is an adapter over one native client. Each transport package depends
 | `Relayer.RabbitMQ.Streams` | RabbitMQ Streams | `RabbitMQ.Stream.Client` | [Native connection and stream topology](rabbitmq-streams.md) implemented; [message execution is planned](https://github.com/thomhurst/Relayer/issues/316) and awaits native graceful shutdown |
 | `Relayer.Nats` | NATS JetStream | `NATS.Client.JetStream` | [Native JetStream execution, connection, topology and optional health](nats.md) implemented; hosted performance comparison accepted in #468 |
 | `Relayer.Pulsar` (planned) | Apache Pulsar | Client assessment: DotPulsar 5.3.4 | [Implementation awaits a verified Native AOT byte-message path](pulsar.md); no adapter implemented |
-| `Relayer.GooglePubSub` | [Google Cloud Pub/Sub](google-pubsub.md) | `Google.Cloud.PubSub.V1` | Native publishing, streaming pull, durable failure copies, topology and [optional health](google-pubsub.md#health) implemented; prepared-client AOT coverage |
+| `Relayer.GooglePubSub` | [Google Cloud Pub/Sub](google-pubsub.md) | `Google.Cloud.PubSub.V1` | Native publishing, streaming pull, durable failure copies, dead-letter management, topology and [optional health](google-pubsub.md#health) implemented; prepared-client AOT coverage |
 
 Every transport, including third-party ones, must pass the transport conformance suite: send, receive, settle, retry, dead-letter, delay, ordering, trace propagation and reconnect.
 

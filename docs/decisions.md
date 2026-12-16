@@ -125,6 +125,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
+| [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
 
 ---
 
@@ -2657,3 +2658,25 @@ Extends D28 to NATS JetStream consumers (#2268).
 **Consequences.** `AckWait` must cover the wait and the handling of the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, leaves the whole batch to `AckWait`. A message that the server sends in the moment that a stop cancels an idle wait also returns after `AckWait`.
 
 **Alternatives rejected.** `BatchReceiveExecutor` would cap the batch at the endpoint's `MaxBatchSize`. For NATS that is the publish window of 64 and has no meaning for a fetch. Its remaining work, the choice between native and client-side batching, does not apply, because NATS always has a native fetch. Filling a batch from `ConsumeAsync` would add a timer and a buffer that the native fetch already has.
+
+## D118. Pub/Sub dead-letter management holds one bounded batch
+
+Implements `IDeadLetterManager` for Google Pub/Sub (#2275).
+
+**Context.** Pub/Sub reads a topic only through a subscription, and a pull hides the messages until their acknowledgement deadline. Google.Cloud.PubSub.V1 3.40.0 provides `PullAsync`, `AcknowledgeAsync`, `ModifyAckDeadlineAsync`, `PublishAsync` and `SeekAsync`, but nothing that peeks or moves selected messages.
+
+**Decision.** Each operation pulls at most `maxMessages` messages, holds them for 60 seconds, and sets the deadline of those that it does not acknowledge to zero. It calls the transport's native API clients directly.
+
+- **Sources.** A source is a declared subscription on a consumer's dead-letter topic. A topic without one is not listed, and the error for an unknown source says to declare it. Several subscriptions on one topic each hold their own copy, so they are rejected. As on Kafka, two source topics cannot share a dead-letter topic.
+- **Ordered dead-letter subscriptions are rejected.** When an ordered subscription redelivers a message, it also redelivers every later message with the same key, including acknowledged ones. A filtered redrive returns the messages that it does not select, so the redriven copies would come back.
+- **Shared topic.** A filtered subscription can use its source topic as its dead-letter topic. Redrive would then publish a message that the filter excludes again, so the manager rejects it.
+- **Peek.** There is no read position. Peek returns no cursor and rejects one that is passed in.
+- **Short pulls.** The manager pulls until it has the requested number, a pull finds nothing new, or 30 seconds have passed. A pull waits at most three seconds through the native call deadline, and the caller cannot cancel it, because Pub/Sub could hide messages whose acknowledgement IDs never arrive.
+- **Outage.** An expired pull can mean an empty subscription or a service that does not answer. When nothing was received, one pull with `ReturnImmediately` and the same three-second limit tells them apart. Google discourages that flag because it can miss messages, so it is only the second check.
+- **Hold.** The complete batch is extended after every pull, and again when a slow filter has used half of the hold. Pub/Sub can accept an extension that comes too late, so the manager uses its own clock and does not send a message whose hold has ended.
+- **Redrive.** The whole batch is received before the first publish, as on RabbitMQ (D112). The message goes to the topic of the consumer's subscription, so every subscription on that topic receives it.
+- **Purge.** `Seek` acknowledges everything before a time, but the contract promises a bounded batch. Purge pulls and acknowledges messages.
+
+**Consequences.** A call that finds fewer messages than requested takes about three seconds. A retry policy on the dead-letter subscription delays returned messages, and a native dead-letter policy counts each peek as a delivery attempt. The guide tells users to leave both unset. Normal message handling does not change.
+
+**Alternative rejected.** Pulling only with `ReturnImmediately`, as `gcloud pubsub subscriptions pull` does, makes an empty call fast, but it can report stored messages as missing.
