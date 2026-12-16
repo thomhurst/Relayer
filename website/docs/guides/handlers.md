@@ -97,7 +97,7 @@ copies reject `Fail` after the handler returns, including during pooled reuse;
 complete all item work before returning from the handler.
 
 Configure the consumer with `.Batch(maxSize, maxWait)`. `TimeSpan.Zero` processes the
-messages that are ready without waiting for more. Kafka supports only that value. NATS JetStream also
+messages that are ready without waiting for more. Kafka and Amazon SQS support only that value. NATS JetStream also
 supports waits of at least one second. The in-memory transport supports any wait that is not negative.
 The core composes generated batch dispatch in one fresh scope per batch attempt.
 Normally only failed items are retried; an exception from the handler fails every item in
