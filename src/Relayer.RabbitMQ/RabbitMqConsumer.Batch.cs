@@ -60,15 +60,15 @@ internal sealed partial class RabbitMqConsumer
             return base.HandleBasicConsumeOkAsync(consumerTag, cancellationToken);
         }
 
-        // The base class would create event arguments that borrow the native body.
+        // The native consumer creates the event arguments, as it does for a single message. They hold the copy instead of the
+        // borrowed body, and their fields are read-only, so they cannot be pooled.
         public override Task HandleBasicDeliverAsync(string consumerTag, ulong deliveryTag, bool redelivered, string exchange,
             string routingKey, IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default)
         {
             var copy = ArrayPool<byte>.Shared.Rent(body.Length);
             body.CopyTo(copy);
-            receiver.Add(new(consumerTag, deliveryTag, redelivered, exchange, routingKey, properties,
-                copy.AsMemory(0, body.Length), cancellationToken));
-            return Task.CompletedTask;
+            return base.HandleBasicDeliverAsync(consumerTag, deliveryTag, redelivered, exchange, routingKey, properties,
+                copy.AsMemory(0, body.Length), cancellationToken);
         }
     }
 
@@ -133,7 +133,7 @@ internal sealed partial class RabbitMqConsumer
             Volatile.Write(ref _lostTag, Volatile.Read(ref _lastTag));
         }
 
-        internal void Add(BasicDeliverEventArgs message)
+        internal Task ReceivedAsync(object sender, BasicDeliverEventArgs message)
         {
             Volatile.Write(ref _lastTag, message.DeliveryTag);
             var delivery = new RabbitMqDelivery(_channel, message)
@@ -147,6 +147,8 @@ internal sealed partial class RabbitMqConsumer
                 Volatile.Write(ref _refusedTag, message.DeliveryTag);
                 ReleaseBody(delivery);
             }
+
+            return Task.CompletedTask;
         }
 
         internal void Stop()

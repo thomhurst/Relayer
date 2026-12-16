@@ -200,6 +200,7 @@ internal sealed partial class RabbitMqConsumer
         if (_batches is { } batches)
         {
             native = new BatchConsumer(this, channel, batches);
+            native.ReceivedAsync += batches.ReceivedAsync;
         }
         else
         {
