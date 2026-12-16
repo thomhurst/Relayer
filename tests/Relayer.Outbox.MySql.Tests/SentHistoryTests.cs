@@ -163,13 +163,16 @@ public sealed class SentHistoryTests
     }
 
     [Test]
-    public async Task Rolled_back_batch_reports_no_settled_message()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Rolled_back_batch_reports_no_settled_message(bool retain)
     {
         await using var data = new MySqlFixture();
         await data.StartAsync();
-        using var store = new MySqlOutboxStore(data.Source, s_retained);
+        var options = new MySqlOutboxOptions { RetainSentMessages = retain };
+        using var store = new MySqlOutboxStore(data.Source, options);
         var claims = await Claim(data, store, 2);
-        using var mutations = new MySqlDispatchMutations(MySqlSentHistory.Complete(s_retained, "id = @id AND claim_token = @token"), transactional: true);
+        using var mutations = new MySqlDispatchMutations(MySqlSentHistory.Complete(options, "id = @id AND claim_token = @token"), recordsHistory: retain);
         await using var connection = await data.Source.OpenConnectionAsync();
         var settled = new bool[2];
         await FailDelete(data, claims[1].MessageId);
