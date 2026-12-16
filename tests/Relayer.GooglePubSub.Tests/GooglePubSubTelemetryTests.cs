@@ -61,6 +61,7 @@ public class GooglePubSubTelemetryTests
             {
                 DetachReporter(tracing, sampling);
                 fixture = (PubSubFixture)await PubSubFixture.CreateAsync(tracing, token, diagnostics: calls);
+                fixture.MaxOutstandingMessages = 1;
                 return fixture;
             }, TimeSpan.FromMinutes(2));
 
