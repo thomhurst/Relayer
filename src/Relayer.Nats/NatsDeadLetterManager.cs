@@ -12,6 +12,7 @@ namespace Relayer.Nats;
 internal sealed class NatsDeadLetterManager : IDeadLetterManager
 {
     private const int NoMessageFound = 10037;
+    private const int StreamNotFound = 10059;
 
     private readonly NatsNativeTransport _transport;
     private readonly Dictionary<string, List<(string Stream, string Name)>> _sources = new(StringComparer.Ordinal);
@@ -104,9 +105,9 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
 
             readers ??= await GetReadersAsync(context, source, cancellationToken).ConfigureAwait(false);
             var destination = FindOriginalSubject(readers, source, subject, message, headers);
-            await CheckOriginAsync(context, readers, source, message, destination, cancellationToken).ConfigureAwait(false);
+            var target = await FindTargetAsync(context, readers, source, message, destination, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            await PublishAsync(context, destination, message, headers, cancellationToken).ConfigureAwait(false);
+            await PublishAsync(context, destination, target, message, headers, cancellationToken).ConfigureAwait(false);
             await DeleteAsync(stream, message, destination).ConfigureAwait(false);
             changed++;
         }
@@ -315,21 +316,73 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         return subject;
     }
 
-    // A mirror or an aggregate stream does not show the transform of the stream that captures the subject.
-    private static async ValueTask CheckOriginAsync(NatsJSContext context, List<(ConsumerConfig Consumer, StreamConfig Stream)> readers,
+    // Finds the stream that must accept the message, so that a consumer of this dead-letter subject receives it.
+    private static async ValueTask<string> FindTargetAsync(NatsJSContext context, List<(ConsumerConfig Consumer, StreamConfig Stream)> readers,
         string source, StoredMessage message, string subject, CancellationToken token)
     {
-        if (readers.Any(reader => NatsConsumerWorker.Captures(reader.Stream, subject) &&
-            NatsConsumerWorker.CanReceive(reader.Consumer, reader.Stream, subject)))
+        var receiving = readers.Where(reader => NatsConsumerWorker.CanReceive(reader.Consumer, reader.Stream, subject))
+            .Select(static reader => reader.Stream).ToArray();
+
+        if (receiving.FirstOrDefault(stream => NatsConsumerWorker.Captures(stream, subject)) is { } direct)
         {
-            return;
+            return direct.Name!;
         }
 
-        // An origin in another account is not visible here. Publishing then needs its own acknowledgement.
-        if (await FindStreamAsync(context, subject, token).ConfigureAwait(false) is { Info.Config: var origin } &&
-            NatsConsumerWorker.GetStoredSubject(subject, origin.SubjectTransform) != subject)
+        // A mirror or an aggregate stream receives the message only through the stream that captures the subject.
+        var capturing = (await FindStreamAsync(context, subject, token).ConfigureAwait(false))?.Info.Config;
+
+        if (capturing is not null && NatsConsumerWorker.GetStoredSubject(subject, capturing.SubjectTransform) != subject)
         {
-            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': the subject transform of NATS stream '{origin.Name}' can rewrite that subject, so the consumer might not receive it. The message stays in place. Exclude it with the redrive filter, or publish it again yourself.");
+            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': the subject transform of NATS stream '{capturing.Name}' can rewrite that subject, so the consumer might not receive it. The message stays in place. Exclude it with the redrive filter, or publish it again yourself.");
+        }
+
+        var pending = new Queue<StreamConfig>(receiving);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var external = new HashSet<string>(StringComparer.Ordinal);
+
+        while (pending.TryDequeue(out var stream))
+        {
+            var origins = NatsConsumerWorker.GetOrigins(stream, subject).ToArray();
+
+            if (capturing is not null && origins.Any(origin => origin.External is null && origin.Name == capturing.Name))
+            {
+                return capturing.Name!;
+            }
+
+            foreach (var origin in origins)
+            {
+                if (origin.External is not null)
+                {
+                    external.Add(origin.Name!);
+                }
+                else if (visited.Add(origin.Name!) && await GetOriginAsync(context, origin.Name!, token).ConfigureAwait(false) is { } next)
+                {
+                    pending.Enqueue(next);
+                }
+            }
+        }
+
+        if (capturing is not null)
+        {
+            throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': NATS stream '{capturing.Name}' captures that subject, but no consumer of this dead-letter subject reads from it, directly or through a mirror or source. The message stays in place. Exclude it with the redrive filter, or publish it again yourself.");
+        }
+
+        // The configuration of a stream in another account or domain is not visible here, but JetStream checks its name.
+        return external.Count == 1
+            ? external.Single()
+            : throw new InvalidOperationException($"Cannot redrive message {message.Seq} of NATS dead-letter subject '{source}' to '{subject}': {(external.Count == 0 ? "no JetStream stream captures that subject" : "several streams of other accounts or domains can be its origin")}. The message stays in place. Exclude it with the redrive filter, or publish it again yourself.");
+    }
+
+    // Null when the origin no longer exists.
+    private static async ValueTask<StreamConfig?> GetOriginAsync(NatsJSContext context, string name, CancellationToken token)
+    {
+        try
+        {
+            return (await context.GetStreamAsync(name, cancellationToken: token).ConfigureAwait(false)).Info.Config;
+        }
+        catch (NatsJSApiException error) when (error.Error.ErrCode == StreamNotFound)
+        {
+            return null;
         }
     }
 
@@ -352,12 +405,15 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         return subject;
     }
 
-    private async ValueTask PublishAsync(NatsJSContext context, string subject, StoredMessage message, NatsHeaders original, CancellationToken token)
+    private async ValueTask PublishAsync(NatsJSContext context, string subject, string target, StoredMessage message, NatsHeaders original,
+        CancellationToken token)
     {
         // A redrive is a new publication, like a failure copy: it keeps the creation context and drops the publish controls.
         var headers = new NatsPublishHeaders(context.Connection.HeaderParser.CaseSensitiveHeaders)
         {
-            IsFailureCopy = true
+            IsFailureCopy = true,
+            // JetStream rejects the message if another stream captures the subject by now.
+            ExpectedStream = target
         };
 
         foreach (var header in original)

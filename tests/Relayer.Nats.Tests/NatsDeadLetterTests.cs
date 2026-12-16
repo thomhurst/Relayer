@@ -137,8 +137,10 @@ public sealed class NatsDeadLetterTests
         // The native client traces this publish and would otherwise replace the stored creation context.
         await Assert.That(creationContext).IsNotEmpty();
         await Assert.That(message.Headers["traceparent"].ToString()).IsEqualTo(creationContext);
+        // Redrive adds its own check in place of the recorded and configured ones.
         await Assert.That(message.Headers.Keys.Where(key => key.StartsWith("Nats-Expected", StringComparison.OrdinalIgnoreCase) ||
-            key.Equals("Nats-Msg-Id", StringComparison.OrdinalIgnoreCase))).IsEmpty();
+            key.Equals("Nats-Msg-Id", StringComparison.OrdinalIgnoreCase))).IsEquivalentTo(new[] { "Nats-Expected-Stream" });
+        await Assert.That(message.Headers["Nats-Expected-Stream"].ToString()).IsEqualTo(fixture.Stream);
         await fixture.AssertDeadAsync(first, third);
     }
 
@@ -386,6 +388,148 @@ public sealed class NatsDeadLetterTests
         var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_origin", cancellationToken: fixture.Token);
         await Assert.That(stream.Info.State.Messages).IsEqualTo(1L);
         await fixture.AssertDeadAsync();
+    }
+
+    [Test]
+    public async Task Redrive_returns_a_message_through_a_chain_of_mirrors_and_sources()
+    {
+        await using var fixture = await Fixture.StartAsync(streamConfiguration: config =>
+        {
+            config.Subjects = null;
+            // The first source does not exist.
+            config.Sources = [new()
+            {
+                Name = config.Name + "_missing"
+            }, new()
+            {
+                Name = config.Name + "_middle"
+            }];
+        });
+        await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_origin", [fixture.Root + ".*"]), fixture.Token);
+        await fixture.JetStream.CreateStreamAsync(new()
+        {
+            Name = fixture.Stream + "_middle",
+            Mirror = new()
+            {
+                Name = fixture.Stream + "_origin"
+            }
+        }, fixture.Token);
+        await fixture.DeadAsync("chained");
+
+        await Assert.That(await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token)).IsEqualTo(1);
+
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_origin", cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(1L);
+        await fixture.AssertDeadAsync();
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    // The unrelated stream has the name of an origin in another domain.
+    [Arguments(false, true)]
+    public async Task Redrive_keeps_a_message_whose_subject_belongs_to_an_unrelated_stream(bool sourced, bool external)
+    {
+        await using var fixture = await Fixture.StartAsync(streamConfiguration: config =>
+        {
+            var origin = new StreamSource
+            {
+                Name = config.Name + (external ? "_unrelated" : "_origin"),
+                External = external ? new()
+                {
+                    Api = "$JS.hub.API"
+                } : null
+            };
+            config.Subjects = null;
+            config.Mirror = sourced ? null : origin;
+            config.Sources = sourced ? [origin] : null;
+        });
+        var moved = fixture.Root + ".moved";
+        await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_origin", [fixture.Created]), fixture.Token);
+        await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_unrelated", [moved]), fixture.Token);
+        var sequence = await fixture.DeadAsync("kept", new()
+        {
+            [OriginalSubject] = moved
+        });
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining($"'{fixture.Stream}_unrelated' captures that subject, but no consumer");
+
+        await fixture.AssertDeadAsync(sequence);
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_unrelated", cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments(0, "no JetStream stream captures that subject")]
+    [Arguments(1, null)]
+    [Arguments(2, "several streams of other accounts or domains")]
+    public async Task Redrive_to_another_domain_names_the_only_possible_origin(int origins, string? error)
+    {
+        await using var fixture = await Fixture.StartAsync(streamConfiguration: config =>
+        {
+            config.Subjects = null;
+            config.Sources = origins == 0 ? [new()
+            {
+                Name = config.Name + "_missing"
+            }] : [.. Enumerable.Range(1, origins).Select(index => new StreamSource
+            {
+                Name = $"hub{index}",
+                External = new()
+                {
+                    Api = $"$JS.hub{index}.API"
+                }
+            })];
+        });
+        // Stands in for the stream of the other domain, which this account reaches only through its subject.
+        await using var hub = await fixture.JetStream.Connection.SubscribeCoreAsync<string>(fixture.Created, cancellationToken: fixture.Token);
+        await fixture.JetStream.Connection.PingAsync(fixture.Token);
+        var sequence = await fixture.DeadAsync("external");
+        var redrive = fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token).AsTask();
+
+        if (error is not null)
+        {
+            await Assert.That(async () => await redrive).Throws<InvalidOperationException>().WithMessageContaining(error);
+            await Assert.That(hub.Msgs.TryRead(out _)).IsFalse();
+            await fixture.AssertDeadAsync(sequence);
+            return;
+        }
+
+        var message = await hub.Msgs.ReadAsync(fixture.Token);
+        await message.ReplyAsync("{\"stream\":\"hub1\",\"seq\":1}", cancellationToken: fixture.Token);
+
+        await Assert.That(await redrive).IsEqualTo(1);
+        await Assert.That(message.Headers!["Nats-Expected-Stream"].ToString()).IsEqualTo("hub1");
+        await fixture.AssertDeadAsync();
+    }
+
+    [Test]
+    public async Task Redrive_keeps_a_message_whose_subject_moves_to_another_stream_during_the_call()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.DeadAsync("first");
+        var second = await fixture.DeadAsync("second");
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, message =>
+        {
+            if (message.MessageId == $"{second}")
+            {
+                // The call has already read the stream configuration for the first message.
+                MoveAsync().GetAwaiter().GetResult();
+            }
+
+            return true;
+        }, cancellationToken: fixture.Token)).Throws<NatsJSApiException>();
+
+        await fixture.AssertDeadAsync(second);
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.Stream + "_new", cancellationToken: fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(0L);
+
+        async Task MoveAsync()
+        {
+            await fixture.JetStream.DeleteStreamAsync(fixture.Stream, fixture.Token);
+            await fixture.JetStream.CreateStreamAsync(new(fixture.Stream + "_new", [fixture.Root + ".*"]), fixture.Token);
+        }
     }
 
     [Test]

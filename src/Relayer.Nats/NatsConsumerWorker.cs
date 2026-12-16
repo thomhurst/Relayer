@@ -184,9 +184,15 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
 
         // A mirror or an aggregate stream does not list the subjects of its origin, so only a specific consumer filter limits them.
         IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
-        IEnumerable<StreamSource> origins = stream.Mirror is { } mirror ? [mirror] : stream.Sources ?? [];
         return filters.Any(pattern => !pattern.StartsWith('*') && !pattern.StartsWith('>') && SubjectsOverlap(subject, pattern)) &&
-            GetStoredSubject(subject, stream.SubjectTransform) == subject && origins.Any(origin => KeepsSubject(origin, subject));
+            GetOrigins(stream, subject).Any();
+    }
+
+    // The mirrored or sourced streams from which this stream copies the subject without a change.
+    internal static IEnumerable<StreamSource> GetOrigins(StreamConfig stream, string subject)
+    {
+        IEnumerable<StreamSource> origins = stream.Mirror is { } mirror ? [mirror] : stream.Sources ?? [];
+        return GetStoredSubject(subject, stream.SubjectTransform) == subject ? origins.Where(origin => KeepsSubject(origin, subject)) : [];
     }
 
     // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.

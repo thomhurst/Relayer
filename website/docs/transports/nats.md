@@ -161,7 +161,9 @@ To serve these operations over HTTP, pass the transport name to [`MapRelayerDead
 
 Relayer records the subject on which the consumer received a message in the `relayer.failure.subject` header of the dead-letter copy. Redrive publishes to that subject. Anyone who can publish to the dead-letter subject can set this header, so redrive accepts only a subject that a consumer of this dead-letter subject can receive. The consumer's stream must capture the subject, and the consumer's filter must match it as the stream stores it. Otherwise the call fails and the message stays in place. A wildcard does not include subjects that start with `$`, such as the JetStream API.
 
-A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`. The call fails if a subject transform of the mirror, the source or the stream that captures the subject can rewrite it.
+A mirror, or a stream with sources, does not list the subjects of its origin. To redrive messages of a consumer on such a stream, give the consumer a filter that does not start with a wildcard, such as `orders.>`. The call fails if a subject transform of the mirror, the source or the stream that captures the subject can rewrite it. It also fails if the stream that captures the subject does not feed the consumer's stream, for example because the subject has moved to another stream. The message stays in place.
+
+Relayer cannot read the configuration of an origin in another account or JetStream domain. It sends the origin's name with the message, and JetStream accepts the message only if a stream with that name captures the subject. If several such origins are possible, the call fails.
 
 Redrive reads the configuration of the consumers and their streams, so the connection needs permission for the JetStream stream and consumer info requests.
 
@@ -177,7 +179,7 @@ If the consumer's own stream has a subject transform, the consumer receives the 
 
 ### Redrive and purge
 
-Redrive passes each message to the filter once. It publishes each selected message, waits for the JetStream acknowledgement, and only then deletes the dead-letter copy. The new message keeps the body, the headers and the creation trace context. Relayer removes the same native publish controls as for [dead-letter copies](#native-access-and-tracing), such as `Nats-Msg-Id` and `Nats-TTL`.
+Redrive passes each message to the filter once. It publishes each selected message, waits for the JetStream acknowledgement, and only then deletes the dead-letter copy. The new message keeps the body, the headers and the creation trace context. Relayer removes the same native publish controls as for [dead-letter copies](#native-access-and-tracing), such as `Nats-Msg-Id` and `Nats-TTL`. It then sets `Nats-Expected-Stream` to the stream that must accept the message.
 
 A failed publish, an exception in the filter, or a cancellation ends the call with that exception. The current message and the remaining messages stay in place. Messages that were already redriven are not rolled back. Fix the cause of the failure first: a message that fails again goes back to the dead-letter subject.
 
@@ -204,7 +206,7 @@ The connection needs permission to publish to these subjects, or to the equivale
 | `$JS.API.STREAM.PURGE.<dead-letter stream>` | Purge |
 | `$JS.API.STREAM.INFO.<consumer's stream>` | Redrive |
 | `$JS.API.CONSUMER.INFO.<stream>.<consumer>` | Redrive |
-| `$JS.API.STREAM.INFO.<origin stream>` | Redrive for a consumer on a mirror or a stream with sources |
+| `$JS.API.STREAM.INFO.<origin stream>` | Redrive for a consumer on a mirror or a stream with sources. Includes the streams between the consumer's stream and the origin |
 | The original subjects | Redrive |
 
 Grant the delete permission before you redrive. Without it, each redrive publishes the message again and the dead-letter copy stays.
