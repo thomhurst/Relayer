@@ -102,7 +102,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             }
 
             var nativeStream = await context.GetStreamAsync(stream, cancellationToken: token).ConfigureAwait(false);
-            var storedSubject = GetStoredDeadLetterSubject(subject, nativeStream.Info.Config.SubjectTransform);
+            var transform = nativeStream.Info.Config.SubjectTransform;
+            var storedSubject = GetStoredSubject(subject, transform)
+                ?? throw new InvalidOperationException($"NATS consumer '{stream}/{name}' cannot validate its dead-letter subject '{subject}' through the JetStream stream subject transform to '{transform!.Dest}'. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
 
             if (MatchesConsumerFilter(config, storedSubject))
             {
@@ -116,7 +118,8 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         token.ThrowIfCancellationRequested();
     }
 
-    private string GetStoredDeadLetterSubject(string subject, SubjectTransform? transform)
+    // Null when the transform applies and its destination is a template.
+    internal static string? GetStoredSubject(string subject, SubjectTransform? transform)
     {
         if (transform?.Dest is not { Length: > 0 } destination ||
             (transform.Src is { Length: > 0 } source && !MatchesSubjectFilter(subject, source)))
@@ -125,15 +128,11 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
 
         // Leave wildcard substitution and mapping functions to JetStream.
-        if (destination.Split('.').Any(static token =>
-                token == ">" ||
-                (token.StartsWith("{{", StringComparison.Ordinal) && token.EndsWith("}}", StringComparison.Ordinal)) ||
-                (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))))
-        {
-            throw new InvalidOperationException($"NATS consumer '{stream}/{name}' cannot validate its dead-letter subject '{subject}' through the JetStream stream subject transform to '{destination}'. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
-        }
-
-        return destination;
+        return destination.Split('.').Any(static token =>
+            token == ">" ||
+            (token.StartsWith("{{", StringComparison.Ordinal) && token.EndsWith("}}", StringComparison.Ordinal)) ||
+            (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _)))
+            ? null : destination;
     }
 
     private static bool MatchesConsumerFilter(ConsumerConfig config, string subject)

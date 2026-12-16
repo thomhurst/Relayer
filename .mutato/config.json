@@ -33,6 +33,7 @@
     "NatsCircuitTests",
     "NatsConformanceTests",
     "NatsConsumerDefaultsTests",
+    "NatsDeadLetterTests",
     "NatsExecutionTests",
     "NatsHealthTests",
     "NatsSendOperationTests",

@@ -314,7 +314,7 @@ If peek, redrive or purge fails, the manager returns the original error even if 
 
 ### Optional HTTP management
 
-Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by Service Bus, Kafka, RabbitMQ, Amazon SQS, Google Pub/Sub, or a [PostgreSQL, SQL Server or MySQL outbox](#outbox-dead-letters-over-http). Map the registered name of the transport or outbox store and apply the application's authorization policy to the returned group:
+Install `Relayer.AspNetCore` in the ASP.NET Core application. These shared endpoints work with the named `IDeadLetterManager` registered by Service Bus, Kafka, RabbitMQ, Amazon SQS, Google Pub/Sub, NATS JetStream, or a [PostgreSQL, SQL Server or MySQL outbox](#outbox-dead-letters-over-http). Map the registered name of the transport or outbox store and apply the application's authorization policy to the returned group:
 
 ```csharp
 using Relayer.AspNetCore;
@@ -360,6 +360,8 @@ For RabbitMQ, pass the RabbitMQ transport's name and use the dead-letter queue, 
 For Amazon SQS, pass the SQS transport's name and use the dead-letter queue, such as `orders-errors`, as `source`. `messageIds` are the SQS message IDs that `GET /messages` returns. `nextCursor` is always null, and a request with a `cursor` returns `400`. A peek hides the messages for a moment and raises their receive count. Read [the SQS rules](amazon-sqs.md#inspect-and-redrive-dead-letters) before you poll `GET /messages`.
 
 For Google Pub/Sub, pass the Pub/Sub transport's name and use the full name of the dead-letter subscription, such as `projects/my-project/subscriptions/orders-dead`, as `source`. `messageIds` are the Pub/Sub message IDs that `GET /messages` returns. `nextCursor` is always null, and a request with a `cursor` returns `400`. A peek hides the messages for a moment. Read [the Pub/Sub rules](google-pubsub.md#inspect-and-redrive-dead-letters) before you poll `GET /messages`.
+
+For NATS JetStream, pass the NATS transport's name and use the dead-letter subject, such as `orders.dead`, as `source`. A message ID is the message's sequence in the dead-letter stream. Pass `nextCursor` back as `cursor`, URL-encoded, to read the next page. A peek changes nothing. See [the NATS rules](nats.md#inspect-and-redrive-dead-letters) for redrive destinations and permissions.
 
 #### Outbox dead letters over HTTP
 

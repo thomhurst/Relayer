@@ -1,0 +1,633 @@
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Primitives;
+using NATS.Client.Core;
+using NATS.Client.JetStream;
+using NATS.Client.JetStream.Models;
+using Relayer.AspNetCore;
+using Relayer.Transports;
+using TUnit.Assertions.Enums;
+
+namespace Relayer.Nats.Tests;
+
+public sealed class NatsDeadLetterTests
+{
+    private const string OriginalSubject = "relayer.failure.subject";
+
+    [Test]
+    public async Task List_returns_each_dead_letter_subject_once_and_names_the_streams_of_its_consumers()
+    {
+        await using var provider = new ServiceCollection().AddLogging().AddRelayer(relayer => relayer.Nats("events", transport =>
+        {
+            transport.Options.Configure(options =>
+            {
+                options.Consumers.Add(new("orders", "first"));
+                options.Consumers.Add(new("orders", "second"));
+                options.Consumers.Add(new("billing", "third"));
+                options.Consumers.Add(new("billing", "fourth"));
+            });
+
+            foreach (var (stream, name, dead) in new[]
+            {
+                ("orders", "first", "dead.shared"), ("orders", "second", "dead.shared"),
+                ("billing", "third", "dead.shared"), ("billing", "fourth", "dead.billing")
+            })
+            {
+                transport.Consume(name, consumer =>
+                {
+                    consumer.Options.Stream = stream;
+                    consumer.Failures(new()
+                    {
+                        DeadLetterEndpoint = dead
+                    });
+                    consumer.Handler<Handler>();
+                });
+            }
+        })).BuildServiceProvider();
+        var manager = provider.GetRequiredKeyedService<IDeadLetterManager>("events");
+
+        await Assert.That(manager.List()).IsEquivalentTo(new DeadLetterSource[]
+        {
+            new("dead.shared", "orders, billing"), new("dead.billing", "billing")
+        });
+        await Assert.That(async () => await manager.PeekAsync("dead.other")).Throws<ArgumentException>().WithMessageContaining("List()");
+        await Assert.That(async () => await manager.PeekAsync("dead.shared", 0)).Throws<ArgumentOutOfRangeException>();
+        await Assert.That(async () => await manager.PurgeAsync("dead.shared", 101)).Throws<ArgumentOutOfRangeException>();
+
+        foreach (var cursor in new[] { "dead.billing:1", "dead.shared", "dead.shared:", "dead.shared:0", "dead.shared:x" })
+        {
+            await Assert.That(async () => await manager.PeekAsync("dead.shared", cursor: cursor)).Throws<ArgumentException>()
+                .WithMessageContaining("cursor");
+        }
+
+        await Assert.That(async () => await manager.PeekAsync("dead.shared")).Throws<InvalidOperationException>()
+            .WithMessageContaining("Start the NATS transport");
+    }
+
+    [Test]
+    public async Task Peek_pages_through_one_subject_of_a_shared_stream_and_changes_nothing()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var first = await fixture.DeadAsync("first");
+        await fixture.DeadAsync("other", subject: fixture.OtherDead);
+        // A stored message travels as base64 JSON, which is larger than the server's message limit here.
+        var large = new string('x', 900_000);
+        var second = await fixture.DeadAsync(large);
+        var third = await fixture.DeadAsync("third");
+
+        var page = await fixture.Manager.PeekAsync(fixture.Dead, 2, cancellationToken: fixture.Token);
+
+        await Assert.That(Ids(page)).IsEquivalentTo(new[] { $"{first}", $"{second}" }, CollectionOrdering.Matching);
+        await Assert.That(Encoding.UTF8.GetString(page.Messages[1].Body.Span)).IsEqualTo(large);
+        await Assert.That(page.Messages[0].Features.GetRequired<StoredMessage>().Subject).IsEqualTo(fixture.Dead);
+        await Assert.That(page.Messages[0].Features.GetRequired<NatsHeaders>()["list"]).IsEqualTo(new StringValues(["a", "b"]));
+        await Assert.That(page.NextCursor).IsNotNull();
+
+        var rest = await fixture.Manager.PeekAsync(fixture.Dead, 2, page.NextCursor, fixture.Token);
+
+        await Assert.That(Ids(rest)).IsEquivalentTo(new[] { $"{third}" });
+        await Assert.That(rest.NextCursor).IsNull();
+        await fixture.AssertDeadAsync(first, second, third);
+        await Assert.That(Ids(await fixture.Manager.PeekAsync(fixture.OtherDead, cancellationToken: fixture.Token)).Length).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task Redrive_publishes_matching_messages_to_their_subject_and_keeps_their_content()
+    {
+        await using var fixture = await Fixture.StartAsync(configure: options => options.PublishOptions = new()
+        {
+            // Valid only for the application's own sends.
+            MsgId = "configured",
+            ExpectedLastSequence = 0
+        });
+        var first = await fixture.DeadAsync("first");
+        var selected = await fixture.DeadAsync("selected", new()
+        {
+            ["Nats-Expected-Stream"] = fixture.DeadStream,
+            ["nats-msg-id"] = "dead"
+        });
+        var third = await fixture.DeadAsync("third");
+        var examined = new List<string>();
+        var creationContext = "";
+
+        var count = await fixture.Manager.RedriveAsync(fixture.Dead, message =>
+        {
+            examined.Add(message.MessageId!);
+
+            if (message.MessageId != $"{selected}")
+            {
+                return false;
+            }
+
+            creationContext = message.Features.GetRequired<NatsHeaders>()["traceparent"].ToString();
+            return true;
+        }, cancellationToken: fixture.Token);
+
+        await Assert.That(count).IsEqualTo(1);
+        await Assert.That(examined).IsEquivalentTo(new[] { $"{first}", $"{selected}", $"{third}" }, CollectionOrdering.Matching);
+        var message = await fixture.LastAsync(fixture.Created);
+        await Assert.That(message.Data).IsEqualTo("selected");
+        await Assert.That(message.Headers!["list"]).IsEqualTo(new StringValues(["a", "b"]));
+        // The native client traces this publish and would otherwise replace the stored creation context.
+        await Assert.That(creationContext).IsNotEmpty();
+        await Assert.That(message.Headers["traceparent"].ToString()).IsEqualTo(creationContext);
+        await Assert.That(message.Headers.Keys.Where(key => key.StartsWith("Nats-Expected", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Nats-Msg-Id", StringComparison.OrdinalIgnoreCase))).IsEmpty();
+        await fixture.AssertDeadAsync(first, third);
+    }
+
+    [Test]
+    public async Task Failed_redrive_leaves_the_message_in_place()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var uncaptured = await fixture.DeadAsync("uncaptured", new()
+        {
+            [OriginalSubject] = fixture.Root + "_missing"
+        });
+        var invalid = await fixture.DeadAsync("invalid", new()
+        {
+            [OriginalSubject] = fixture.Root + ".>"
+        });
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
+            _ => throw new FormatException("filter"), cancellationToken: fixture.Token)).Throws<FormatException>();
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
+            message => message.MessageId == $"{uncaptured}", cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
+            .WithMessageContaining(fixture.Root + "_missing");
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead,
+            message => message.MessageId == $"{invalid}", cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
+            .WithMessageContaining("not a valid subject");
+
+        var valid = await fixture.DeadAsync("valid");
+        using var cancellation = new CancellationTokenSource();
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, message =>
+        {
+            if (message.MessageId != $"{valid}")
+            {
+                return false;
+            }
+
+            cancellation.Cancel();
+            return true;
+        }, cancellationToken: cancellation.Token)).Throws<OperationCanceledException>();
+
+        await fixture.AssertDeadAsync(uncaptured, invalid, valid);
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Redrive_reports_a_published_message_whose_deletion_fails()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var sequence = await fixture.DeadAsync("published");
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, _ =>
+        {
+            // Another operator removes the message after this call has read it.
+            fixture.JetStream.DeleteMessageAsync(fixture.DeadStream, new()
+            {
+                Seq = sequence
+            }, fixture.Token).AsTask().GetAwaiter().GetResult();
+            return true;
+        }, cancellationToken: fixture.Token)).Throws<InvalidOperationException>()
+            .WithMessageContaining($"Message {sequence} was redriven to '{fixture.Created}'");
+
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(1L);
+    }
+
+    [Test]
+    [Arguments(".created", true)]
+    [Arguments(".*", false)]
+    [Arguments(null, false)]
+    public async Task Message_without_a_recorded_subject_uses_only_a_literal_consumer_filter(string? filter, bool redrives)
+    {
+        await using var fixture = await Fixture.StartAsync(filter);
+        var sequence = await fixture.DeadAsync("older", new()
+        {
+            [OriginalSubject] = StringValues.Empty
+        });
+
+        if (redrives)
+        {
+            await Assert.That(await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token)).IsEqualTo(1);
+            await Assert.That((await fixture.LastAsync(fixture.Created)).Data).IsEqualTo("older");
+            await fixture.AssertDeadAsync();
+            return;
+        }
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining("one literal subject");
+        await fixture.AssertDeadAsync(sequence);
+    }
+
+    [Test]
+    public async Task Purge_removes_at_most_the_requested_number_and_only_from_its_subject()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.DeadAsync("other", subject: fixture.OtherDead);
+        await fixture.DeadAsync("first");
+        await fixture.DeadAsync("other", subject: fixture.OtherDead);
+        await fixture.DeadAsync("second");
+        var third = await fixture.DeadAsync("third");
+
+        await Assert.That(await fixture.Manager.PurgeAsync(fixture.Dead, 2, fixture.Token)).IsEqualTo(2);
+        await fixture.AssertDeadAsync(third);
+        await Assert.That(await fixture.Manager.PurgeAsync(fixture.Dead, 2, fixture.Token)).IsEqualTo(1);
+        await Assert.That(await fixture.Manager.PurgeAsync(fixture.Dead, 2, fixture.Token)).IsEqualTo(0);
+        await Assert.That(await fixture.CountAsync(fixture.OtherDead)).IsEqualTo(2L);
+    }
+
+    [Test]
+    public async Task Stream_that_denies_deletes_and_purges_is_named_before_anything_changes()
+    {
+        await using var fixture = await Fixture.StartAsync(deadConfiguration: config =>
+        {
+            config.DenyDelete = true;
+            config.DenyPurge = true;
+        });
+        var sequence = await fixture.DeadAsync("kept");
+
+        await Assert.That(async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining("StreamConfig.DenyDelete");
+        await Assert.That(async () => await fixture.Manager.PurgeAsync(fixture.Dead, cancellationToken: fixture.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining("StreamConfig.DenyPurge");
+
+        await fixture.AssertDeadAsync(sequence);
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Rewritten_dead_letter_subject_is_read_under_its_stored_subject()
+    {
+        await using var fixture = await Fixture.StartAsync(deadConfiguration: config => config.SubjectTransform = new()
+        {
+            Src = config.Subjects!.First(),
+            Dest = "stored." + config.Name
+        });
+        var first = await fixture.DeadAsync("first");
+        await fixture.DeadAsync("second");
+
+        var page = await fixture.Manager.PeekAsync(fixture.Dead, 1, cancellationToken: fixture.Token);
+        await Assert.That(Ids(page)).IsEquivalentTo(new[] { $"{first}" });
+        await Assert.That(page.Messages[0].Features.GetRequired<StoredMessage>().Subject).IsEqualTo("stored." + fixture.DeadStream);
+        await Assert.That(await fixture.Manager.RedriveAsync(fixture.Dead, maxMessages: 1, cancellationToken: fixture.Token)).IsEqualTo(1);
+        await Assert.That((await fixture.LastAsync(fixture.Created)).Data).IsEqualTo("first");
+        await Assert.That(await fixture.Manager.PurgeAsync(fixture.Dead, cancellationToken: fixture.Token)).IsEqualTo(1);
+        await fixture.AssertDeadAsync();
+    }
+
+    [Test]
+    public async Task Dead_letter_subject_that_cannot_be_located_is_reported()
+    {
+        await using var template = await Fixture.StartAsync(deadConfiguration: config => config.SubjectTransform = new()
+        {
+            Src = ">",
+            Dest = "stored.>"
+        });
+        await Assert.That(async () => await template.Manager.PeekAsync(template.Dead, cancellationToken: template.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining("is a template");
+
+        await template.JetStream.DeleteStreamAsync(template.DeadStream, template.Token);
+        await Assert.That(async () => await template.Manager.PeekAsync(template.Dead, cancellationToken: template.Token))
+            .Throws<InvalidOperationException>().WithMessageContaining("No JetStream stream captures");
+    }
+
+    [Test]
+    public async Task Http_endpoints_return_failed_messages_of_a_wildcard_consumer_to_their_own_subjects()
+    {
+        var control = new Control();
+        await using var fixture = await Fixture.StartAsync(".*", control);
+        await fixture.SendAsync(fixture.Created);
+        await fixture.SendAsync(fixture.Updated);
+
+        // Every message fails once before its dead-letter copy exists.
+        await Assert.That(await control.ReadAsync(2, fixture.Token)).IsEquivalentTo(new[] { fixture.Created, fixture.Updated });
+        var ids = await fixture.WaitForDeadAsync(2);
+
+        // A second failure records the subject again instead of adding to the header.
+        await Assert.That(await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token)).IsEqualTo(2);
+        await Assert.That(await control.ReadAsync(2, fixture.Token)).IsEquivalentTo(new[] { fixture.Created, fixture.Updated });
+        var again = await fixture.WaitForDeadAsync(2);
+        await Assert.That(again.Intersect(ids)).IsEmpty();
+        var copies = await fixture.Manager.PeekAsync(fixture.Dead, cancellationToken: fixture.Token);
+        await Assert.That(copies.Messages.Select(message => message.Features.GetRequired<NatsHeaders>()[OriginalSubject].ToString()))
+            .IsEquivalentTo(new[] { fixture.Created, fixture.Updated });
+        control.Fail = false;
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddKeyedSingleton("events", fixture.Manager);
+        await using var app = builder.Build();
+        app.MapRelayerDeadLetters("events", "/dead-letters");
+        await app.StartAsync(fixture.Token);
+        using var client = app.GetTestClient();
+
+        var sources = await client.GetFromJsonAsync<JsonElement>("/dead-letters/", fixture.Token);
+        await Assert.That(sources.EnumerateArray().Select(source => source.GetProperty("id").GetString())).Contains(fixture.Dead);
+        var page = await client.GetFromJsonAsync<JsonElement>($"/dead-letters/messages?source={fixture.Dead}&maxMessages=1", fixture.Token);
+        var selected = page.GetProperty("messages")[0].GetProperty("messageId").GetString();
+        var rest = await client.GetFromJsonAsync<JsonElement>(
+            $"/dead-letters/messages?source={fixture.Dead}&cursor={Uri.EscapeDataString(page.GetProperty("nextCursor").GetString()!)}", fixture.Token);
+        await Assert.That(rest.GetProperty("messages").GetArrayLength()).IsEqualTo(1);
+
+        using var redriven = await client.PostAsJsonAsync("/dead-letters/redrive", new
+        {
+            source = fixture.Dead,
+            messageIds = new[] { selected }
+        }, fixture.Token);
+        await Assert.That(await AffectedAsync(redriven, fixture.Token)).IsEqualTo(1);
+        await Assert.That((await control.ReadAsync(1, fixture.Token)).Length).IsEqualTo(1);
+        using var purged = await client.PostAsJsonAsync("/dead-letters/purge", new
+        {
+            source = fixture.Dead
+        }, fixture.Token);
+        await Assert.That(await AffectedAsync(purged, fixture.Token)).IsEqualTo(1);
+        await fixture.AssertDeadAsync();
+    }
+
+    private static async Task<int> AffectedAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("affectedMessages").GetInt32();
+    }
+
+    private static string[] Ids(DeadLetterPage page)
+    {
+        return page.Messages.Select(message => message.MessageId!).ToArray();
+    }
+
+    public sealed class Control
+    {
+        private readonly Channel<string> _subjects = Channel.CreateUnbounded<string>();
+        private volatile bool _fail = true;
+
+        internal bool Fail
+        {
+            set
+            {
+                _fail = value;
+            }
+        }
+
+        internal void Handle(string subject)
+        {
+            _subjects.Writer.TryWrite(subject);
+
+            if (_fail)
+            {
+                throw new FormatException("poison");
+            }
+        }
+
+        internal async Task<string[]> ReadAsync(int count, CancellationToken token)
+        {
+            var subjects = new string[count];
+
+            for (var i = 0; i < count; i++)
+            {
+                subjects[i] = await _subjects.Reader.ReadAsync(token);
+            }
+
+            return subjects;
+        }
+    }
+
+    public sealed class Handler(Control control) : IHandler<ExecutionMessage>
+    {
+        public ValueTask HandleAsync(ExecutionMessage message, MessageContext context, CancellationToken cancellationToken)
+        {
+            control.Handle(context.Nats().Message.Subject);
+            return default;
+        }
+    }
+
+    // Without a control, the host has no consumer loop: tests store the dead letters themselves.
+    private sealed class Fixture : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _timeout = new(TimeSpan.FromMinutes(2));
+        private readonly NatsConnection _native;
+        private IHost? _host;
+
+        private Fixture(NatsOpts options)
+        {
+            var isolation = TestContext.Current!.Isolation;
+            // One test can start more than one fixture.
+            var suffix = "_" + Guid.NewGuid().ToString("N")[..8];
+            Root = isolation.GetIsolatedName("dlq_orders") + suffix;
+            Stream = isolation.GetIsolatedName("dlq_events") + suffix;
+            _native = new(options);
+            JetStream = new(_native);
+        }
+
+        internal NatsJSContext JetStream
+        {
+            get;
+        }
+
+        internal string Root
+        {
+            get;
+        }
+
+        internal string Stream
+        {
+            get;
+        }
+
+        internal string Created => Root + ".created";
+
+        internal string Updated => Root + ".updated";
+
+        internal string DeadStream => Stream + "_dead";
+
+        internal string Dead => Root + "_dead.worker";
+
+        internal string OtherDead => Root + "_dead.other";
+
+        internal CancellationToken Token => _timeout.Token;
+
+        internal IDeadLetterManager Manager => _host!.Services.GetRequiredKeyedService<IDeadLetterManager>("events");
+
+        internal static async Task<Fixture> StartAsync(string? filter = ".*", Control? control = null,
+            Action<StreamConfig>? deadConfiguration = null, Action<NatsTransportOptions>? configure = null)
+        {
+            var broker = await NatsSessionBroker.Current;
+            var fixture = new Fixture(broker.Options());
+
+            try
+            {
+                await fixture.StartAsync(broker.Options(), filter, control, deadConfiguration, configure);
+                return fixture;
+            }
+            catch
+            {
+                await fixture.DisposeAsync();
+                throw;
+            }
+        }
+
+        private async Task StartAsync(NatsOpts connection, string? filter, Control? control,
+            Action<StreamConfig>? deadConfiguration, Action<NatsTransportOptions>? configure)
+        {
+            await JetStream.CreateStreamAsync(new(Stream, [Root + ".*"]), Token);
+            var dead = new StreamConfig(DeadStream, [Dead, OtherDead]);
+            deadConfiguration?.Invoke(dead);
+            await JetStream.CreateStreamAsync(dead, Token);
+
+            foreach (var name in new[] { "worker", "other" })
+            {
+                await JetStream.CreateConsumerAsync(Stream, new(name)
+                {
+                    FilterSubject = filter is null ? null : Root + filter
+                }, Token);
+            }
+
+            var builder = Host.CreateApplicationBuilder();
+            builder.Services.AddSingleton(control ?? new());
+            builder.Services.AddRelayer(relayer =>
+            {
+                relayer.AddMessageTypesFromThisAssembly();
+                relayer.UseJsonSerializer(NatsExecutionJson.Default);
+                relayer.Nats("events", transport =>
+                {
+                    transport.TopologyMode = TopologyMode.None;
+                    transport.Options.Configure(options =>
+                    {
+                        options.ConnectionOptions = connection;
+                        options.Consumers.Add(new(Stream, "worker"));
+                        options.Consumers.Add(new(Stream, "other"));
+                        configure?.Invoke(options);
+                    });
+                    Consume(transport, "worker", Dead);
+
+                    if (control is null)
+                    {
+                        Consume(transport, "other", OtherDead);
+                    }
+                });
+            });
+            _host = builder.Build();
+
+            if (control is null)
+            {
+                // Connects without starting the consumers, which would take the redriven messages.
+                await _host.Services.GetRequiredKeyedService<NatsNativeTransport>("events").StartAsync(Token);
+            }
+            else
+            {
+                await _host.StartAsync(Token);
+            }
+        }
+
+        private void Consume(TransportBuilder<NatsTransportOptions, NatsConsumerOptions> transport, string name, string dead)
+        {
+            transport.Consume(name, consumer =>
+            {
+                consumer.Options.Stream = Stream;
+                consumer.Failures(new()
+                {
+                    RetryDelays = [],
+                    DeadLetterEndpoint = dead
+                });
+                consumer.Handler<Handler>();
+            });
+        }
+
+        internal async Task SendAsync(string subject)
+        {
+            var ack = await JetStream.PublishAsync(subject, "{\"Value\":1}"u8.ToArray(), headers: new()
+            {
+                ["ce-specversion"] = "1.0",
+                ["ce-id"] = subject,
+                ["ce-type"] = "nats.execution;v=1",
+                ["ce-source"] = "/tests",
+                ["content-type"] = "application/json"
+            }, cancellationToken: Token);
+            ack.EnsureSuccess();
+        }
+
+        // Overrides the default headers; an empty value removes one.
+        internal async Task<ulong> DeadAsync(string body, Dictionary<string, StringValues>? overrides = null, string? subject = null)
+        {
+            var headers = new NatsHeaders
+            {
+                [OriginalSubject] = Created,
+                ["list"] = new StringValues(["a", "b"])
+            };
+
+            foreach (var (name, value) in overrides ?? [])
+            {
+                if (value.Count == 0)
+                {
+                    headers.Remove(name);
+                }
+                else
+                {
+                    headers[name] = value;
+                }
+            }
+
+            var ack = await JetStream.PublishAsync(subject ?? Dead, body, headers: headers, cancellationToken: Token);
+            ack.EnsureSuccess();
+            return ack.Seq;
+        }
+
+        internal async Task AssertDeadAsync(params ulong[] sequences)
+        {
+            await Assert.That(Ids(await Manager.PeekAsync(Dead, 100, cancellationToken: Token)))
+                .IsEquivalentTo(sequences.Select(sequence => $"{sequence}"), CollectionOrdering.Matching);
+        }
+
+        internal async Task<string[]> WaitForDeadAsync(int count)
+        {
+            while (true)
+            {
+                var ids = Ids(await Manager.PeekAsync(Dead, 100, cancellationToken: Token));
+
+                if (ids.Length >= count)
+                {
+                    return ids;
+                }
+
+                await Task.Delay(20, Token);
+            }
+        }
+
+        internal async Task<long> CountAsync(string subject)
+        {
+            var name = subject.StartsWith(Root + "_dead", StringComparison.Ordinal) ? DeadStream : Stream;
+            var stream = await JetStream.GetStreamAsync(name, new()
+            {
+                SubjectsFilter = subject
+            }, Token);
+            return stream.Info.State.Subjects is { } subjects && subjects.TryGetValue(subject, out var count) ? count : 0;
+        }
+
+        internal async Task<INatsJSMsg<string>> LastAsync(string subject)
+        {
+            var consumer = await JetStream.CreateOrderedConsumerAsync(Stream, new()
+            {
+                FilterSubjects = [subject],
+                DeliverPolicy = ConsumerConfigDeliverPolicy.Last
+            }, Token);
+            return await consumer.NextAsync<string>(cancellationToken: Token) ?? throw new InvalidOperationException("Expected a redriven message.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_host is IAsyncDisposable host)
+            {
+                await host.DisposeAsync();
+            }
+
+            await _native.DisposeAsync();
+            _timeout.Dispose();
+        }
+    }
+}

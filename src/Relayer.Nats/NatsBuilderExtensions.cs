@@ -31,6 +31,9 @@ public static class NatsBuilderExtensions
             provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name),
             provider.GetRequiredService<MessageTracing>(), provider.GetService<ILoggerFactory>()));
         builder.Services.AddSingleton<ITransport>(provider => provider.GetRequiredKeyedService<NatsNativeTransport>(name));
+        builder.Services.AddKeyedSingleton<IDeadLetterManager>(name, (provider, _) => new NatsDeadLetterManager(
+            provider.GetRequiredKeyedService<NatsNativeTransport>(name),
+            provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name).Consumers));
         builder.Services.AddSingleton<IHostedService>(provider => new NatsHostedService(provider, name));
         return builder;
     }
@@ -218,21 +221,16 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
     private static OutgoingMessage Copy(MessageContext context)
     {
         var message = context.Nats().Message;
-        var headers = new KeyValuePair<string, WireString>[message.Headers?.Count ?? 0];
+        var headers = new KeyValuePair<string, WireString>[(message.Headers?.Count ?? 0) + 1];
         var index = 0;
 
         if (message.Headers is { } source)
         {
             foreach (var pair in source)
             {
-                // Publish controls belong to the original send, including headers JetStream can read as a schedule purge.
-                if (string.Equals(pair.Key, "Nats-Msg-Id", StringComparison.OrdinalIgnoreCase) ||
-                    pair.Key.StartsWith("Nats-Expected-", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(pair.Key, "Nats-Rollup", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(pair.Key, "Nats-TTL", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(pair.Key, "Nats-Schedule", StringComparison.OrdinalIgnoreCase) ||
-                    pair.Key.StartsWith("Nats-Schedule-", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(pair.Key, "Nats-Scheduler", StringComparison.OrdinalIgnoreCase))
+                // A redriven message still names the subject of its earlier failure.
+                if (NatsPublishHeaders.IsPublishControl(pair.Key) ||
+                    string.Equals(pair.Key, NatsPublishHeaders.OriginalSubject, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -241,6 +239,7 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
             }
         }
 
+        headers[index++] = new(NatsPublishHeaders.OriginalSubject, new(message.Subject));
         return new(message.Subject, message.Data, headers.AsMemory(0, index), options: new SendOptions().Nats(
             native =>
             {

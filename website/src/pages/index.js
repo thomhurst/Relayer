@@ -279,7 +279,7 @@ const status = [
   ['Failure classification, retries and dead-letter copies', 'Implemented', true],
   ['Service Bus, Amazon SQS, RabbitMQ, Google Pub/Sub and NATS JetStream consumer failure circuits', 'Implemented', true],
   ['Service Bus dead-letter management and optional authorized HTTP endpoints', 'Implemented', true],
-  ['Service Bus, Kafka, RabbitMQ, Amazon SQS and Google Pub/Sub dead-letter inspection, filtered redrive and purge', 'Implemented', true],
+  ['Service Bus, Kafka, RabbitMQ, Amazon SQS, Google Pub/Sub and NATS JetStream dead-letter inspection, filtered redrive and purge', 'Implemented', true],
   ['Manual settlement requests with exception precedence', 'Implemented', true],
   ['Request/response with bounded state and mandatory timeouts', 'Implemented', true],
   ['Declared topology, JSON and SQS/SNS Terraform export', 'Implemented', true],
