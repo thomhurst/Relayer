@@ -1,12 +1,6 @@
 name: Transactional RabbitMQ outbox
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/rabbitmq-outbox.yml'
-      - 'scripts/Compare-RabbitMqOutbox.ps1'
-      - 'benchmarks/Outbox/**'
-      - 'Directory.Packages.props'
 
 permissions:
   contents: read

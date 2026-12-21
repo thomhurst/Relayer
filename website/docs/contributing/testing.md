@@ -48,10 +48,12 @@ creates uniquely, for example with `TestContext.Current!.Isolation`. Do not add
 ## Inspect affected tests
 
 Ready pull requests from this repository use [TUnit Impact](https://tunit.dev/docs/execution/impact)
-to select whole test projects and Native AOT smoke applications on both target frameworks.
-For a package change scoped to one framework, only the matching leg runs the
-affected tests and smokes. A wildcard keeps both legs. CI still builds the solution and checks the packages. Main, manual runs and fork PRs run
-the full suite. An empty plan skips test execution. An unknown input, an unavailable
+to select whole test projects and Native AOT smoke applications. They run on `net11.0` only,
+so test a change that behaves differently on `net10.0` locally with `-f net10.0`.
+A pull request that changes `Directory.Packages.props` gets a leg for each framework. For a
+package change scoped to one framework, only the matching leg runs the
+affected tests and smokes. A wildcard keeps both legs. CI still builds the solution and checks the packages. Main and manual runs
+run the full suite on both frameworks; fork PRs run the full suite on the frameworks above. An empty plan skips test execution. An unknown input, an unavailable
 base or a failed plan falls back to the full suite. Invalid configuration fails validation.
 
 Fetch the base branch and its history first. From the repository root, build one host
