@@ -401,7 +401,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
 
                         if (action == FailureAction.Discard)
                         {
-                            if (!await state.Commands.CompleteAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
+                            if (!await state.Commands.DiscardAsync(connection!, transaction, claim, cancellationToken).ConfigureAwait(false))
                             {
                                 throw new InvalidOperationException("Ordered outbox claim expired while discarding a failed send.", error);
                             }

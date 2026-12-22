@@ -208,6 +208,127 @@ public class DispatchBackoffTests
     }
 
     [Test]
+    [Arguments("direct")]
+    [Arguments("maintenance")]
+    [Arguments("ordered")]
+    public async Task Discarded_send_leaves_no_sent_history_and_healthy_rows_are_recorded(string mode)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var ordered = mode == "ordered";
+        var options = new PostgreSqlOutboxOptions { Lanes = 1, RetainSentMessages = true };
+        var rejected = Guid.CreateVersion7();
+        Guid[] healthy = [Guid.CreateVersion7(), Guid.CreateVersion7()];
+        var created = DateTimeOffset.UtcNow.AddDays(-1);
+
+        foreach (var id in new[] { healthy[0], rejected, healthy[1] })
+        {
+            await PostgreSqlOutboxStoreTests.Insert(source, options, id, created, lane: ordered ? 0 : null);
+            created = created.AddSeconds(1);
+        }
+
+        await using (var setup = source.CreateCommand("UPDATE relayer_outbox SET ordering_key = CASE WHEN lane IS NULL THEN NULL ELSE ordering_key END, body = CASE WHEN id = @bad THEN decode('00', 'hex') ELSE decode('01', 'hex') END"))
+        {
+            setup.Parameters.AddWithValue("bad", rejected);
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        await using var provider = new ServiceCollection().AddSingleton<IFailureClassifier>(new FailureClassifierBuilder()
+            .On<RejectedSendException>(FailureAction.Discard).Build()).BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var transport = new MixedBatchTransport(partiallySent: false);
+
+        if (ordered)
+        {
+            using var worker = new PostgreSqlOrderedDispatcher(source, new()
+            {
+                Lanes = 1,
+                RetainSentMessages = true
+            }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance, scopes: scopes);
+            await worker.DispatchLaneAsync(0, default);
+        }
+        else if (mode == "maintenance")
+        {
+            using var worker = new PostgreSqlMaintenanceWorker(source, new()
+            {
+                RecoveryDelay = TimeSpan.Zero,
+                RetainSentMessages = true
+            }, [transport], NullLogger<PostgreSqlMaintenanceWorker>.Instance, NullLogger<PostgreSqlDirectDispatcher>.Instance, scopes: scopes);
+            await worker.SweepAsync(default);
+        }
+        else
+        {
+            var rows = new OutboxRecord[3];
+            await Assert.That(await new PostgreSqlOutboxStore(source, options).ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default)).IsEqualTo(3);
+            using var worker = new PostgreSqlDirectDispatcher(source, options, new(), [transport],
+                NullLogger<PostgreSqlDirectDispatcher>.Instance, scopes: scopes);
+            await worker.DispatchRecoveredAsync(rows, default);
+        }
+
+        await Assert.That(transport.HealthySends).IsEqualTo(2);
+        await using var state = source.CreateCommand("SELECT (SELECT count(*) FROM relayer_outbox), (SELECT count(*) FROM relayer_outbox_dead), ARRAY(SELECT id FROM relayer_outbox_sent)");
+        await using var reader = await state.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        await Assert.That(reader.GetInt64(0)).IsEqualTo(0L);
+        await Assert.That(reader.GetInt64(1)).IsEqualTo(0L);
+        await Assert.That(reader.GetFieldValue<Guid[]>(2)).IsEquivalentTo(healthy);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Discard_with_an_expired_claim_changes_nothing(bool ordered)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var options = new PostgreSqlOutboxOptions { Lanes = 1, RetainSentMessages = true };
+        var claim = new OutboxClaim(Guid.CreateVersion7(), Guid.NewGuid());
+        await PostgreSqlOutboxStoreTests.Insert(source, options, claim.MessageId, DateTimeOffset.UtcNow.AddDays(-1), lane: ordered ? 0 : null);
+        await SetClaim("- interval '1 second'");
+        await Assert.That(await Discard()).IsFalse();
+        await Assert.That(await Counts()).IsEqualTo((1L, 0L));
+
+        // The same claim discards the row while it is live, so only its expiry stopped the first attempt.
+        await SetClaim("+ interval '1 hour'");
+        await Assert.That(await Discard()).IsTrue();
+        await Assert.That(await Counts()).IsEqualTo((0L, 0L));
+
+        async Task SetClaim(string offset)
+        {
+            await using var update = source.CreateCommand($"UPDATE relayer_outbox SET claim_token = @token, claim_expires_at = clock_timestamp() {offset}");
+            update.Parameters.AddWithValue("token", claim.Token);
+            await update.ExecuteNonQueryAsync();
+        }
+
+        async Task<bool> Discard()
+        {
+            if (!ordered)
+            {
+                return await new PostgreSqlOutboxStore(source, options).DiscardDirectAsync(claim, default) == 1;
+            }
+
+            using var lane = new PostgreSqlOrderedLane(source, options, TimeSpan.FromMinutes(1));
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            var discarded = await lane.DiscardAsync(connection, transaction, claim, default);
+            await transaction.CommitAsync();
+            return discarded;
+        }
+
+        async Task<(long Pending, long Sent)> Counts()
+        {
+            await using var state = source.CreateCommand("SELECT (SELECT count(*) FROM relayer_outbox), (SELECT count(*) FROM relayer_outbox_sent)");
+            await using var reader = await state.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            return (reader.GetInt64(0), reader.GetInt64(1));
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Failed_native_batch_isolates_rejected_row_and_completes_healthy_row(bool partiallySent)

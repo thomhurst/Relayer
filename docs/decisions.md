@@ -2093,7 +2093,9 @@ PostgreSQL rows across worker replacement. Existing dispatch used its poison bud
 column to persist exponential delays from one second to five minutes. Do not add native send
 retry loops or replace broker retry policies. Retryable sends never enter the poison-budget
 transition; their diagnostic attempt counter saturates at 30. Explicit permanent classifications
-retain immediate poison handling, and discard completes the fenced row without a dead copy. Preparation failures and explicit low-level
+retain immediate poison handling, and discard deletes the fenced row without a dead copy. It writes no sent
+history, because a `sent` record says that the broker accepted the message (#2406). A discarded local-handler failure still
+records it, because the message reached its consumer. Preparation failures and explicit low-level
 RecordFailureAsync retain their existing attempt budget. Ordered heads retain their existing
 due-time lane barrier. No new schema or broker scheduling feature is introduced.
 

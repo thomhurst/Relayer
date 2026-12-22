@@ -23,6 +23,7 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     private readonly string _claimDirectBatch;
     private readonly string _claimDeferredBatch;
     private readonly string _completeDirectBatch;
+    private readonly string _discardDirect;
     private readonly string _observeDirectBatch;
     private readonly string _failDirect;
     private readonly string _retryDirect;
@@ -96,6 +97,8 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
 
         _completeBatch = $"WITH deleted AS ({CompleteBatchDelete("@now")} RETURNING row.id) SELECT count(*) FROM deleted";
         _completeDirectBatch = $"WITH deleted AS ({CompleteBatchDelete("clock_timestamp()")} RETURNING row.id) SELECT count(*) FROM deleted";
+        // Sent history replaces the completion statements below, but the broker never confirmed a discarded message.
+        _discardDirect = _completeDirectBatch;
         _observeDirectBatch = CompleteBatchDelete("clock_timestamp()") + " RETURNING row.id";
 
         if (options.RetainSentMessages)
@@ -353,6 +356,15 @@ public sealed class PostgreSqlOutboxStore : IOutboxStore
     {
         _single[0] = claim;
         return CompleteDirectBatchAsync(_single, cancellationToken);
+    }
+
+    /// <summary>Deletes a claimed row whose failed send was discarded, without recording it as sent.</summary>
+    internal ValueTask<long> DiscardDirectAsync(OutboxClaim claim, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Validate(claim);
+        _single[0] = claim;
+        return _completedCount.Start(CreateBatchMutation(_discardDirect, _single, null), cancellationToken);
     }
 
     private DispatchCommand CreateBatchMutation(string sql, ReadOnlyMemory<OutboxClaim> claims, DateTimeOffset? now)

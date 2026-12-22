@@ -132,7 +132,7 @@ ordered head holds its lane until due, preserving send order. Failed-send diagno
 
 Native send failures use the registered `IFailureClassifier`, resolved in a fresh DI scope after
 native client retries finish. `Retry` persists backoff, `DeadLetter` immediately takes the fenced
-poison transition, and `Discard` completes the fenced row without a dead copy. The classifier receives
+poison transition, and `Discard` deletes the fenced row without a dead copy or a `sent` record. The classifier receives
 the original ID, stable message type, headers, attempt and scoped services; native receive/settlement
 features are unavailable because this is an outgoing send. Tenant rows restore their tenant context
 in that scope. Local-handler failures retain the consume pipeline's classification.
@@ -299,10 +299,11 @@ and remain subject to inbox retention.
 
 With [sent-history retention](postgres-maintenance.md#sent-message-history) enabled, `sent`
 reports the destination and `SentAt` (the CLI prints `Sent:`). This records fenced database
-completion after native acceptance, not consumer processing. Live and dead rows take
+completion after native acceptance, not consumer processing. A message that the failure classifier
+[discarded](#poison-rows-and-key-release) after a failed send is not recorded, so it reports `not present`. Live and dead rows take
 precedence if an application reuses an ID. Inbox receipts remain independent.
 
-`not present` includes never committed, history disabled, and history expired. Absence
+`not present` includes never committed, discarded after a failed send, history disabled, and history expired. Absence
 proves neither delivery nor non-delivery. The lookup observes this PostgreSQL store, not the broker. It
 uses a read-only, repeatable-read snapshot, never claims or releases rows, and
 never reads message bodies. It adds no work to dispatch.
