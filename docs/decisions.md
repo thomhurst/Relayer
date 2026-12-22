@@ -138,6 +138,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) | The Service Bus circuit tests recovery of a batch consumer with one call | Accepted |
 | [D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records) | The Kafka circuit holds a batch and retries its unfinished records | Accepted |
 | [D129](#d129-the-service-bus-circuit-tests-recovery-of-single-message-consumers-with-one-call) | The Service Bus circuit tests recovery of single-message consumers with one call | Accepted |
+| [D130](#d130-sql-server-records-a-batch-with-one-insert-that-repeats-after-a-duplicate-key) | SQL Server records a batch with one insert that repeats after a duplicate key | Accepted |
 
 ---
 
@@ -1737,7 +1738,7 @@ failure handling receives native failures after transaction disposal. Retry/dead
 otherwise request immutable completion before committing, as in D36. Count duplicates only after commit.
 
 **Consequences.** The opt-in inbox supports ADO.NET/Dapper single-message consumers with the existing
-SQL Server outbox registration, schema/options and direct dispatcher. EF Core (added by D103), sagas, batch consumers,
+SQL Server outbox registration, schema/options and direct dispatcher. EF Core (added by D103), sagas, batch consumers (added by D130),
 provider retry strategies and inbox retention workers remain separate work. The connection string fixes
 the database per pipeline; outbox options fix the schema/prefix at composition. A mismatching reloaded
 scope fails before opening a transaction; restart the pipeline to select a new schema/prefix. D46's trimming/AOT restriction
@@ -2926,3 +2927,28 @@ Extends [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-
 **Consequences.** A failed test uses one attempt of one message for queues and subscriptions. The rules for opening the circuit do not change: messages that it rejects then are still left to lock expiry. A native `PrefetchCount` above zero still locks more messages. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
 
 **Alternatives rejected.** Abandoning the rejected messages at once would use the same number of attempts. Limiting only the calls per session would still receive one message for each session.
+
+## D130. SQL Server records a batch with one insert that repeats after a duplicate key
+
+Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) to the SQL Server ADO.NET and Dapper boundary of [D59](#d59-sql-server-consumers-reuse-the-adonet-outbox-transaction) (#2324).
+
+**Context.** D122 needs a statement that records all IDs of a batch and returns the new ones. SQL Server has no `ON CONFLICT DO NOTHING`. Its duplicate key error (2627) undoes the whole statement and does not list the duplicates.
+
+**Decision.** `pipeline.SqlServer(consumer, connectionString, inbox)` also works on a batch consumer, with the rules of D122 for failed items, unreadable messages, requested outcomes and repeats. Both stores share the bookkeeping of IDs in the core's internal `InboxBatch`. `IConsumeBatchTransaction` stays internal, because both stores ship with Relayer.
+
+- **One round trip.** The insert takes the IDs that have no row yet, in key order, and returns them through `OUTPUT`. On error 2627 it rolls back to a savepoint and runs again in the same SQL batch. The next attempt sees the row that caused the error. Each error means that another transaction recorded at least one more ID, so the number of IDs limits the attempts. Any other error, or one attempt too many, goes to the failure policy.
+- **Locking.** The check uses the hints of D59: it waits for an open delivery of the same message and takes no range lock. `LOOP JOIN` keeps it on single keys, where a merge join would read the rows of other open batches. `ROWLOCK` keeps the insert off shared pages. All instances insert in key order, so overlapping batches wait instead of deadlocking. SQL Server does not guarantee the lock order of an `INSERT ... SELECT ... ORDER BY`: the order follows from the query plan that `LOOP JOIN` and `MAXDOP 1` ask for. Another plan could at worst cause a deadlock, which goes to the failure policy.
+- **Savepoint.** A failed insert keeps its lock on the key that caused the error. A repeated attempt would then hold a later key while it waits for an earlier one, and could deadlock with another batch. Rolling back to a savepoint releases the lock.
+- **IDs as one binary value.** `OPENJSON` needs compatibility level 130, and a table-valued parameter needs a type in the deployed schema. A `varbinary(max)` value needs neither, and gives one query plan for all batch sizes. SqlClient sends a whole `byte[]` without a copy, but copies `SqlBytes` and `SqlBinary`. Relayer therefore reuses one array for each power of two and fills unused slots with an ID of the batch, which the statement ignores as a repeat.
+
+**Alternatives rejected.** Measured on SQL Server 2022. The race had 16 workers whose batches of 40 messages overlapped, with a quarter of the transactions rolled back. Times are medians of the insert for batches of 500 messages in an existing transaction.
+
+| Insert | Deadlocks in 1,280 racing batches | 500 new messages | 500 repeated messages |
+| --- | --- | --- | --- |
+| **One insert, repeated from a savepoint** | 0 | 8 ms | 4 ms |
+| One insert, repeated without a savepoint | 4 | 8 to 9 ms | 4 ms |
+| The single-message insert in a T-SQL loop | 0 | 17 to 19 ms | 11 to 20 ms |
+
+`IGNORE_DUP_KEY` needs an index change on deployed tables, as D59 notes.
+
+**Consequences.** SQL Server can escalate to a table lock when one statement takes about 5,000 locks, so batches of that size can block each other. The guide says to stay below it. The loop would avoid this, but it costs every normal batch more. The trimming and Native AOT restriction of D46 still applies.

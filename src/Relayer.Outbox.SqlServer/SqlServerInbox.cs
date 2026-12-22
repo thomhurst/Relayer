@@ -10,6 +10,7 @@ internal sealed class SqlServerInbox
 {
     private readonly string _insert;
     private readonly string _insertWithMarker;
+    private readonly string _insertBatch;
     private readonly string _verify;
 
     internal SqlServerInbox(SqlServerOutboxOptions options)
@@ -19,7 +20,8 @@ internal sealed class SqlServerInbox
         // The row's own timestamp identifies the attempt without another column. Up to 1.7 random seconds
         // keep it distinct from a competing delivery that reads the same clock tick.
         _insertWithMarker = "DECLARE @processed_at datetimeoffset(7) = DATEADD(nanosecond, 100 * CAST(CRYPT_GEN_RANDOM(3) AS int), SYSUTCDATETIME()); " +
-            InsertSql(table, ", processed_at", ", @processed_at", ", @processed_at");
+        InsertSql(table, ", processed_at", ", @processed_at", ", @processed_at");
+        _insertBatch = InsertBatchSql(table);
         _verify = $"SELECT COUNT(*) FROM {table} WITH (READCOMMITTEDLOCK) WHERE consumer = @consumer AND message_id = CONVERT(uniqueidentifier, @id) AND processed_at = @processed_at";
     }
 
@@ -48,6 +50,53 @@ internal sealed class SqlServerInbox
                 SET @inserted = 0;
             END CATCH;
             SELECT @inserted{results}
+            """;
+    }
+
+    // The same check and locks as the single insert, for all IDs in one statement and in key order.
+    // A duplicate key error undoes the whole statement. The savepoint also releases its locks: a repeated attempt that
+    // still held some of them could deadlock with another batch. The next attempt then sees the committed row.
+    // Every error means that another transaction recorded at least one more ID, which bounds the attempts.
+    // LOOP JOIN keeps the check on single keys. ROWLOCK keeps the insert off the pages of other batches.
+    // The IDs arrive as one binary value, because OPENJSON needs a newer compatibility level and a table type needs a schema change.
+    internal static string InsertBatchSql(string table)
+    {
+        return $"""
+            SET XACT_ABORT OFF;
+            DECLARE @batch TABLE (id uniqueidentifier NOT NULL PRIMARY KEY);
+            DECLARE @inserted TABLE (id uniqueidentifier NOT NULL);
+            WITH
+                n16 AS (SELECT 0 AS n FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v(n)),
+                n256 AS (SELECT 0 AS n FROM n16 AS a CROSS JOIN n16 AS b),
+                n65536 AS (SELECT 0 AS n FROM n256 AS a CROSS JOIN n256 AS b),
+                positions AS (SELECT TOP (DATALENGTH(@ids) / 16) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) AS position
+                    FROM n65536 AS a CROSS JOIN n65536 AS b)
+            INSERT INTO @batch (id) SELECT DISTINCT CONVERT(uniqueidentifier, SUBSTRING(@ids, position * 16 - 15, 16)) FROM positions;
+            DECLARE @attempts int = @@ROWCOUNT;
+            WHILE 1 = 1
+            BEGIN
+                SAVE TRANSACTION relayer_inbox;
+                BEGIN TRY
+                    INSERT INTO {table} WITH (ROWLOCK) (consumer, message_id)
+                    OUTPUT inserted.message_id INTO @inserted
+                    SELECT @consumer, batch.id FROM @batch AS batch
+                    WHERE NOT EXISTS (SELECT 1 FROM {table} AS recorded WITH (READCOMMITTEDLOCK, FORCESEEK)
+                        WHERE recorded.consumer = @consumer AND recorded.message_id = batch.id)
+                    ORDER BY batch.id
+                    OPTION (LOOP JOIN, MAXDOP 1);
+                    BREAK;
+                END TRY
+                BEGIN CATCH
+                    IF ERROR_NUMBER() <> 2627 OR @attempts = 0
+                    BEGIN;
+                        THROW;
+                    END;
+                    SET @attempts -= 1;
+                    ROLLBACK TRANSACTION relayer_inbox;
+                    DELETE FROM @inserted;
+                END CATCH;
+            END;
+            SELECT id FROM @inserted
             """;
     }
 
@@ -94,6 +143,12 @@ internal sealed class SqlServerInbox
             command.Connection = null;
             commands.TryReturn(command);
         }
+    }
+
+    /// <summary>Records the batch in one round trip and collects the IDs that no earlier transaction recorded.</summary>
+    internal ValueTask InsertBatchAsync(SqlServerInboxBatch batch, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        return batch.InsertAsync(_insertBatch, transaction, cancellationToken);
     }
 
     internal async ValueTask<bool> IsCommittedAsync(SqlConnection connection, string consumer, Guid id, ulong marker,
