@@ -104,6 +104,52 @@ public class FailurePipelineTests
     [Arguments(false, true)]
     [Arguments(true, false)]
     [Arguments(true, true)]
+    public async Task Circuit_records_processing_metrics_only_for_admitted_deliveries(bool admitted, bool settlesRejected)
+    {
+        using var instrumentation = new RelayerInstrumentation();
+        using var capture = new TelemetryTests.Capture(instrumentation);
+        using var provider = Provider(new Transport());
+        var failure = new FailurePipeline(provider, "test", "source", "consumer");
+        var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<Relayer.Serialization.IMessageSerializer>(), failure)
+            .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>())
+            .Telemetry(instrumentation.CreateEndpoint(new()
+            {
+                System = "test"
+            }))
+            .Settle(_ => default)
+            .Build(1);
+        var clock = new ConsumerCircuitTests.Clock();
+        using var circuit = new ConsumerCircuit(1, 1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), clock);
+        circuit.TryEnter(out var probe);
+        circuit.Complete(probe, true);
+
+        if (admitted)
+        {
+            // The next delivery is the recovery probe.
+            clock.Recovery.Fire();
+        }
+
+        pipeline.Circuit = circuit;
+        pipeline.CircuitDecidesBeforeSettlement = settlesRejected;
+        var message = new Incoming();
+        message.Headers["ce_time"] = "2000-01-01T00:00:00Z";
+        await new ReceivePipeline<Incoming, Binding>(pipeline, new HeaderNames(), 1).ProcessAsync(message);
+
+        var expected = admitted ? 1 : 0;
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(expected);
+
+        foreach (var name in new[] { "messaging.client.consumed.messages", "messaging.process.duration", "relayer.critical_time" })
+        {
+            await Assert.That(capture.Values.Count(value => value.Name == name)).IsEqualTo(expected);
+        }
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
     public async Task Default_policy_retries_three_times_then_completes_or_dead_letters(bool explicitOptions, bool recover)
     {
         var time = new ControlledTime(autoFire: true);
