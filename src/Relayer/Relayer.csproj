@@ -44,6 +44,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Relayer.Tests" />
+    <InternalsVisibleTo Include="Relayer.Tracing.Tests" />
     <InternalsVisibleTo Include="Relayer.Serialization.Protobuf" />
     <InternalsVisibleTo Include="Relayer.Serialization.Protobuf.Tests" />
     <InternalsVisibleTo Include="Relayer.Kafka" />

@@ -225,6 +225,119 @@ public class SendTracingTests
     }
 
     [Test]
+    [MatrixDataSource]
+    public async Task Raw_send_from_a_handler_has_the_headers_of_a_send_outside_one(
+        [Matrix(true, false)] bool listen, [Matrix("none", "state", "parent")] string supplied)
+    {
+        const string Parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        var configure = (SendOptions options) =>
+        {
+            if (supplied == "parent")
+            {
+                options.Headers["traceparent"] = Parent;
+            }
+
+            if (supplied != "none")
+            {
+                options.Headers["tracestate"] = "vendor=value";
+            }
+        };
+        var received = Channel.CreateUnbounded<string[]>();
+        var services = new ServiceCollection();
+        services.AddScoped(provider => new RawRelayHandler(provider.GetRequiredService<ISender>(), configure));
+        services.AddSingleton(new RawProbeHandler(received.Writer));
+        services.AddSingleton<IMessageSerializer, ConversationSerializer>();
+        services.AddRelayer(builder =>
+        {
+            builder.Infrastructure().MessageTypes.Add<Question>("send.question").Add<Probe>("send.probe");
+            builder.InMemory("local", local =>
+            {
+                local.Send<Question>("questions");
+                local.Send<Probe>("orders", route => route.SendOptions = new()
+                {
+                    EnvelopeMode = MessageEnvelopeMode.Raw
+                });
+                local.Consume("questions", consumer => consumer.Handler<RawRelayHandler>());
+                local.Consume("orders", consumer =>
+                {
+                    consumer.Raw<Probe>();
+                    consumer.Handler<RawProbeHandler>();
+                });
+            });
+        });
+        await using var provider = services.BuildServiceProvider();
+        var stopped = new ConcurrentQueue<Activity>();
+        using var listener = listen ? Listen(provider.GetRequiredService<MessageTracing>(), stopped.Enqueue) : null;
+        var hosted = provider.GetServices<IHostedService>().ToArray();
+        string[] outside, inside;
+
+        try
+        {
+            foreach (var service in hosted)
+            {
+                await service.StartAsync(default);
+            }
+
+            await using var scope = provider.CreateAsyncScope();
+            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+            await sender.SendAsync(new Probe(), configure);
+            outside = await received.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            await sender.SendAsync(new Question());
+            inside = await received.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            // Stopping the host waits for the handlers, so every span has stopped.
+            for (var i = hosted.Length - 1; i >= 0; i--)
+            {
+                await hosted[i].StopAsync(default);
+            }
+        }
+
+        string[] expected = supplied switch
+        {
+            "parent" => ["content-type=test/empty", $"traceparent={Parent}", "tracestate=vendor=value"],
+            "state" => ["content-type=test/empty", "tracestate=vendor=value"],
+            _ => ["content-type=test/empty"],
+        };
+        await Assert.That(outside).IsEquivalentTo(expected);
+        await Assert.That(inside).IsEquivalentTo(expected);
+
+        if (listen)
+        {
+            var sends = stopped.Where(activity => activity.OperationName == "send orders").ToArray();
+            await Assert.That(sends).Count().IsEqualTo(2);
+            await Assert.That(sends.All(send => supplied == "parent"
+                ? send.Links.Single().Context.SpanId.ToString() == "0123456789abcdef"
+                : !send.Links.Any())).IsTrue();
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Flush_adds_the_ambient_context_without_a_listener_unless_the_route_is_raw(bool raw)
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        await using var transport = NativeTransport(tracing);
+        using var ambient = new Activity("native consumer").SetIdFormat(ActivityIdFormat.W3C).Start();
+        string[] headers = [];
+        var options = new SendOptions().ConfigureNative<InMemoryMessage>(message =>
+            // The values are borrowed until the send completes.
+            headers = [.. message.Headers.ToArray().Select(header => $"{header.Key}={header.Value}")]);
+        var buffer = new AttemptSendBuffer();
+        buffer.Add(transport, new OutgoingMessage("orders", default, options: options)
+        {
+            OmitCreationContext = raw
+        }, TimeSpan.FromSeconds(30));
+
+        await buffer.FlushAsync(default);
+
+        string[] expected = raw ? [] : [$"traceparent=00-{ambient.TraceId}-{ambient.SpanId}-"];
+        await Assert.That(headers.Select(header => header[..^2])).IsEquivalentTo(expected);
+    }
+
+    [Test]
     public async Task Raw_context_set_by_middleware_is_linked_before_serialization()
     {
         const string Parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
@@ -781,6 +894,23 @@ public class SendTracingTests
         {
             Correlation = context.Headers.TryGetValue(new HeaderNames().CorrelationId, out var correlation) ? correlation.ToString() : null;
             return context.ReplyAsync(new Answer(), cancellationToken);
+        }
+    }
+
+    public sealed class RawRelayHandler(ISender sender, Action<SendOptions> configure) : IHandler<Question>
+    {
+        public ValueTask HandleAsync(Question message, MessageContext context, CancellationToken cancellationToken)
+        {
+            return sender.SendAsync(new Probe(), configure, cancellationToken);
+        }
+    }
+
+    public sealed class RawProbeHandler(ChannelWriter<string[]> received) : IHandler<Probe>
+    {
+        public ValueTask HandleAsync(Probe message, MessageContext context, CancellationToken cancellationToken)
+        {
+            var headers = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Message.Message.Headers.ToArray();
+            return received.WriteAsync([.. headers.Select(header => $"{header.Key}={header.Value}")], cancellationToken);
         }
     }
 
