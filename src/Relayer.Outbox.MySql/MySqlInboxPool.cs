@@ -30,6 +30,11 @@ internal sealed class MySqlInboxPool(MySqlOutboxOptions options) : IDisposable
     private readonly Segment _items = new();
     private readonly string _sql = MySqlInbox.InsertSql(options);
 
+    internal string BatchSql
+    {
+        get;
+    } = MySqlInbox.InsertBatchSql(options);
+
     internal Scratch Rent()
     {
         var segment = _items;

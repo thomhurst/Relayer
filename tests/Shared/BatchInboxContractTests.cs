@@ -30,11 +30,11 @@ public abstract class BatchInboxContractTests
 
         public abstract Task SaveOrdersAsync(DbTransaction transaction, Guid[] ids);
 
-        /// <summary>A statement whose error ends the transaction, even if the handler catches it.</summary>
-        public abstract string FatalStatement
-        {
-            get;
-        }
+        /// <summary>Makes the database end the handler's transaction with an error that the handler catches.</summary>
+        public abstract Task EndTransactionAsync(DbTransaction transaction);
+
+        /// <summary>Whether a commit fails after the database ended the transaction, even without outgoing messages.</summary>
+        public virtual bool DetectsEndedTransactionWithoutSends => true;
 
         public abstract string StockTable
         {
@@ -55,6 +55,11 @@ public abstract class BatchInboxContractTests
         public abstract Task WaitForContentionAsync(CancellationToken cancellationToken, int waiters = 1);
 
         public abstract ValueTask DisposeAsync();
+    }
+
+    protected static async Task RunFailingAsync(DbTransaction transaction, string sql)
+    {
+        await Assert.That(async () => await RunAsync(transaction, sql)).Throws<DbException>();
     }
 
     protected static async Task RunAsync(DbTransaction transaction, string sql)
@@ -135,7 +140,7 @@ public abstract class BatchInboxContractTests
             await database.RejectOutboxRowsAsync(true);
         }
 
-        consumer.Control.Send = failure != "swallowed";
+        consumer.Control.Send = failure != "swallowed" || !database.DetectsEndedTransactionWithoutSends;
         consumer.Control.AfterSave = async (batch, services) =>
         {
             switch (failure)
@@ -149,14 +154,7 @@ public abstract class BatchInboxContractTests
                 case "throw":
                     throw error;
                 case "swallowed":
-                    try
-                    {
-                        await RunAsync(database.CurrentTransaction(services), database.FatalStatement);
-                    }
-                    catch (DbException)
-                    {
-                    }
-
+                    await database.EndTransactionAsync(database.CurrentTransaction(services));
                     break;
                 case "dispose":
                     await database.CurrentTransaction(services).DisposeAsync();

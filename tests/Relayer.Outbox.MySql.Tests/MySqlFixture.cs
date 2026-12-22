@@ -19,6 +19,11 @@ internal sealed class MySqlFixture : IAsyncDisposable
 
     internal MySqlDataSource Source => _source!;
 
+    internal string ConnectionString
+    {
+        get; private set;
+    } = "";
+
     internal MySqlOutboxOptions Options
     {
         get;
@@ -34,7 +39,8 @@ internal sealed class MySqlFixture : IAsyncDisposable
             await create.ExecuteNonQueryAsync();
         }
 
-        _source = new(session.Server.ConnectionString + ";Database=" + Database);
+        ConnectionString = session.Server.ConnectionString + ";Database=" + Database;
+        _source = new(ConnectionString);
         await Execute(MySqlOutboxSchema.CreateScript(Options));
     }
 

@@ -39,7 +39,10 @@ public class AdoNetBatchInboxTests : BatchInboxContractTests
         internal static readonly PostgreSqlOutboxOptions Options = new() { Schema = "Case\"Batch", TablePrefix = "ado_" };
 
         // PostgreSQL ends the transaction after any error.
-        public override string FatalStatement => "SELECT 1 / 0";
+        public override Task EndTransactionAsync(DbTransaction transaction)
+        {
+            return RunFailingAsync(transaction, "SELECT 1 / 0");
+        }
 
         public override string StockTable => "stock";
 

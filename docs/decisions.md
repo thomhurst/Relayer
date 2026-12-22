@@ -140,6 +140,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D128](#d128-the-nats-circuit-ends-its-pulls-before-it-returns-a-message) | The NATS circuit ends its pulls before it returns a message | Accepted |
 | [D129](#d129-the-service-bus-circuit-tests-recovery-of-single-message-consumers-with-one-call) | The Service Bus circuit tests recovery of single-message consumers with one call | Accepted |
 | [D130](#d130-sql-server-records-a-batch-with-one-insert-that-repeats-after-a-duplicate-key) | SQL Server records a batch with one insert that repeats after a duplicate key | Accepted |
+| [D131](#d131-mysql-records-a-batch-with-one-insert-and-finds-its-new-rows-by-timestamp) | MySQL records a batch with one insert and finds its new rows by timestamp | Accepted |
 
 ---
 
@@ -2970,3 +2971,29 @@ Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-
 `IGNORE_DUP_KEY` needs an index change on deployed tables, as D59 notes.
 
 **Consequences.** SQL Server can escalate to a table lock when one statement takes about 5,000 locks, so batches of that size can block each other. The guide says to stay below it. The loop would avoid this, but it costs every normal batch more. The trimming and Native AOT restriction of D46 still applies.
+
+## D131. MySQL records a batch with one insert and finds its new rows by timestamp
+
+Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) to the MySQL ADO.NET and Dapper boundary of [D58](#d58-mysql-consumers-share-the-adonet-outbox-transaction) (#2346).
+
+**Context.** D122 needs a statement that records all IDs of a batch and returns the new ones. MySQL has no `RETURNING` clause. An affected row count says how many rows are new, but not which.
+
+**Decision.** `pipeline.MySql(dataSource, consumer, inbox)` also works on a batch consumer, with the rules of D122 for failed items, unreadable messages, requested outcomes and repeats. It uses the core's `InboxBatch`, like the other stores.
+
+- **One round trip.** One command with three statements chooses a timestamp, inserts all IDs with it, and selects the rows of the batch that have it. As in D109, the timestamp is the current time plus up to 16 random seconds, in the existing `processed_at` column. `LAST_INSERT_ID(value)` carries it between the statements, because MySqlConnector rejects user variables unless the connection string allows them.
+- **No false match.** An existing row could have the same timestamp by chance. The `ON DUPLICATE KEY UPDATE` clause moves such a row by one microsecond, so it does not match. It leaves every other existing row unchanged.
+- **Locking.** All instances insert in key order. At MySQL's default isolation level, the insert holds record locks on the batch's own keys and no gap locks, so different batches do not wait for each other. `STRAIGHT_JOIN` and `FORCE INDEX` keep the select on single keys. It uses `FOR SHARE`, because a plain read would start the transaction's snapshot before the handler.
+- **Exclusive lock on duplicates.** When a transaction rolls back while several batches wait for its row, InnoDB can give all of them a lock that stops the others from inserting. This is a [documented deadlock](https://dev.mysql.com/doc/refman/8.4/en/innodb-locks-set.html). `INSERT IGNORE` takes a shared lock on a duplicate and met this case far more often than `ON DUPLICATE KEY UPDATE`, which takes an exclusive one. `IGNORE` would also turn other insert errors into warnings, and a message that was not recorded would look like a duplicate.
+- **IDs as one JSON value.** `JSON_TABLE` reads them from one parameter, so the SQL text is the same for every batch size and Relayer reuses one buffer.
+
+**Alternatives rejected.** Measured on MySQL 8.4. The race had 16 workers whose batches of 40 messages overlapped, with a quarter of the transactions rolled back. The deadlock ranges cover repeated runs at `REPEATABLE READ` and `READ COMMITTED`. Without rollbacks, both forms of the single insert had none. Times are medians of the insert for batches of 500 messages in an existing transaction.
+
+| Insert | Deadlocks in 1,280 racing batches | 500 new messages | 500 repeated messages |
+| --- | --- | --- | --- |
+| **One insert with `ON DUPLICATE KEY UPDATE`** | 0 to 10 | 6 to 7 ms | 5 ms |
+| One insert with `INSERT IGNORE` | 55 to 119 | 5 ms | 4 ms |
+| One `INSERT IGNORE` and row count for each message, in one command | 127 to 160 | 29 ms | 22 ms |
+
+A column for the attempt would need a schema change. Reading the existing rows before the insert would take gap locks at the default isolation level, and could miss a row that another transaction commits in between.
+
+**Consequences.** A deadlock after a rollback is still possible. It goes to the failure policy, as D58 decides for every native error. A handler that catches a deadlock and sends no messages has the defect that D110 describes, for its whole batch; #2253 tracks it.

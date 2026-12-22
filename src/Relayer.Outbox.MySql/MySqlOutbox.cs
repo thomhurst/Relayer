@@ -172,7 +172,7 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
     internal async ValueTask<bool> TryInsertInboxAsync(MySqlOutboxTransaction transaction, byte[] consumer,
         Guid id, CancellationToken cancellationToken)
     {
-        var pool = _inboxPool ??= _inboxPools?.Get(_options.TablePrefix) ?? new MySqlInboxPool(_options);
+        var pool = GetInboxPool();
         var scratch = pool.Rent();
         var command = scratch.Command;
 
@@ -192,6 +192,17 @@ public sealed class MySqlOutbox : IOutboxEnlistment, IOutboxSchedulingGuidance, 
             command.Parameters[0].Value = DBNull.Value;
             pool.Return(scratch);
         }
+    }
+
+    /// <summary>Records the batch in one round trip and collects the IDs that no earlier transaction recorded.</summary>
+    internal ValueTask InsertInboxBatchAsync(MySqlOutboxTransaction transaction, MySqlInboxBatch batch, CancellationToken cancellationToken)
+    {
+        return batch.InsertAsync(GetInboxPool().BatchSql, transaction.Unwrap(transaction.Connection), cancellationToken);
+    }
+
+    private MySqlInboxPool GetInboxPool()
+    {
+        return _inboxPool ??= _inboxPools?.Get(_options.TablePrefix) ?? new MySqlInboxPool(_options);
     }
 
     internal MySqlOutboxBatch? Prepare(MySqlTransaction transaction)

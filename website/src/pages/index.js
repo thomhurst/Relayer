@@ -321,7 +321,7 @@ const status = [
   ['Schema scripts and CLI for PostgreSQL, SQL Server and MySQL, with EF migration paths', 'Implemented schema tooling', true],
   ['PostgreSQL durable reads and fenced claims', 'Implemented store operations', true],
   ['SQL Server outbox transactions and durable stores', 'ADO.NET/Dapper enlistment, atomic consumer inbox for single messages and batches, fenced claims and unordered commit dispatch implemented; leased recovery, poison isolation, retention and dead-row redrive implemented; ordered lane workers implemented; EF Core outbox and inbox implemented', true],
-  ['MySQL store, transactions and recovery', 'Implemented ADO.NET/Dapper, atomic inbox, unordered/ordered sends, poison handling, retention and dead-row redrive; EF Core outbox and inbox implemented', true],
+  ['MySQL store, transactions and recovery', 'Implemented ADO.NET/Dapper, atomic inbox for single messages and batches, unordered/ordered sends, poison handling, retention and dead-row redrive; EF Core outbox and inbox implemented', true],
 
   ['EF Core transaction enlistment for PostgreSQL, SQL Server and MySQL', 'Implemented enqueue path', true],
   ['PostgreSQL ADO.NET and Dapper transactions', 'Implemented enqueue path and atomic consumer inbox, for single messages and batches', true],

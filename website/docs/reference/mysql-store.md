@@ -200,7 +200,7 @@ using Relayer.Outbox.MySql;
 
 services.AddRelayerMySqlOutbox(options);
 
-// On your single-message ConsumePipelineBuilder, after selecting its generated handler:
+// In consumer.ConfigurePipeline:
 pipeline.MySql(dataSource, "orders", inbox: true);
 ```
 
@@ -246,10 +246,71 @@ the failure policy. If it sent none, Relayer does not detect the deadlock
 ([#2253](https://github.com/thomhurst/Relayer/issues/2253)): the message is acknowledged without
 its work.
 
-The boundary supports single-message ADO.NET/Dapper handlers, with optional unordered commit
+The boundary supports ADO.NET/Dapper handlers for single messages and [batches](#batch-handlers), with optional unordered commit
 dispatch. For EF Core handlers, use the [EF Core consumer inbox](ef-core-inbox.md#mysql). [Saga persistence](../guides/sagas.md#mysql)
-also needs EF Core. Batch consumers are not supported. [Maintenance](#recovery-poison-rows-and-retention) deletes old inbox rows. With `inbox: false` it still owns the atomic business/outbox
+also needs EF Core. [Maintenance](#recovery-poison-rows-and-retention) deletes old inbox rows. With `inbox: false` it still owns the atomic business/outbox
 transaction, but every redelivery runs the handler.
+
+### Batch handlers
+
+The same boundary works on a consumer with a [batch handler](../guides/handlers.md#batch-handlers). One transaction then
+surrounds each handler call:
+
+```csharp
+kafka.Consume("orders", consumer =>
+{
+    consumer.Options.Group = "billing";
+    consumer.Batch(100, TimeSpan.Zero);
+    consumer.ConfigurePipeline(pipeline => pipeline.MySql(dataSource, "billing", inbox: true));
+    consumer.Handler<CreateInvoices>();
+});
+
+public sealed class CreateInvoices(MySqlOutbox outbox, ISender sender) : IBatchHandler<OrderPlaced>
+{
+    public async ValueTask<BatchResult> HandleAsync(Batch<OrderPlaced> batch, CancellationToken cancellationToken)
+    {
+        var transaction = outbox.CurrentTransaction!;
+        var invoices = batch.Items.Select(item => new { item.Message.OrderId });
+        await transaction.Connection!.ExecuteAsync(new CommandDefinition(
+            "INSERT INTO invoices (order_id) VALUES (@OrderId)", invoices, transaction,
+            cancellationToken: cancellationToken));
+
+        foreach (var item in batch)
+        {
+            await sender.SendAsync(new InvoiceCreated(item.Message.OrderId), cancellationToken: cancellationToken);
+        }
+
+        return BatchResult.Success;
+    }
+}
+```
+
+Dapper runs this insert once for each invoice. For large batches, use one set-based statement.
+
+- **Duplicates.** Relayer records all message IDs in one round trip. The handler gets only the messages that were not
+  handled before, so its batch can be smaller than the received one. A message that appears twice in a batch reaches the
+  handler once. If nothing is left, the handler does not run.
+- **Failures.** One transaction cannot keep the work of some messages and discard the rest. When you call `item.Fail`, or
+  request a retry or dead-letter for one message, the whole batch rolls back. A requested outcome still applies to its own
+  message. Every other message follows the [failure policy](../guides/failure-handling.md), including those that your
+  handler finished. Configure in-process retries, so that a batch gets another chance after one bad message. When the
+  retries are used up, the policy moves on all messages of the batch, for example to the dead-letter queue. Use smaller
+  batches, or a single-message handler, when single messages fail often.
+- **Unreadable messages.** A message that cannot be deserialized, or has no UUIDv7 ID, fails alone before the handler
+  runs. The rest of the batch continues.
+- **Overlapping batches.** If another instance is handling some of the same messages, the batch waits for that transaction.
+  Relayer records IDs in a fixed order, so that overlapping batches do not deadlock on them. One case remains: when a
+  transaction rolls back while several batches wait for its messages, MySQL can end one of the waiting transactions. Your
+  own statements can also deadlock. The batch that MySQL ended follows the failure policy.
+- **Different messages.** Batches without a common message do not wait for each other in the inbox.
+- **Caught deadlocks.** Do not catch a deadlock in the handler and continue. The [limit for single messages](#atomic-consumer-inbox)
+  applies here to the whole batch: if the handler sent nothing, all its messages complete without their work
+  ([#2253](https://github.com/thomhurst/Relayer/issues/2253)).
+- **Circuit breaker.** On a transport whose batch handlers support a [circuit breaker](../guides/failure-handling.md), it
+  counts every message that rolled back as a failure, so one bad message can count for its whole batch. If the circuit
+  opens, those messages return to the queue, stream or subscription without a dead-letter copy. Messages that were already handled still complete.
+  A Kafka circuit breaker holds the rolled-back messages instead, and tries them again after the break.
+- **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Commit-triggered unordered dispatch
 
