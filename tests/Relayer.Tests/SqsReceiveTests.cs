@@ -8,6 +8,7 @@ using Amazon.SQS.Model;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Relayer.AmazonSqs;
 using Relayer.HealthChecks;
@@ -123,6 +124,35 @@ public sealed class SqsReceiveTests
         await handled.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.That(client.Polls >= 2).IsTrue();
         await consumer.StopAsync(default);
+    }
+
+    [Test]
+    public async Task Failed_processing_is_logged_and_the_worker_continues()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new ReceiveClient();
+        using var logs = new LogCapture();
+        var failure = new InvalidOperationException("durable failure copy failed");
+        var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = new SqsConsumer(Declaration(), client, "url", (delivery, _) =>
+        {
+            if (delivery.Message.Body == "fail")
+            {
+                throw failure;
+            }
+
+            handled.TrySetResult();
+            return default;
+        }, logger: logs);
+        await consumer.StartAsync(default);
+        await client.Deliveries.Writer.WriteAsync(Message("fail", 1));
+        await client.Deliveries.Writer.WriteAsync(Message("body", 1));
+        await handled.Task.WaitAsync(deadline.Token);
+        await consumer.StopAsync(default);
+        var entry = await logs.NextAsync("ProcessingFailed", deadline.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+        await Assert.That(entry.Message).Contains("orders");
     }
 
     [Test]

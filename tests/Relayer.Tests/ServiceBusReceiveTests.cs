@@ -7,6 +7,7 @@ using Azure.Core.Amqp;
 using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Relayer.AzureServiceBus;
 using Relayer.HealthChecks;
 using Relayer.Serialization;
@@ -19,8 +20,10 @@ public sealed class ServiceBusReceiveTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task Receiver_errors_count_pre_delivery_callbacks_without_recording_deliveries(bool sessions)
+    public async Task Receiver_errors_are_logged_and_count_pre_delivery_callbacks_without_recording_deliveries(bool sessions)
     {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var logs = new LogCapture();
         var client = new NativeClient();
         await using var provider = Provider(client, consumer =>
         {
@@ -32,7 +35,7 @@ public sealed class ServiceBusReceiveTests
                     MaxConcurrentSessions = 1
                 };
             }
-        }, subscription: sessions ? null : "audit", sessions: sessions);
+        }, subscription: sessions ? null : "audit", sessions: sessions, logs: logs);
         using var capture = new TelemetryTests.Capture(provider.GetRequiredService<RelayerInstrumentation>());
         await Start(provider);
 
@@ -42,7 +45,12 @@ public sealed class ServiceBusReceiveTests
 
         foreach (var errorSource in new[] { source, ServiceBusErrorSource.ProcessMessageCallback, ServiceBusErrorSource.Complete, source })
         {
-            await emit(new(new InvalidOperationException(), errorSource, client.FullyQualifiedNamespace, entity, "processor", default));
+            var failure = new InvalidOperationException();
+            await emit(new(failure, errorSource, client.FullyQualifiedNamespace, entity, "processor", default));
+            var entry = await logs.NextAsync("ProcessorFailed", deadline.Token);
+            await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+            await Assert.That(entry.Message).IsEqualTo($"Service Bus processor failed for {entity} during {errorSource}.");
         }
 
         await Stop(provider);
@@ -410,10 +418,16 @@ public sealed class ServiceBusReceiveTests
 
     internal static ServiceProvider Provider(NativeClient client, Action<ConsumerBuilder<ServiceBusConsumerOptions>>? configure = null,
         string? subscription = null, bool health = false, bool sessions = false, TimeProvider? time = null,
-        bool autoStart = true, int? maxDeliveryCount = 10)
+        bool autoStart = true, int? maxDeliveryCount = 10, ILoggerProvider? logs = null)
     {
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(logging =>
+        {
+            if (logs is not null)
+            {
+                logging.AddProvider(logs);
+            }
+        });
         services.AddSingleton<Control>();
 
         if (time is not null)

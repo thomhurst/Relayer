@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using NATS.Client.Core;
 using NATS.Client.JetStream;
 using Relayer.Transports;
@@ -627,6 +628,42 @@ public sealed class NatsCircuitTests
         await Assert.That(fixture.States.Values.ToArray()).IsEquivalentTo(new[] { 0 });
     }
 
+    [Test]
+    public async Task Failed_return_of_a_message_is_logged()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        using var logs = new LogCapture();
+        using var host = fixture.Host(logs: logs);
+        var source = host.Services.GetRequiredService<MessageTracing>().Source;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = activity =>
+            {
+                // The span starts just before the consumer sends the NAK. Without the durable consumer, nothing on the server answers it.
+                if (activity.OperationName.StartsWith("nak ", StringComparison.Ordinal))
+                {
+                    fixture.DeleteConsumerAsync(token).GetAwaiter().GetResult();
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+        fixture.Control.Failing = true;
+        await fixture.PublishAsync(1, 1, token);
+        await host.StartAsync(token);
+
+        var entry = await logs.NextAsync("NakFailed", token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsTypeOf<NatsNoRespondersException>();
+        await Assert.That(entry.Message).StartsWith($"NATS confirmed NAK failed for {fixture.Stream}/worker;");
+        await host.StopAsync(token);
+    }
+
     // A batch consumer returns messages only after its fetches have ended. Zero waiting pulls do not prove that, because
     // a worker's next request can still be on its way to the server.
     private static async Task WaitForReturnedAsync(INatsSub<string> returned, int count, CancellationToken token)
@@ -823,9 +860,15 @@ public sealed class NatsCircuitTests
         }
 
         internal IHost Host(int concurrency = 1, int maxMsgs = 1, ConsumerCircuitOptions? circuit = null,
-            int batchSize = 4, int? batchWaitSeconds = null)
+            int batchSize = 4, int? batchWaitSeconds = null, ILoggerProvider? logs = null)
         {
             var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
+
+            if (logs is not null)
+            {
+                builder.Logging.AddProvider(logs);
+            }
+
             builder.Services.AddSingleton(Control);
             builder.Services.AddSingleton<TimeProvider>(Clock);
             builder.Services.AddRelayer(relayer =>
@@ -904,6 +947,11 @@ public sealed class NatsCircuitTests
             var returned = await native.SubscribeCoreAsync<string>($"$JS.ACK.{Stream}.worker.>", cancellationToken: token);
             await native.PingAsync(token);
             return returned;
+        }
+
+        internal async Task DeleteConsumerAsync(CancellationToken token)
+        {
+            await _jetStream!.DeleteConsumerAsync(Stream, "worker", token);
         }
 
         internal async Task PurgeAsync(CancellationToken token)

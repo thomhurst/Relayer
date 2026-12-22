@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using NATS.Client.Core;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
@@ -133,7 +134,8 @@ public sealed class NatsBatchHandlerTests
         var broker = await NatsSessionBroker.Current.WaitAsync(token);
         var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token, ackWait: s_second * 2, deadLetters: false);
-        using var host = fixture.Host(2, s_second);
+        using var logs = new LogCapture();
+        using var host = fixture.Host(2, s_second, logs: logs);
         fixture.Control.Failures[2] = int.MaxValue;
         await fixture.PublishAsync(1, 2, token);
         await host.StartAsync(token);
@@ -141,6 +143,10 @@ public sealed class NatsBatchHandlerTests
         // The first attempt and its retry. The dead-letter stream does not exist, so AckWait returns both messages.
         await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).IsEquivalentTo(new[] { 1, 2 });
         await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).IsEquivalentTo(new[] { 2 });
+        var entry = await logs.NextAsync("BatchProcessingFailed", token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsTypeOf<NatsJSPublishNoResponseException>();
+        await Assert.That(entry.Message).StartsWith($"NATS batch processing or settlement failed for {fixture.Stream}/worker;");
         var again = new HashSet<int>();
 
         while (!again.IsSupersetOf([1, 2]))
@@ -699,9 +705,15 @@ public sealed class NatsBatchHandlerTests
         }
 
         internal IHost Host(int size, TimeSpan wait, int concurrency = 1, bool batchHandler = true,
-            Action<ConsumerBuilder<NatsConsumerOptions>>? configure = null)
+            Action<ConsumerBuilder<NatsConsumerOptions>>? configure = null, ILoggerProvider? logs = null)
         {
             var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
+
+            if (logs is not null)
+            {
+                builder.Logging.AddProvider(logs);
+            }
+
             builder.Services.AddSingleton(Control);
             builder.Services.AddRelayer(relayer =>
             {

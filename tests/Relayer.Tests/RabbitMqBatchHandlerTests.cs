@@ -3,7 +3,9 @@ using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 using Relayer.RabbitMQ;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
@@ -131,6 +133,7 @@ public class RabbitMqBatchHandlerTests
     [Test]
     public async Task Failed_dead_letter_copy_returns_the_batch_and_keeps_the_consumer_running()
     {
+        using var logs = new LogCapture();
         await using var fixture = await Fixture.CreateAsync(declareDeadLetter: false);
         fixture.Handle = static (batch, _) =>
         {
@@ -138,9 +141,13 @@ public class RabbitMqBatchHandlerTests
             return default;
         };
         await fixture.PublishAsync(1, 2);
-        using var host = await fixture.StartAsync(consumer => consumer.Batch(2, s_untilFull).Failures(new() { RetryDelays = [] }), prefetch: 2);
+        using var host = await fixture.StartAsync(consumer => consumer.Batch(2, s_untilFull).Failures(new() { RetryDelays = [] }), prefetch: 2, logs: logs);
 
         await Assert.That(await fixture.NextAsync()).IsEquivalentTo(new[] { 1, 2 }, CollectionOrdering.Matching);
+        var entry = await logs.NextAsync("ProcessingFailed", fixture.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsTypeOf<PublishReturnException>();
+        await Assert.That(entry.Message).IsEqualTo("RabbitMQ processing failed for orders.");
         await Assert.That(await fixture.NextAsync()).IsEquivalentTo(new[] { 1, 2 });
         await fixture.DeclareDeadLetterAsync();
 
@@ -368,7 +375,7 @@ public class RabbitMqBatchHandlerTests
         }
 
         internal async Task<IHost> StartAsync(Action<ConsumerBuilder<RabbitMqConsumerOptions>> configure, ushort prefetch, TimeSpan? recoveryInterval = null,
-            TimeProvider? clock = null)
+            TimeProvider? clock = null, ILoggerProvider? logs = null)
         {
             var factory = _broker.Factory();
 
@@ -389,6 +396,11 @@ public class RabbitMqBatchHandlerTests
                 if (clock is not null)
                 {
                     services.AddSingleton(clock);
+                }
+
+                if (logs is not null)
+                {
+                    services.AddLogging(logging => logging.AddProvider(logs));
                 }
 
                 services.AddRelayer(builder =>

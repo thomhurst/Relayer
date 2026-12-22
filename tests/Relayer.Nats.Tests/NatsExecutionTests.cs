@@ -1345,7 +1345,9 @@ public class NatsExecutionTests
         var events = TestContext.Current!.Isolation.GetIsolatedName("failure_events");
         var subject = TestContext.Current!.Isolation.GetIsolatedName("failure_orders");
         var missing = TestContext.Current!.Isolation.GetIsolatedName("missing_dead_letter");
+        using var logs = new LogCapture();
         var services = new ServiceCollection();
+        services.AddLogging(logging => logging.AddProvider(logs));
         services.AddRelayer(relayer => relayer.Nats("failure", transport =>
         {
             transport.Options.Configure(options =>
@@ -1433,6 +1435,10 @@ public class NatsExecutionTests
 
         await redelivered.Task.WaitAsync(token);
         await adapter.StopAsync(token);
+        var entry = await logs.NextAsync("ProcessingFailed", token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception?.GetType()).IsEqualTo(unsupportedSettlement ? typeof(NotSupportedException) : typeof(NatsJSPublishNoResponseException));
+        await Assert.That(entry.Message).StartsWith($"NATS processing or settlement failed for {events}/worker;");
         var consumer = await js.GetConsumerAsync(events, "worker", token);
         await Assert.That(consumer.Info.NumAckPending).IsEqualTo(0L);
         await Assert.That(calls).IsGreaterThanOrEqualTo(2);
