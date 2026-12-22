@@ -559,6 +559,60 @@ public sealed class SqsReceiveTests
     }
 
     [Test]
+    [Arguments("queue-url")]
+    [Arguments("wait-below-minimum")]
+    [Arguments("wait-above-maximum")]
+    [Arguments("visibility-below-minimum")]
+    [Arguments("visibility-above-maximum")]
+    [Arguments("fixed-attempt-id")]
+    [Arguments("message-attributes")]
+    [Arguments("system-attributes")]
+    public async Task Invalid_receive_customization_fails_before_any_poll(string setting)
+    {
+        using var client = new ReceiveClient();
+        var invalid = new ConsumerDefinition<AmazonSqsConsumerOptions>("orders", new()
+        {
+            ConfigureReceive = request =>
+            {
+                switch (setting)
+                {
+                    case "queue-url":
+                        request.QueueUrl = "other-url";
+                        break;
+                    case "wait-below-minimum":
+                        request.WaitTimeSeconds = 0;
+                        break;
+                    case "wait-above-maximum":
+                        request.WaitTimeSeconds = 21;
+                        break;
+                    case "visibility-below-minimum":
+                        request.VisibilityTimeout = -1;
+                        break;
+                    case "visibility-above-maximum":
+                        request.VisibilityTimeout = 43_201;
+                        break;
+                    case "fixed-attempt-id":
+                        request.ReceiveRequestAttemptId = "attempt";
+                        break;
+                    case "message-attributes":
+                        request.MessageAttributeNames = ["ce_id"];
+                        break;
+                    case "system-attributes":
+                        request.MessageSystemAttributeNames = ["ApproximateReceiveCount"];
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(setting), setting, null);
+                }
+            }
+        }, [], 1, 1, default);
+        await using var consumer = new SqsConsumer(invalid, client, "url", static (_, _) => default);
+
+        await Assert.That(async () => await consumer.StartAsync(default)).Throws<InvalidOperationException>()
+            .WithMessageContaining("SQS receive request requires");
+        await Assert.That(client.Polls).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Native_request_validation_fails_before_any_poll_and_aborted_drain_cancels_work()
     {
         using var client = new ReceiveClient();
