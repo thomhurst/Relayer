@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.SqlServer.Infrastructure.Internal;
 using Microsoft.EntityFrameworkCore.Storage;
 using Relayer.Outbox.SqlServer;
+using Relayer.Pipeline;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -180,6 +181,17 @@ internal sealed class SqlServerOutboxConfiguration : OutboxConfiguration
     {
         ValidateTransaction(transaction);
         return _sql.Inbox.TryInsertAsync(commands, (SqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
+    }
+
+    internal override InboxBatch CreateInboxBatch(string consumer)
+    {
+        return new SqlServerInboxBatch(consumer);
+    }
+
+    internal override ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken)
+    {
+        ValidateTransaction(transaction);
+        return _sql.Inbox.InsertBatchAsync((SqlServerInboxBatch)batch, (SqlTransaction)transaction, cancellationToken);
     }
 
     internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,

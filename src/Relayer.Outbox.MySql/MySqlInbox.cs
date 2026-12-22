@@ -14,6 +14,7 @@ internal sealed class MySqlInbox
 
     private readonly string _insert;
     private readonly string _insertWithMarker;
+    private readonly string _insertBatch;
     private readonly string _verify;
 
     internal MySqlInbox(MySqlOutboxOptions options)
@@ -29,6 +30,7 @@ internal sealed class MySqlInbox
         _insertWithMarker = $"INSERT IGNORE INTO {table} (consumer, message_id, processed_at) " +
             "VALUES (@consumer, @id, TIMESTAMPADD(MICROSECOND, FLOOR(RAND() * 16000000), UTC_TIMESTAMP(6))); " +
             $"SELECT ROW_COUNT(), {Marker} FROM {table} {Row} FOR SHARE";
+        _insertBatch = InsertBatchSql(options);
         // FOR SHARE waits for a commit that is still in progress.
         _verify = $"SELECT {Marker} FROM {table} {Row} FOR SHARE";
     }
@@ -118,6 +120,12 @@ internal sealed class MySqlInbox
             command.Connection = null;
             commands.TryReturn(command);
         }
+    }
+
+    /// <summary>Records the batch in one round trip and collects the IDs that no earlier transaction recorded.</summary>
+    internal ValueTask InsertBatchAsync(MySqlInboxBatch batch, MySqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        return batch.InsertAsync(_insertBatch, transaction, cancellationToken);
     }
 
     internal async ValueTask<bool> IsCommittedAsync(MySqlConnection connection, string consumer, Guid id, ulong marker,

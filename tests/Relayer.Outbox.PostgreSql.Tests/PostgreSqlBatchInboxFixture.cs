@@ -1,24 +1,26 @@
 using System.Data.Common;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using NpgsqlTypes;
+using Relayer.Pipeline;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
-/// <summary>The PostgreSQL part of the shared batch inbox contract. Each consumer boundary adds its registration.</summary>
-internal abstract class PostgreSqlBatchInboxFixture(string connectionString, PostgreSqlFixture? server) : BatchInboxContractTests.BatchInboxFixture
+/// <summary>The PostgreSQL part of the shared batch inbox contract, with the ADO.NET boundary.</summary>
+internal sealed class PostgreSqlBatchInboxFixture(string connectionString, PostgreSqlFixture? server) : BatchInboxContractTests.BatchInboxFixture
 {
     private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(connectionString);
 
-    protected NpgsqlDataSource Source => _source;
+    internal NpgsqlDataSource Source => _source;
 
-    internal static async Task<T> StartAsync<T>(Func<string, PostgreSqlFixture, T> create) where T : PostgreSqlBatchInboxFixture
+    internal static async Task<PostgreSqlBatchInboxFixture> StartAsync()
     {
         var server = new PostgreSqlFixture();
 
         try
         {
             await server.StartAsync();
-            var database = create(server.ConnectionString, server);
+            var database = new PostgreSqlBatchInboxFixture(server.ConnectionString, server);
             await database.ExecuteAsync(PostgreSqlOutboxSchema.CreateScript(Options) + "CREATE TABLE orders (message_id uuid NOT NULL)");
             return database;
         }
@@ -29,7 +31,22 @@ internal abstract class PostgreSqlBatchInboxFixture(string connectionString, Pos
         }
     }
 
-    protected static readonly PostgreSqlOutboxOptions Options = new() { Schema = "Case\"Batch", TablePrefix = "ado_" };
+    internal static readonly PostgreSqlOutboxOptions Options = new() { Schema = "Case\"Batch", TablePrefix = "ado_" };
+
+    public override void AddOutbox(IServiceCollection services)
+    {
+        services.AddRelayerPostgreSqlOutbox(Options);
+    }
+
+    public override ConsumePipelineBuilder AddBoundary(ConsumePipelineBuilder builder, bool inbox = true)
+    {
+        return builder.PostgreSql(Source, "orders", inbox);
+    }
+
+    public override DbTransaction CurrentTransaction(IServiceProvider services)
+    {
+        return services.GetRequiredService<PostgreSqlOutbox>().CurrentTransaction!;
+    }
 
     // PostgreSQL ends the transaction after any error.
     public override Task EndTransactionAsync(DbTransaction transaction)

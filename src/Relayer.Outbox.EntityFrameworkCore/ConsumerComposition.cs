@@ -28,22 +28,17 @@ internal static class ConsumerComposition
         var nativeRetries = context.Database.CreateExecutionStrategy().RetriesOnFailure;
         var boundary = new EntityFrameworkCoreConsumer<TContext>(consumer, settings.Inbox, settings.Outbox,
             settings.Configuration, instrumentation, isolationLevel,
-            batchRejection: RejectBatches<TContext>(settings.Configuration, saga: requireOutbox, nativeRetries));
+            batchRejection: RejectBatches<TContext>(saga: requireOutbox, nativeRetries));
         return nativeRetries || isolationLevel is not null
             ? new RetryingEntityFrameworkCoreConsumer<TContext>(boundary, consumer, conflictRetries: !nativeRetries)
             : boundary;
     }
 
-    private static string? RejectBatches<TContext>(OutboxConfiguration configuration, bool saga, bool nativeRetries)
+    private static string? RejectBatches<TContext>(bool saga, bool nativeRetries)
     {
         if (saga)
         {
             return "Sagas handle one message at a time. Use IHandler<TMessage> and remove Batch from this consumer.";
-        }
-
-        if (!configuration.SupportsBatches)
-        {
-            return "The EF Core consumer transaction supports batch handlers on PostgreSQL only. Use IHandler<TMessage> and remove Batch from this consumer. The SqlServer(...) and MySql(...) transactions for ADO.NET and Dapper also support batch handlers.";
         }
 
         if (nativeRetries)

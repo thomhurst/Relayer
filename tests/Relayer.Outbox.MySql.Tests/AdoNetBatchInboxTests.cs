@@ -22,7 +22,7 @@ public class AdoNetBatchInboxTests : BatchInboxContractTests
         return new Database(null);
     }
 
-    private static async Task<Database> StartAsync(string settings = "", IsolationLevel isolationLevel = IsolationLevel.Unspecified)
+    internal static async Task<Database> StartAsync(string settings = "", IsolationLevel isolationLevel = IsolationLevel.Unspecified)
     {
         var server = new MySqlFixture();
 
@@ -166,7 +166,7 @@ public class AdoNetBatchInboxTests : BatchInboxContractTests
         return $"X'{id:N}'";
     }
 
-    private sealed class Database : BatchInboxFixture
+    internal sealed class Database : BatchInboxFixture
     {
         private readonly MySqlFixture? _server;
         private readonly IsolationLevel _isolationLevel;
@@ -175,7 +175,13 @@ public class AdoNetBatchInboxTests : BatchInboxContractTests
         {
             _server = server;
             _isolationLevel = isolationLevel;
-            Source = new(server is null ? "Server=unused" : server.ConnectionString + settings);
+            ConnectionString = server is null ? "Server=unused" : server.ConnectionString + settings;
+            Source = new(ConnectionString);
+        }
+
+        internal string ConnectionString
+        {
+            get;
         }
 
         internal MySqlDataSource Source

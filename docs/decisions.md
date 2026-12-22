@@ -142,6 +142,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D130](#d130-sql-server-records-a-batch-with-one-insert-that-repeats-after-a-duplicate-key) | SQL Server records a batch with one insert that repeats after a duplicate key | Accepted |
 | [D131](#d131-mysql-records-a-batch-with-one-insert-and-finds-its-new-rows-by-timestamp) | MySQL records a batch with one insert and finds its new rows by timestamp | Accepted |
 | [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postgresql-without-its-own-retries) | The EF Core consumer transaction surrounds batches on PostgreSQL without its own retries | Accepted |
+| [D133](#d133-the-ef-core-batch-transaction-works-the-same-on-sql-server-and-mysql) | The EF Core batch transaction works the same on SQL Server and MySQL | Accepted |
 
 ---
 
@@ -3011,8 +3012,24 @@ Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-
 - **Retrying execution strategies fail at startup.** EF Core does not let the boundary begin a transaction outside such a strategy. The error names the fix: a `DbContext` without `EnableRetryOnFailure`, and the retries of the failure policy.
 - **An isolation level is allowed.** A serialization failure or deadlock rolls the batch back and follows the failure policy, as in the ADO.NET boundary. The three immediate conflict retries of single messages do not apply.
 - **An unknown commit needs no verification.** When a commit fails after PostgreSQL applied it, the retry or redelivery finds the inbox records and completes the messages. As in the ADO.NET boundary, direct sends of that attempt are lost, because they are not part of the transaction. Without an inbox, the retry can repeat the work, as it can for single messages.
-- **Other EF Core boundaries fail at startup.** SQL Server, MySQL and sagas share the boundary type. `BatchRejection` on `IConsumeBatchTransaction` gives each of them its own message.
+- **Other EF Core boundaries fail at startup.** SQL Server, MySQL (until [D133](#d133-the-ef-core-batch-transaction-works-the-same-on-sql-server-and-mysql)) and sagas share the boundary type. `BatchRejection` on `IConsumeBatchTransaction` gives each of them its own message.
 
 **Alternatives rejected.** Running the batch pipeline inside the native strategy would add a second retry loop that creates scopes, resets the items of the batch and verifies commits. The failure policy already does the first two, and the inbox makes the third unnecessary. Hiding the retrying strategy from the boundary would ignore a setting of the application without telling it. Rejecting an isolation level would leave batches without Serializable transactions.
 
 **Consequences.** An application that shares a context with `EnableRetryOnFailure` between HTTP requests and a batch consumer needs a second context type for the consumer. At Serializable, a duplicate of a batch that is still open costs one retry.
+
+## D133. The EF Core batch transaction works the same on SQL Server and MySQL
+
+Extends [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postgresql-without-its-own-retries) to the EF Core boundaries on SQL Server and MySQL (#2382).
+
+**Context.** D132 left these two databases out. The statements that record a batch already existed for their ADO.NET boundaries (D130, D131).
+
+**Decision.** `consumer.SqlServerEntityFrameworkCore<TContext>(consumer)` and `consumer.MySqlEntityFrameworkCore<TContext>(consumer)` also work on a batch consumer, with all rules of D132. They run the inserts of D130 and D131 on the transaction of the `DbContext`.
+
+- **Every EF Core store supports batches.** The batch members of the internal `OutboxConfiguration` are now abstract, so a new store cannot leave them out. Only sagas, tenant selection and retrying execution strategies still fail at startup.
+- **Isolation levels.** The inserts of D130 and D131 read the latest commit at every isolation level. A duplicate of an open batch therefore waits and then completes, where PostgreSQL raises a serialization failure at Serializable. SQL Server keeps Read Committed as the default, for the reason in D103.
+- **Multiple active result sets.** EF Core creates no savepoints on a SQL Server connection with this option. The savepoint of D130 starts and ends inside one SQL batch, and a test covers it with the option on.
+
+**Alternatives rejected.** Recording the batch through `DbSet.AddRange` and `SaveChanges` would fail the whole batch on one duplicate, and would put inbox entities into the application's model and change tracker.
+
+**Consequences.** The limit of #2253 applies to a whole MySQL batch: when the handler catches a deadlock and sends nothing, all messages of the batch complete without their work. The ADO.NET boundary has the same limit.
