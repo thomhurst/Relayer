@@ -106,7 +106,7 @@
     <PackageVersion Include="Testcontainers.Redpanda" Version="4.17.0" />
     <PackageVersion Include="Testcontainers" Version="4.17.0" />
     <PackageVersion Include="TUnit" Version="1.95.10" />
-    <PackageVersion Include="TUnit.Impact" Version="1.95.9-beta" />
+    <PackageVersion Include="TUnit.Impact" Version="1.95.10-beta" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
   </ItemGroup>
 </Project>
