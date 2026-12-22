@@ -137,6 +137,9 @@ the original ID, stable message type, headers, attempt and scoped services; nati
 features are unavailable because this is an outgoing send. Tenant rows restore their tenant context
 in that scope. Local-handler failures retain the consume pipeline's classification.
 
+The ordered worker logs the error of every failed native send, whichever action the classifier returns.
+For a discarded message, that log entry is the only record of the failure.
+
 If the classifier throws, cannot be created or returns an undefined `FailureAction`, the worker logs an
 error and `DefaultFailureClassifier` decides on the original send failure instead. The row still records
 the attempt, the send error and the next retry time, and messages already sent in the same ordered batch

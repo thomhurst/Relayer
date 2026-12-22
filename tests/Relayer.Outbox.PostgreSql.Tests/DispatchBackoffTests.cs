@@ -277,6 +277,56 @@ public class DispatchBackoffTests
     }
 
     [Test]
+    [Arguments(FailureAction.Retry, true)]
+    [Arguments(FailureAction.DeadLetter, true)]
+    [Arguments(FailureAction.Discard, true)]
+    [Arguments(FailureAction.Retry, false)]
+    [Arguments(FailureAction.DeadLetter, false)]
+    [Arguments(FailureAction.Discard, false)]
+    public async Task Failed_ordered_send_is_logged_once_even_if_its_outcome_is_not_recorded(FailureAction action, bool recorded)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var options = new PostgreSqlOutboxOptions { Lanes = 1 };
+        await PostgreSqlOutboxStoreTests.Insert(source, options, Guid.CreateVersion7(), DateTimeOffset.UtcNow, lane: 0);
+        var logs = new LogCapture();
+        await using var provider = new ServiceCollection().AddLogging(builder => builder.AddProvider(logs))
+            .AddSingleton<IFailureClassifier>(new FaultyClassifier(() =>
+            {
+                if (!recorded)
+                {
+                    // End the worker's database session, so the statement that records the outcome fails.
+                    using var terminate = source.CreateCommand("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()");
+                    terminate.ExecuteNonQuery();
+                }
+
+                return action;
+            })).BuildServiceProvider();
+        using var worker = new PostgreSqlOrderedDispatcher(source, new()
+        {
+            Lanes = 1
+        }, [new OutageTransport()],
+            provider.GetRequiredService<ILogger<PostgreSqlOrderedDispatcher>>(), scopes: provider.GetRequiredService<IServiceScopeFactory>());
+
+        if (recorded)
+        {
+            await worker.DispatchLaneAsync(0, default);
+        }
+        else
+        {
+            await Assert.That(async () => await worker.DispatchLaneAsync(0, default)).Throws<NpgsqlException>();
+        }
+
+        var entry = await Assert.That(logs.Take("DispatchFailed")).HasSingleItem();
+        await Assert.That(entry!.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsTypeOf<IOException>();
+        await using var state = source.CreateCommand("SELECT count(*) FROM relayer_outbox WHERE attempts = 0");
+        await Assert.That((long)(await state.ExecuteScalarAsync())!).IsEqualTo(recorded ? 0L : 1L);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Discard_with_an_expired_claim_changes_nothing(bool ordered)
@@ -600,7 +650,7 @@ public class DispatchBackoffTests
     }
 
     // Due and retry times come from the database clock, which can differ from the test host's clock.
-    private static async Task<DateTime> DatabaseClock(NpgsqlDataSource source)
+    internal static async Task<DateTime> DatabaseClock(NpgsqlDataSource source)
     {
         await using var clock = source.CreateCommand("SELECT clock_timestamp()");
         return (DateTime)(await clock.ExecuteScalarAsync())!;

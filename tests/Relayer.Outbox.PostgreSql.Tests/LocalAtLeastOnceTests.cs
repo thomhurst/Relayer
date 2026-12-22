@@ -674,6 +674,12 @@ public class LocalAtLeastOnceTests(PostgreSqlLocalSessionFixture server)
 
             if (_mode == "recovered")
             {
+                // Rows carry the test host's clock. Recovery skips a row that the database clock has not reached yet.
+                await using (var reached = Source.CreateCommand("UPDATE relayer_outbox SET created_at = clock_timestamp() WHERE created_at > clock_timestamp()"))
+                {
+                    await reached.ExecuteNonQueryAsync();
+                }
+
                 // The sweeper's pass commits and returns its connection before at-least-once rows claim and run.
                 _maintenance ??= new(Source, new()
                 {
@@ -694,7 +700,8 @@ public class LocalAtLeastOnceTests(PostgreSqlLocalSessionFixture server)
                 MaxDispatchAttempts = 1
             });
             var rows = new OutboxRecord[4];
-            var count = await store.ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default);
+            // A retry is due by the database clock, which can be ahead of the test host's clock.
+            var count = await store.ReadPendingAsync(new(null, await DispatchBackoffTests.DatabaseClock(Source)), rows, default);
             using var worker = new PostgreSqlDirectDispatcher(Source, new()
             {
                 MaxDispatchAttempts = 1
