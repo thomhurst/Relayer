@@ -1026,6 +1026,28 @@ public class BatchPipelineTests
     }
 
     [Test]
+    [Arguments(4, false)]
+    [Arguments(3, true)]
+    public async Task Circuit_compares_the_failure_ratio_after_adding_the_whole_batch(int successes, bool opens)
+    {
+        await using var provider = Provider();
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = (_, _) => throw new Exception("failed");
+        using var circuit = Circuit(0.5, minimumThroughput: 4);
+        var changes = new List<bool>();
+        var pipeline = Pipeline(provider, circuit, changes);
+        await pipeline.ProcessBatchAsync(Input(3), Sentinels(3));
+        await Assert.That(circuit.State).IsEqualTo(0);
+
+        // The first success reaches the minimum throughput at 3/4 failures. The whole batch gives 3/7 or 3/6.
+        control.Invoke = (_, _) => new(BatchResult.Success);
+        await pipeline.ProcessBatchAsync(Input(successes), Sentinels(successes));
+
+        await Assert.That(circuit.State).IsEqualTo(opens ? 1 : 0);
+        await Assert.That(changes.Count).IsEqualTo(opens ? 1 : 0);
+    }
+
+    [Test]
     public async Task Open_circuit_returns_a_batch_without_running_its_handler()
     {
         await using var provider = Provider();
@@ -1116,9 +1138,9 @@ public class BatchPipelineTests
         await Assert.That(circuit.State).IsEqualTo(reopens ? 1 : 0);
     }
 
-    private static ConsumerCircuit Circuit(double ratio, ConsumerCircuitTests.Clock? clock = null)
+    private static ConsumerCircuit Circuit(double ratio, ConsumerCircuitTests.Clock? clock = null, int minimumThroughput = 1)
     {
-        return new(ratio, 1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), clock ?? new());
+        return new(ratio, minimumThroughput, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), clock ?? new());
     }
 
     private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, ConsumerCircuit circuit, List<bool> changes,

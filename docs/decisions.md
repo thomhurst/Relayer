@@ -2794,7 +2794,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 **Decision.** The core batch pipeline (D28) enters the circuit once for a batch and records one outcome for each message after its in-process retries.
 
 - **Decide after the whole batch.** Retryable failures wait until every message of the batch is counted. If the circuit is then open, they return to the queue without a dead-letter copy. Otherwise they follow the failure policy. Deciding one failure at a time would copy the first messages of the batch that opens the circuit.
-- **Successes count first.** The position of a failed message in the batch then cannot open the circuit.
+- **Count the batch in one step.** The circuit adds all outcomes of the batch, then compares the failure ratio once. The order of messages in the batch then cannot open the circuit.
 - **Permanent failures** count as handled and are dead-lettered, as for single messages (D102).
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.

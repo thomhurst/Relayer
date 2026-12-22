@@ -437,11 +437,11 @@ internal sealed class BatchExecution
         }
     }
 
-    // Counts every message once. Successes count first, so the order within a batch cannot open the circuit.
+    // Counts every message once, in one step for the whole batch.
     private static void RecordCircuitOutcomes(ConsumePipeline owner, ConsumerCircuit circuit, bool probe,
         ReadOnlyMemory<DefaultMessageContext> contexts, int failures)
     {
-        var opened = false;
+        bool opened;
 
         if (probe)
         {
@@ -457,10 +457,7 @@ internal sealed class BatchExecution
         }
         else
         {
-            for (var i = 0; i < contexts.Length; i++)
-            {
-                opened |= circuit.Complete(probe: false, failed: i >= contexts.Length - failures);
-            }
+            opened = circuit.CompleteBatch(contexts.Length, failures);
         }
 
         if (opened || probe)
