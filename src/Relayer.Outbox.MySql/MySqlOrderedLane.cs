@@ -16,6 +16,7 @@ internal sealed class MySqlOrderedLane : IDisposable
     private readonly MySqlStoreParameters _fail;
     private readonly MySqlStoreParameters _retry;
     private readonly MySqlStoreParameters _discard;
+    private readonly MySqlStoreParameters _release;
     private readonly int _maxAttempts;
     private readonly bool _retainSent;
 
@@ -45,6 +46,7 @@ internal sealed class MySqlOrderedLane : IDisposable
         _retainSent = options.RetainSentMessages;
         _complete = new(MySqlSentHistory.Complete(options, Fenced) + (_retainSent ? "; SELECT ROW_COUNT();" : ""));
         _discard = new($"DELETE FROM {table} WHERE {Fenced}");
+        _release = new($"UPDATE {table} SET claim_token = NULL, claim_expires_at = NULL WHERE {Fenced}");
         _retry = new(MySqlRetrySql.Update(table, Fenced, "UTC_TIMESTAMP(6)"));
         _fail = new($"""
             UPDATE {table} SET status = IF(attempts + 1 >= @maximum, 'parked', 'pending'), attempts = attempts + 1, last_error = @error, claim_token = NULL, claim_expires_at = NULL WHERE {Fenced};
@@ -140,6 +142,18 @@ internal sealed class MySqlOrderedLane : IDisposable
         return MutateAsync(connection, transaction, _discard, claim, null, cancellationToken);
     }
 
+    // Returns a message that was not sent to the queue at once. It counts no attempt.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ReleaseClaimAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
+        CancellationToken cancellationToken)
+    {
+        if (!await MutateAsync(connection, transaction, _release, claim, null, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException("Ordered outbox claim expired while stopping. The batch remains available for recovery.");
+        }
+    }
+
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> MutateAsync(MySqlConnection connection, MySqlTransaction transaction,
@@ -177,5 +191,6 @@ internal sealed class MySqlOrderedLane : IDisposable
         _fail.Command.Dispose();
         _retry.Command.Dispose();
         _discard.Command.Dispose();
+        _release.Command.Dispose();
     }
 }

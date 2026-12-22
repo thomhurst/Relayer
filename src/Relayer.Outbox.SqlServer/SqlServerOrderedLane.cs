@@ -18,6 +18,7 @@ internal sealed class SqlServerOrderedLane : IDisposable
     private readonly SqlCommand _fail;
     private readonly SqlCommand _retry;
     private readonly SqlCommand _discard;
+    private readonly SqlCommand _release;
     private readonly int _maxAttempts;
     private readonly byte[] _id = new byte[16];
     private readonly byte[] _token = new byte[16];
@@ -57,6 +58,7 @@ internal sealed class SqlServerOrderedLane : IDisposable
         _retry = Create(SqlServerDispatchSql.Retry(table, fenced, "SYSUTCDATETIME()"));
         _retry.Parameters.Add("@error", SqlDbType.NVarChar, -1);
         _discard = Create(SqlServerDispatchSql.Discard(table, fenced));
+        _release = Create($"UPDATE {table} SET claim_token = NULL, claim_expires_at = NULL WHERE {fenced}; SELECT CAST(@@ROWCOUNT AS bit)");
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -127,6 +129,18 @@ internal sealed class SqlServerOrderedLane : IDisposable
         return MutateAsync(connection, transaction, _discard, claim, null, token);
     }
 
+    // Returns a message that was not sent to the queue at once. It counts no attempt.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ReleaseClaimAsync(SqlConnection connection, SqlTransaction transaction, OutboxClaim claim,
+        CancellationToken cancellationToken)
+    {
+        if (!await MutateAsync(connection, transaction, _release, claim, null, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException("Ordered outbox claim expired while stopping. The batch remains available for recovery.");
+        }
+    }
+
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MutateAsync(SqlConnection connection, SqlTransaction transaction, SqlCommand command, OutboxClaim claim, string? error, CancellationToken cancellationToken)
@@ -173,5 +187,6 @@ internal sealed class SqlServerOrderedLane : IDisposable
         _fail.Dispose();
         _retry.Dispose();
         _discard.Dispose();
+        _release.Dispose();
     }
 }

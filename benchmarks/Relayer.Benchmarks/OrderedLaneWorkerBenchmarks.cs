@@ -66,7 +66,7 @@ public class OrderedLaneWorkerBenchmarks
             throw error;
         }
 
-        public ValueTask<int> DispatchLaneAsync(int lane, int slot, CancellationToken cancellationToken)
+        public ValueTask<int> DispatchLaneAsync(int lane, int slot, OrderedBatchCancellation cancellation)
         {
             _remaining--;
             return new(1);

@@ -129,6 +129,41 @@ public sealed class OrderedLaneWorkerTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Stop_cancels_the_send_but_only_the_time_limit_cancels_the_batch(bool expired)
+    {
+        using var stop = new CancellationTokenSource();
+        CancellationTokenSource? limit = null;
+        var worker = new Worker();
+        var stopSeen = false;
+        var batchCancelled = false;
+        var nextIsFresh = false;
+        worker.Send = lane =>
+        {
+            if (lane == 0)
+            {
+                (expired ? limit! : stop).Cancel();
+                stopSeen = worker.Cancellation.StopRequested;
+                batchCancelled = worker.Cancellation.Batch.IsCancellationRequested;
+                return ValueTask.FromCanceled<int>(worker.Cancellation.Send);
+            }
+
+            nextIsFresh = !worker.Cancellation.Send.IsCancellationRequested && !worker.Cancellation.Batch.IsCancellationRequested;
+            worker.StopRequested = true;
+            return new(1);
+        };
+        await OrderedLaneWorker.RunAsync(worker, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(1),
+            TimeProvider.System, stop.Token, stop.Token, scheduleTimeout: (source, _) => limit = source);
+
+        await Assert.That(stopSeen).IsEqualTo(!expired);
+        await Assert.That(batchCancelled).IsEqualTo(expired);
+        // An expired batch does not cancel the batch that reuses its slot.
+        await Assert.That(nextIsFresh).IsEqualTo(expired);
+        await Assert.That(worker.Releases).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task Local_stop_drains_active_batch_before_releasing_and_skips_later_lanes()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -308,6 +343,7 @@ public sealed class OrderedLaneWorkerTests
         internal Action Rebalance = () =>
         {
         };
+        internal OrderedBatchCancellation Cancellation;
         internal int Rebalances, Scans, Errors, Releases;
 
         public bool IsReady(int lane)
@@ -332,8 +368,9 @@ public sealed class OrderedLaneWorkerTests
             return ValueTask.CompletedTask;
         }
 
-        public ValueTask<int> DispatchLaneAsync(int lane, int slot, CancellationToken token)
+        public ValueTask<int> DispatchLaneAsync(int lane, int slot, OrderedBatchCancellation cancellation)
         {
+            Cancellation = cancellation;
             return Send(lane);
         }
 

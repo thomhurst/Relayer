@@ -27,7 +27,7 @@ internal interface IOrderedLaneWorker
 
     ValueTask RebalanceAsync(CancellationToken cancellationToken);
 
-    ValueTask<int> DispatchLaneAsync(int lane, int slot, CancellationToken cancellationToken);
+    ValueTask<int> DispatchLaneAsync(int lane, int slot, OrderedBatchCancellation cancellation);
 
     ValueTask ReleaseAsync(CancellationToken cancellationToken);
 
@@ -74,13 +74,13 @@ internal static class OrderedLaneWorker
         var (pollMilliseconds, remainingPollTicks) = Math.DivRem(pollInterval.Ticks, TimeSpan.TicksPerMillisecond);
         var idleDelay = TimeSpan.FromMilliseconds(pollMilliseconds + (remainingPollTicks > 0 ? 1 : 0));
 
-        // Reuse the deadline source across successful batches. Cancellation is an exceptional path.
-        var deadlines = new CancellationTokenSource[worker.Concurrency];
+        // Reuse the deadline sources across successful batches. Cancellation is an exceptional path.
+        var deadlines = new OrderedBatchDeadline[worker.Concurrency];
         var pending = new ValueTask<int>[deadlines.Length];
 
         for (var slot = 0; slot < deadlines.Length; slot++)
         {
-            deadlines[slot] = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            deadlines[slot] = new(stoppingToken);
         }
 
         long? lastRebalance = null;
@@ -119,9 +119,8 @@ internal static class OrderedLaneWorker
                                     continue;
                                 }
 
-                                var deadline = deadlines[count];
-                                ScheduleTimeout(deadline, laneTimeout, scheduleTimeout);
-                                pending[count] = worker.DispatchLaneAsync(lane, count, deadline.Token);
+                                var cancellation = deadlines[count].Start(laneTimeout, scheduleTimeout);
+                                pending[count] = worker.DispatchLaneAsync(lane, count, cancellation);
                                 count++;
                             }
                         }
@@ -144,14 +143,7 @@ internal static class OrderedLaneWorker
                                 finally
                                 {
                                     pending[slot] = default;
-                                    var deadline = deadlines[slot];
-                                    deadline.CancelAfter(Timeout.InfiniteTimeSpan);
-
-                                    if (!deadline.TryReset())
-                                    {
-                                        deadline.Dispose();
-                                        deadlines[slot] = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                                    }
+                                    await deadlines[slot].ResetAsync().ConfigureAwait(false);
                                 }
                             }
                         }

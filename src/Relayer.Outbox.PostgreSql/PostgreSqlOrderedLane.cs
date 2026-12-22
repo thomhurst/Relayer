@@ -14,6 +14,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
     private readonly NpgsqlCommand _claim;
     private readonly NpgsqlCommand _complete;
     private readonly NpgsqlCommand _discard;
+    private readonly NpgsqlCommand _release;
     private readonly NpgsqlCommand _retry;
     private readonly NpgsqlCommand _fail;
     private readonly NpgsqlCommand _failImmediately;
@@ -37,6 +38,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         var complete = $"DELETE FROM {table} WHERE {fenced}";
         // The broker never confirmed a discarded message, so sent history must not record it.
         _discard = CreateMutation(complete);
+        _release = CreateMutation($"UPDATE {table} SET claim_token = NULL, claim_expires_at = NULL WHERE {fenced}");
 
         if (options.RetainSentMessages)
         {
@@ -142,6 +144,18 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         return MutateAsync(connection, transaction, _failLocal, claim, error, cancellationToken);
     }
 
+    // Returns a message that was not sent to the queue at once. It counts no attempt.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ReleaseClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxClaim claim,
+        CancellationToken cancellationToken)
+    {
+        if (!await MutateAsync(connection, transaction, _release, claim, null, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException("Ordered outbox claim expired while stopping. The batch remains available for recovery.");
+        }
+    }
+
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MutateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, NpgsqlCommand command,
@@ -200,6 +214,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         _claim.Dispose();
         _complete.Dispose();
         _discard.Dispose();
+        _release.Dispose();
         _retry.Dispose();
         _fail.Dispose();
         _failImmediately.Dispose();
