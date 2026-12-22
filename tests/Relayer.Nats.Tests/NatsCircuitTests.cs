@@ -168,7 +168,7 @@ public sealed class NatsCircuitTests
 
         await host.StopAsync(token);
         await Assert.That(transport.Consumers.Single().Completion.IsCompletedSuccessfully).IsTrue();
-        await Assert.That((await fixture.ConsumerAsync(token)).NumWaiting).IsEqualTo(0);
+        await fixture.WaitForNoPullsAsync(token);
     }
 
     [Test]
