@@ -80,6 +80,7 @@ public class EntityFrameworkCoreBatchInboxBenchmarks
     }
 
     [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> NativeInsert()
     {
@@ -112,6 +113,7 @@ public class EntityFrameworkCoreBatchInboxBenchmarks
     }
 
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask RelayerBatchInbox()
     {
