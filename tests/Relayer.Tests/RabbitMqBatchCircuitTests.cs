@@ -235,6 +235,46 @@ public class RabbitMqBatchCircuitTests
         await fixture.AssertQueuesAsync(source: 3, deadLetters: 0);
     }
 
+    [Test]
+    public async Task Stop_during_an_outage_finishes_a_batch_that_opens_the_circuit()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var clock = new ConsumerCircuitTests.Clock();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Handle = (_, _) => new(finish.Task);
+        await fixture.PublishAsync(1, 2);
+        // The interval keeps the connection down for the whole test.
+        using var host = await fixture.StartAsync(consumer => Configure(consumer, minimumThroughput: 2).Batch(2, s_untilFull), prefetch: 2,
+            recoveryInterval: s_untilFull, clock: clock);
+        await fixture.NextAsync();
+        var consumer = fixture.Consumer(host);
+        await fixture.CloseHostConnectionAsync(host);
+        await WaitForUsableChannelAsync(false);
+
+        var stop = host.StopAsync(fixture.Token);
+        // A stopping consumer reports a usable channel. From here on, the circuit control cancels nothing, so only the stop
+        // can end the batch's wait for a cancel.
+        await WaitForUsableChannelAsync(true);
+        await Assert.That(stop.IsCompleted).IsFalse();
+        finish.SetException(new TimeoutException("dependency unavailable"));
+        // Throws if the stop uses up the host's shutdown timeout.
+        await stop;
+
+        // The break timer runs only after the circuit has opened.
+        await Assert.That(clock.Recovery.Due).IsNotEqualTo(Timeout.InfiniteTimeSpan);
+        await Assert.That(fixture.Batches.TryRead(out _)).IsFalse();
+        await Assert.That(consumer.Completion.IsFaulted).IsFalse();
+        await fixture.AssertQueuesAsync(source: 2, deadLetters: 0);
+
+        async Task WaitForUsableChannelAsync(bool usable)
+        {
+            while (consumer.HasUsableChannel != usable)
+            {
+                await Task.Delay(10, fixture.Token);
+            }
+        }
+    }
+
     private static ConsumerBuilder<RabbitMqConsumerOptions> Configure(ConsumerBuilder<RabbitMqConsumerOptions> consumer, int minimumThroughput)
     {
         consumer.Options.CircuitBreaker = new()
