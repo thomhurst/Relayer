@@ -113,6 +113,16 @@ public sealed class DirectDispatchRegistrationTests
     }
 
     [Test]
+    public async Task Registration_rejects_a_different_unkeyed_enlistment()
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<IOutboxEnlistment, IndependentEnlistment>();
+
+        await Assert.That(() => services.AddRelayerMySqlOutbox()).ThrowsExactly<InvalidOperationException>()
+            .WithMessageContaining("A different IOutboxEnlistment is already registered.");
+    }
+
+    [Test]
     public async Task Named_workers_bind_immutable_options_and_register_hosted_services()
     {
         using var source = new MySqlConnector.MySqlDataSource(ConnectionString);
