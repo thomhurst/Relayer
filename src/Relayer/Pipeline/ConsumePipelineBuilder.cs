@@ -40,7 +40,7 @@ public sealed class ConsumePipelineBuilder
     }
 
     /// <summary>Builds a homogeneous batch consumer using its existing size, wait and concurrency declaration.</summary>
-    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry records one process duration for each batch. An ADO.NET transaction and inbox (PostgreSQL, SQL Server or MySQL) can surround each handler call when it is the only middleware.</remarks>
+    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry records one process duration for each batch. An ADO.NET transaction and inbox (PostgreSQL, SQL Server or MySQL), or an EF Core one on PostgreSQL, can surround each handler call when it is the only middleware.</remarks>
     public ConsumePipeline BuildBatch(HandlerDescriptor descriptor, IConsumerDefinition consumer,
         System.Diagnostics.ActivitySource? activitySource = null)
     {
@@ -62,7 +62,7 @@ public sealed class ConsumePipelineBuilder
 
         if (_dispatch.Count != 0 || _tombstones.Count != 0 || (_middleware.Count != 0 && transaction is null))
         {
-            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware. Remove the consumer and global middleware, or use IHandler<TMessage>. The one exception is the PostgreSql(...), SqlServer(...) or MySql(...) transaction and inbox for ADO.NET and Dapper, when it is the only middleware.");
+            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware. Remove the consumer and global middleware, or use IHandler<TMessage>. The one exception is a database transaction and inbox that supports batches, when it is the only middleware: PostgreSql(...), SqlServer(...) or MySql(...) for ADO.NET and Dapper, or EntityFrameworkCore<TContext>(...) for EF Core on PostgreSQL.");
         }
 
         if (descriptor.MessageType.IsAssignableTo(typeof(ITombstone)))
@@ -88,6 +88,11 @@ public sealed class ConsumePipelineBuilder
         if (compositionScope.ServiceProvider.GetService<TenantContextPool>() is not null)
         {
             throw new InvalidOperationException("Tenant propagation requires single-message consumers. Batch consumers share one DI scope; use individual delivery scopes.");
+        }
+
+        if (transaction?.BatchRejection is { } rejection)
+        {
+            throw new InvalidOperationException(rejection);
         }
 
         var readers = compositionScope.ServiceProvider.GetService<UpcasterRegistry>()?.Compose(descriptor.MessageType, _messages, _serializer) ?? [];

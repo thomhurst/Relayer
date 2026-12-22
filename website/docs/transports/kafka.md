@@ -189,7 +189,7 @@ A batch consumer can use a [circuit breaker](../guides/failure-handling.md#consu
 
 Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once): sends and dead-letter copies commit with the batch's offsets. Startup rejects combinations that batches do not support:
 
-- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers), [SQL Server](../reference/sqlserver-store.md#batch-handlers) and [MySQL](../reference/mysql-store.md#batch-handlers)
+- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers), [SQL Server](../reference/sqlserver-store.md#batch-handlers) and [MySQL](../reference/mysql-store.md#batch-handlers), and the [EF Core boundary for PostgreSQL](../reference/ef-core-inbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

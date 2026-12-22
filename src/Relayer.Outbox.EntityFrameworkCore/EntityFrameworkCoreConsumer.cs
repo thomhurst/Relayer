@@ -4,18 +4,23 @@ using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
 internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, bool inbox, bool outbox,
     OutboxConfiguration configuration, RelayerInstrumentation instrumentation, IsolationLevel? isolationLevel = null,
-    bool scopedValidation = false, bool explicitOptions = false, bool requireOutbox = false) : IConsumeTransactionMiddleware, IConsumeInbox where TContext : DbContext
+    bool scopedValidation = false, bool explicitOptions = false, bool requireOutbox = false,
+    string? batchRejection = null) : IConsumeTransactionMiddleware, IConsumeInbox, IConsumeBatchTransaction where TContext : DbContext
 {
     private readonly IsolationLevel _isolationLevel = isolationLevel ?? configuration.DefaultIsolationLevel;
 
     // Delivery scopes can replace the configuration. Only the consumer owns reusable commands.
     private readonly SlotPool<DbCommand>? _inboxCommands = inbox || scopedValidation ? new() : null;
+    private readonly SlotPool<InboxBatch>? _batches = inbox && batchRejection is null ? new() : null;
+
+    public string? BatchRejection => batchRejection;
 
     internal bool ScopedValidation => scopedValidation;
 
@@ -42,13 +47,8 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
         EntityFrameworkCoreConsumerSettings settings, EntityFrameworkCoreConsumeOperation? operation = null)
     {
         var cancellation = context.CancellationToken;
-        var messageId = settings.Inbox ? ParseMessageId(context.MessageId) : default;
-
-        if (db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
-        {
-            throw new InvalidOperationException("The EF Core consumer must own its transaction. Do not nest database consumer middleware or use an ambient transaction.");
-        }
-
+        var messageId = settings.Inbox ? InboxBatch.ParseMessageId(context.MessageId) : default;
+        RequireNoTransaction(db);
         var transaction = await db.Database.BeginTransactionAsync(_isolationLevel, cancellation).ConfigureAwait(false);
         InboxCommitVerification? verification = null;
 
@@ -56,9 +56,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
         {
             if (settings.Inbox)
             {
-                // An outbox context can bind reloaded options in a new scope. Its interceptor has registered
-                // the exact configuration with this transaction; never write the inbox to a different schema.
-                var current = settings.Outbox ? context.Services.GetRequiredService<EntityFrameworkCoreOutbox>().Get(db, settings.Configuration).Configuration : settings.Configuration;
+                var current = InboxConfiguration(context.Services, db, settings);
                 // The native provider insert waits on the unique key for overlapping transactions.
                 var insert = await current.InsertInboxAsync(_inboxCommands!, db.Database.GetDbConnection(), transaction.GetDbTransaction(),
                     consumer, messageId, operation is not null, cancellation).ConfigureAwait(false);
@@ -79,11 +77,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
 
             await next(context).ConfigureAwait(false);
 
-            if (!ReferenceEquals(db.Database.CurrentTransaction, transaction))
-            {
-                throw new InvalidOperationException("The handler ended or replaced the consumer transaction. Save changes in the handler and let Relayer commit.");
-            }
-
+            RequireOwned(db, transaction);
             var disposition = context.Features.Get<ISettlementFeature>()?.RequestedDisposition;
 
             if (disposition is { Kind: not DispositionKind.Complete })
@@ -110,6 +104,88 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
         }
     }
 
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask InvokeBatchAsync(ConsumeBatchAttempt attempt)
+    {
+        var records = _batches is null ? null : _batches.TryRent() ?? configuration.CreateInboxBatch(consumer);
+
+        try
+        {
+            if (records is not null && !records.Read(attempt))
+            {
+                return;
+            }
+
+            var cancellation = attempt.CancellationToken;
+            var db = attempt.Services.GetRequiredService<TContext>();
+            RequireNoTransaction(db);
+            // Disposal rolls back on every path that does not commit, before failure handling runs.
+            var transaction = await db.Database.BeginTransactionAsync(_isolationLevel, cancellation).ConfigureAwait(false);
+            await using var ownership = transaction.ConfigureAwait(false);
+            var repeats = 0;
+
+            if (records is not null)
+            {
+                await InboxConfiguration(attempt.Services, db, Resolve(db))
+                    .InsertInboxBatchAsync(records, transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
+                (var handled, repeats) = records.ExcludeDuplicates(attempt);
+
+                if (handled != 0)
+                {
+                    // These complete even if this transaction rolls back, so a retry does not count them again.
+                    instrumentation.RecordInboxDuplicates(consumer, handled);
+                }
+            }
+
+            if (!await attempt.DispatchAsync().ConfigureAwait(false))
+            {
+                return;
+            }
+
+            RequireOwned(db, transaction);
+            cancellation.ThrowIfCancellationRequested();
+            await configuration.PrepareConsumerCommitAsync(transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellation).ConfigureAwait(false);
+
+            if (repeats != 0)
+            {
+                instrumentation.RecordInboxDuplicates(consumer, repeats);
+            }
+        }
+        finally
+        {
+            if (records is not null)
+            {
+                records.Clear();
+                _batches!.TryReturn(records);
+            }
+        }
+    }
+
+    private static void RequireNoTransaction(TContext db)
+    {
+        if (db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
+        {
+            throw new InvalidOperationException("The EF Core consumer must own its transaction. Do not nest database consumer middleware or use an ambient transaction.");
+        }
+    }
+
+    private static void RequireOwned(TContext db, IDbContextTransaction transaction)
+    {
+        if (!ReferenceEquals(db.Database.CurrentTransaction, transaction))
+        {
+            throw new InvalidOperationException("The handler ended or replaced the consumer transaction. Save changes in the handler and let Relayer commit.");
+        }
+    }
+
+    // An outbox context can bind reloaded options in a new scope. Its interceptor has registered
+    // the exact configuration with this transaction; never write the inbox to a different schema.
+    private static OutboxConfiguration InboxConfiguration(IServiceProvider services, TContext db, EntityFrameworkCoreConsumerSettings settings)
+    {
+        return settings.Outbox ? services.GetRequiredService<EntityFrameworkCoreOutbox>().Get(db, settings.Configuration).Configuration : settings.Configuration;
+    }
+
     private static void RequestCompletion(MessageContext context)
     {
         // Fix the outcome before commit. Scope disposers cannot reject work that is already durable.
@@ -117,15 +193,5 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
         {
             settlement.Complete();
         }
-    }
-
-    internal static Guid ParseMessageId(string messageId)
-    {
-        if (!Guid.TryParse(messageId, out var id) || id == Guid.Empty || id.Version != 7)
-        {
-            throw new MessageEnvelopeException("Inbox processing requires the original non-empty UUIDv7 message ID.");
-        }
-
-        return id;
     }
 }

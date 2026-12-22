@@ -17,7 +17,10 @@ public static class EntityFrameworkCoreConsumerExtensions
     /// provider and transaction settings are validated in that scope instead of resolving a startup context.
     /// Retrying EF execution strategies replay the complete inner pipeline in a fresh scope per attempt.
     /// An explicit isolation level enables up to three immediate PostgreSQL conflict retries when no native retry strategy is configured.
-    /// Use a stable consumer identity across replicas and restarts. Batch consumers are not supported.
+    /// Use a stable consumer identity across replicas and restarts.
+    /// On a batch consumer, one transaction surrounds each handler call, and the boundary must be the only middleware.
+    /// When one message of a batch fails, the whole batch rolls back and every message in it follows the failure policy,
+    /// which also handles conflicts of an explicit isolation level. Retrying EF execution strategies fail startup there.
     /// </remarks>
     public static ConsumePipelineBuilder EntityFrameworkCore<TContext>(this ConsumePipelineBuilder builder,
         string consumer, bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null,

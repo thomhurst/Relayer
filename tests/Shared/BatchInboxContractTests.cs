@@ -26,6 +26,9 @@ public abstract class BatchInboxContractTests
 
         public abstract ConsumePipelineBuilder AddBoundary(ConsumePipelineBuilder builder, bool inbox = true);
 
+        /// <summary>Whether registering the outbox turns the inbox on without the consumer's option.</summary>
+        public virtual bool OutboxEnablesInbox => false;
+
         public abstract DbTransaction CurrentTransaction(IServiceProvider services);
 
         public abstract Task SaveOrdersAsync(DbTransaction transaction, Guid[] ids);
@@ -57,12 +60,12 @@ public abstract class BatchInboxContractTests
         public abstract ValueTask DisposeAsync();
     }
 
-    protected static async Task RunFailingAsync(DbTransaction transaction, string sql)
+    internal static async Task RunFailingAsync(DbTransaction transaction, string sql)
     {
         await Assert.That(async () => await RunAsync(transaction, sql)).Throws<DbException>();
     }
 
-    protected static async Task RunAsync(DbTransaction transaction, string sql)
+    internal static async Task RunAsync(DbTransaction transaction, string sql)
     {
         await using var command = transaction.Connection!.CreateCommand();
         command.CommandText = sql;
@@ -446,21 +449,22 @@ public abstract class BatchInboxContractTests
     }
 
     [Test]
-    public async Task Inbox_is_opt_in()
+    public async Task Inbox_needs_the_option_or_the_outbox_that_implies_it()
     {
         await using var database = await CreateFixtureAsync();
         await using var consumer = new Consumer(database, inbox: false);
         var ids = Ids(2);
+        var expected = database.OutboxEnablesInbox ? (2L, 2L, 2L) : (3L, 0L, 3L);
         await consumer.DeliverAsync([ids[0], ids[1], ids[0]]);
-        await Assert.That(await database.ReadStateAsync()).IsEqualTo((3L, 0L, 3L));
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(expected);
         consumer.Control.AfterSave = static (batch, _) =>
         {
             batch.Items[0].Fail(new ApplicationException("failed"));
             return default;
         };
-        await consumer.DeliverAsync(ids);
+        await consumer.DeliverAsync(Ids(2));
         await Assert.That(consumer.Errors.Count).IsEqualTo(2);
-        await Assert.That(await database.ReadStateAsync()).IsEqualTo((3L, 0L, 3L));
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(expected);
     }
 
     [Test]

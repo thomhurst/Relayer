@@ -5,6 +5,9 @@ internal interface IConsumeBatchTransaction
 {
     // Returning normally means the transaction committed, unless DispatchAsync returned false.
     ValueTask InvokeBatchAsync(ConsumeBatchAttempt attempt);
+
+    /// <summary>Why this boundary's configuration cannot surround a batch, or null. It fails startup.</summary>
+    string? BatchRejection => null;
 }
 
 /// <summary>The readable messages of one batch attempt, before the handler receives them.</summary>

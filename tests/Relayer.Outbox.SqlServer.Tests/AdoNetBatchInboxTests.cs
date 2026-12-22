@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Text;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Relayer.Outbox.EntityFrameworkCore;
 using Relayer.Pipeline;
 using Relayer.TestFixtures;
 
@@ -28,6 +30,16 @@ public class AdoNetBatchInboxTests(SqlServerFixture server) : BatchInboxContract
         await database.ExecuteAsync(SqlServerOutboxSchema.CreateScript(database.Options) +
             $"CREATE TABLE {database.Table("orders")} (message_id uniqueidentifier NOT NULL)");
         return database;
+    }
+
+    [Test]
+    public async Task Entity_framework_boundary_rejects_batches_at_startup()
+    {
+        await using var database = new Database("Server=unused", started: false)
+        {
+            EntityFrameworkCore = true
+        };
+        await Assert.That(() => new Consumer(database)).Throws<InvalidOperationException>().WithMessageContaining("on PostgreSQL only");
     }
 
     [Test]
@@ -150,8 +162,12 @@ public class AdoNetBatchInboxTests(SqlServerFixture server) : BatchInboxContract
         await Assert.That(await database.ReadStateAsync()).IsEqualTo((16L, 16L, 16L));
     }
 
+    private sealed class EmptyContext(DbContextOptions<EmptyContext> options) : DbContext(options);
+
     private sealed class Database(string connectionString, bool started) : BatchInboxFixture
     {
+        internal bool EntityFrameworkCore;
+
         private readonly string _prefix = TestContext.Current!.Isolation.GetIsolatedName("batch") + "_";
 
         internal SqlServerOutboxOptions Options => new() { TablePrefix = _prefix };
@@ -172,11 +188,12 @@ public class AdoNetBatchInboxTests(SqlServerFixture server) : BatchInboxContract
         public override void AddOutbox(IServiceCollection services)
         {
             services.AddRelayerSqlServerOutbox(Options);
+            services.AddDbContext<EmptyContext>(options => options.UseSqlServer(connectionString));
         }
 
         public override ConsumePipelineBuilder AddBoundary(ConsumePipelineBuilder builder, bool inbox = true)
         {
-            return builder.SqlServer("orders", connectionString, inbox);
+            return EntityFrameworkCore ? builder.SqlServerEntityFrameworkCore<EmptyContext>("orders", inbox) : builder.SqlServer("orders", connectionString, inbox);
         }
 
         public override DbTransaction CurrentTransaction(IServiceProvider services)
