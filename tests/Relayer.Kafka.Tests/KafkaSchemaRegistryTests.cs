@@ -85,6 +85,29 @@ public class KafkaSchemaRegistryTests
     }
 
     [Test]
+    [Arguments(nameof(JsonSchemaSerializerConfig.SchemaIdStrategy))]
+    [Arguments(nameof(JsonSchemaSerializerConfig.RuleExecutor))]
+    public async Task Header_schema_ids_and_rule_executors_are_rejected(string setting)
+    {
+        using var client = new SchemaRegistryClient(new()
+        {
+            Url = "http://registry"
+        }, new RegistryResponses());
+        await using var serializer = new KafkaJsonSchemaSerializer(client);
+        JsonSchemaSerializerConfig config = setting == nameof(JsonSchemaSerializerConfig.RuleExecutor)
+            ? new()
+            {
+                RuleExecutor = new SchemaRegistryRuleExecutor([])
+            }
+            : new()
+            {
+                SchemaIdStrategy = SchemaIdSerializerStrategy.Header
+            };
+        await Assert.That(() => serializer.Add("orders", Schema, SchemaJson.Default.SchemaOrder, config))
+            .Throws<NotSupportedException>().WithMessageContaining("Use a fixed JSON writer schema");
+    }
+
+    [Test]
     public async Task Registry_registration_does_not_reuse_a_lookup_connection_that_can_close_without_warning()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));

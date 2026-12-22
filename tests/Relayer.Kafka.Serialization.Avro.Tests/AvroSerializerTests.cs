@@ -277,6 +277,8 @@ public class AvroSerializerTests
         await Assert.That(() => Create(client, new() { UseLatestVersion = true })).Throws<NotSupportedException>();
         await Assert.That(() => Create(client, new() { SchemaIdStrategy = SchemaIdSerializerStrategy.Header })).Throws<NotSupportedException>();
         await Assert.That(() => Create(client, new() { ValidationRulesExecution = ValidationRulesExecution.BeforeDomainRules })).Throws<NotSupportedException>();
+        await Assert.That(() => Create(client, new() { RuleExecutor = new SchemaRegistryRuleExecutor([]) })).Throws<NotSupportedException>()
+            .WithMessageContaining("Use a fixed Avro writer schema");
         await serializer.InitializeAsync(default);
         await Assert.That(() => serializer.Add<AvroOrder, AvroOrder.AvroCodec>("orders")).Throws<InvalidOperationException>();
         await Assert.That(() => serializer.Serialize("missing", new ArrayBufferWriter<byte>())).Throws<InvalidOperationException>();
