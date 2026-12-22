@@ -871,10 +871,15 @@ public class RabbitMqReceiveTests
 
     internal static IHost Host(ConnectionFactory factory, RabbitMqReceiveControl control, bool declareDeadLetter = true, TimeProvider? clock = null, int concurrency = 1, bool autoStart = true, bool secondConsumer = false, bool thirdConsumer = false,
         Action<ConsumePipelineBuilder>? configureOrdersPipeline = null, FailureOptions? ordersFailure = null, bool useHarness = false,
-        ConsumerCircuitOptions? ordersCircuit = null, ushort? ordersPrefetch = null, bool ordersQuorum = false)
+        ConsumerCircuitOptions? ordersCircuit = null, ushort? ordersPrefetch = null, bool ordersQuorum = false, ILoggerProvider? logs = null)
     {
         return new HostBuilder().ConfigureServices(services =>
                 {
+                    if (logs is not null)
+                    {
+                        services.AddLogging(logging => logging.AddProvider(logs));
+                    }
+
                     services.AddSingleton(control);
 
                     if (clock is not null)

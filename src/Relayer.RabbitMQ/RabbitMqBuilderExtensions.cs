@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using Relayer.Pipeline;
@@ -50,7 +51,8 @@ public static class RabbitMqBuilderExtensions
             return new RabbitMqNativeTransport(name,
                 options,
                 definition.Routes.Select(route => route.Destination).Concat(definition.Consumers.SelectMany(declaration =>
-                    new[] { declaration.Source, declaration.Failure.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(declaration.Source) })), provider.GetRequiredService<MessageTracing>(), provider.GetRequiredService<RelayerInstrumentation>());
+                    new[] { declaration.Source, declaration.Failure.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(declaration.Source) })), provider.GetRequiredService<MessageTracing>(), provider.GetRequiredService<RelayerInstrumentation>(),
+                provider.GetService<ILogger<RabbitMqNativeTransport>>());
         });
         builder.Services.AddKeyedSingleton<IDeadLetterManager>(name, (provider, _) =>
         {

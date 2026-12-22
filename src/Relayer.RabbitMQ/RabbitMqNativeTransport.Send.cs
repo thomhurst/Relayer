@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -16,11 +17,14 @@ internal sealed partial class RabbitMqNativeTransport : ITransportSendTracing, I
     private Channel<RabbitMqPublisher>? _publishers;
     private bool _initialized;
     private readonly RabbitMqSendPool _operations = new();
+    private readonly ILogger? _logger;
 
     internal RabbitMqNativeTransport(string name, RabbitMqTransportOptions options,
-        IEnumerable<string> destinations, MessageTracing? tracing = null, RelayerInstrumentation? instrumentation = null)
+        IEnumerable<string> destinations, MessageTracing? tracing = null, RelayerInstrumentation? instrumentation = null,
+        ILogger? logger = null)
     {
         Name = name;
+        _logger = logger;
         ArgumentNullException.ThrowIfNull(options.ConnectionFactory);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.PublisherCount, 1);
         ArgumentNullException.ThrowIfNull(options.PublisherChannelOptions);
