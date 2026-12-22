@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
@@ -13,6 +14,7 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
     private readonly MySqlOutboxOptions _store;
     private readonly MySqlLaneCoordinator _coordinator;
     private readonly MySqlOrderedLane _lane;
+    private readonly OutboxDispatchFailures _failures;
     private readonly Dictionary<string, ITransport> _transports = new(StringComparer.Ordinal);
     private readonly OutboxRecord[] _rows;
     private readonly bool[] _ready;
@@ -29,7 +31,8 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
 
     internal MySqlOrderedDispatcher(MySqlDataSource source, MySqlOrderedDispatchOptions options,
         IEnumerable<ITransport> transports, ILogger<MySqlOrderedDispatcher> logger, TimeProvider? timeProvider = null,
-        RelayerInstrumentation? instrumentation = null, IHostApplicationLifetime? hostLifetime = null)
+        RelayerInstrumentation? instrumentation = null, IHostApplicationLifetime? hostLifetime = null,
+        IServiceScopeFactory? scopes = null)
     {
         MySqlOutboxStore.ValidateDataSource(source);
         _source = source;
@@ -42,6 +45,7 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
         _rows = new OutboxRecord[options.BatchSize];
         _ready = new bool[options.Lanes];
         _logger = logger;
+        _failures = new(scopes, logger);
         _timeProvider = timeProvider ?? TimeProvider.System;
 
         foreach (var transport in transports)
@@ -202,21 +206,37 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
                 }
                 catch (Exception error) when (!cancellationToken.IsCancellationRequested)
                 {
-                    var recorded = sending
+                    DispatchFailed(_logger, error);
+                    var action = sending
+                        ? await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1, row.TenantId, row.Message, cancellationToken).ConfigureAwait(false)
+                        : FailureAction.Retry;
+
+                    if (action == FailureAction.Discard)
+                    {
+                        if (!await _lane.DiscardAsync(connection, transaction, claim, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw new InvalidOperationException("Ordered outbox claim expired while discarding a failed send.", error);
+                        }
+
+                        sent++;
+                        continue;
+                    }
+
+                    var permanent = action == FailureAction.DeadLetter;
+                    var recorded = sending && !permanent
                         ? await _lane.RetryAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false)
-                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken, permanent).ConfigureAwait(false);
 
                     if (!recorded)
                     {
                         throw new InvalidOperationException("Ordered outbox claim expired while recording a dispatch failure.", error);
                     }
 
-                    if (!sending && row.Attempts + 1 >= _options.MaxDispatchAttempts)
+                    if (permanent || (!sending && row.Attempts + 1 >= _options.MaxDispatchAttempts))
                     {
                         poisoned = row.Id;
                     }
 
-                    DispatchFailed(_logger, error);
                     break;
                 }
                 // Do not advance to another row after an uncertain completion. Rollback safely permits duplicates.
@@ -267,7 +287,7 @@ internal sealed partial class MySqlOrderedDispatcher : BackgroundService, IOrder
         return (transport, new OutgoingMessage(message.Destination, message.Body, message.Headers, message.OrderingKey).ForOutboxDispatch());
     }
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; native send failures retain durable backoff; a row that exhausts its attempts parks its key until you redrive or purge it through IDeadLetterManager.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; retried sends keep a durable backoff; a row that is dead-lettered or exhausts its attempts parks its key until you redrive or purge it through IDeadLetterManager.")]
     private static partial void DispatchFailed(ILogger logger, Exception error);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not release ordered outbox leases; they expire automatically.")]

@@ -3,7 +3,7 @@ namespace Relayer.Outbox.MySql;
 /// <summary>Names for MySQL durable outbox storage in the data source's selected database.</summary>
 public sealed class MySqlOutboxOptions
 {
-    /// <summary>Explicit poison failures before dead-lettering; native send failures retry with durable backoff. Match across dispatchers for the same tables.</summary>
+    /// <summary>Explicit poison failures before dead-lettering. Failed sends follow the registered IFailureClassifier and do not use this limit. Match across dispatchers for the same tables.</summary>
     public int MaxDispatchAttempts
     {
         get; init;

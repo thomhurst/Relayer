@@ -54,7 +54,8 @@ public static partial class MySqlOutboxServiceCollectionExtensions
                 provider.GetRequiredService<IOptionsMonitor<MySqlDirectDispatchOptions>>().Get(storeName),
                 provider.GetServices<ITransport>(), provider.GetRequiredService<ILogger<MySqlDirectDispatcher>>(),
                 instrumentation: provider.GetService<RelayerInstrumentation>(),
-                ordered: provider.GetKeyedService<MySqlOrderedDispatcher>(storeName)));
+                ordered: provider.GetKeyedService<MySqlOrderedDispatcher>(storeName),
+                scopes: provider.GetRequiredService<IServiceScopeFactory>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<MySqlDirectDispatcher>(storeName));
         return services;
     }

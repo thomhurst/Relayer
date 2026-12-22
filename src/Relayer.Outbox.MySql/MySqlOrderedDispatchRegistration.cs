@@ -54,7 +54,8 @@ public static partial class MySqlOutboxServiceCollectionExtensions
             return new(dataSource, worker, provider.GetServices<ITransport>(),
                 provider.GetRequiredService<ILogger<MySqlOrderedDispatcher>>(),
                 instrumentation: provider.GetService<RelayerInstrumentation>(),
-                hostLifetime: provider.GetService<IHostApplicationLifetime>());
+                hostLifetime: provider.GetService<IHostApplicationLifetime>(),
+                scopes: provider.GetRequiredService<IServiceScopeFactory>());
         });
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<MySqlOrderedDispatcher>(name));
         services.AddSingleton<OutboxSchedulingWorker<MySqlConnection>>(provider =>

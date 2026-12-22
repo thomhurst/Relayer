@@ -1,4 +1,5 @@
 using System.Data;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -36,7 +37,7 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
     internal MySqlMaintenanceWorker(MySqlDataSource dataSource, MySqlMaintenanceOptions options,
         IEnumerable<ITransport> transports, ILogger<MySqlMaintenanceWorker> logger,
         ILogger<MySqlDirectDispatcher>? dispatchLogger = null, RelayerInstrumentation? instrumentation = null, TimeProvider? idleTimeProvider = null, string? storeName = null,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null, IServiceScopeFactory? scopes = null)
         : base(3, options.BatchSize, options.CleanupBatchLimit,
             (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0) | (options.RetainSentMessages ? 4 : 0),
             options.SweepInterval, options.CleanupInterval, options.LeaseDuration, idleTimeProvider,
@@ -52,7 +53,7 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
             BatchSize = options.BatchSize,
             QueueCapacity = 1,
             ClaimDuration = options.ClaimDuration
-        }, transports, dispatchLogger ?? NullLogger<MySqlDirectDispatcher>.Instance, _store, instrumentation);
+        }, transports, dispatchLogger ?? NullLogger<MySqlDirectDispatcher>.Instance, _store, instrumentation, scopes: scopes);
         _logger = logger;
         _instrumentation = instrumentation;
         _table = MySqlOutboxSchema.Table(settings);

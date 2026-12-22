@@ -2031,15 +2031,19 @@ provide the required durable mechanism; MySQL Event Scheduler cannot invoke appl
 backoff in `deliver_at` (1 second to 5 minutes), clearing its claim. Calculate the delay before incrementing
 `attempts` because MySQL single-table UPDATE assignments are evaluated left to right; cap diagnostic
 attempts at 30 to avoid overflow. No in-process send retry loop, extra table or broker scheduler is added.
-All native send exceptions, including permanent broker rejections and batch failures, retain eligibility:
-`ITransport` has no portable per-row permanent classification for native batch errors. Explicit store
+Ask the registered `IFailureClassifier` about each failed send, through the code PostgreSQL uses (D73), now
+`OutboxDispatchFailures` in the core package (#2405). `Retry` retains eligibility as above and never uses the poison budget.
+`DeadLetter` runs the existing poison transition with a limit of one. `Discard` deletes the fenced row. It writes no sent
+history, because a `sent` record says that the broker accepted the message. Without a registered classifier, or when
+it fails, `DefaultFailureClassifier` decides. Originally every send exception was retried, because a failed batch did
+not show which row was rejected; D78 now sends each unconfirmed row on its own, so each has its own error. Explicit store
 failure calls and preparation failures retain their poison transitions. Success and completion uncertainty
 retain their existing fenced behavior.
 
 **Consequences.** Broker outages no longer poison durable work. Retry deadlines survive worker replacement;
-a delayed ordered head blocks its lane until eligible, preserving order. Operators must inspect persistent
-native rejections and repair their cause. A failed batch backs off every claimed row, preserving at-least-once
-semantics after partial acceptance. Preparation failures still count previous diagnostic attempts toward
+a delayed ordered head blocks its lane until eligible, preserving order. Applications must add rules
+for permanent rejections; without one, such a message is retried until an operator repairs it. The classifier runs while
+the ordered lane transaction or the recovery session is held, so a slow one delays other messages. Preparation failures still count previous diagnostic attempts toward
 the poison budget; repair can require resetting attempts. Success does no additional database work or
 allocation. See the [MySQL reference](../website/docs/reference/mysql-store.md#recovery-poison-rows-and-retention).
 ## D71. SQL Server outbox send failures retain durable eligibility
@@ -2194,7 +2198,7 @@ is the source of truth for available combinations.
 
 ## D78. Isolate failed outbox batches using native single sends and confirmed receipts
 
-**Status:** Accepted. Qualifies D70, D71 and D73's batch-failure handling; durable retry and poison policies remain unchanged.
+**Status:** Accepted. Qualifies D70, D71 and D73's batch-failure handling; durable retry and poison policies remain unchanged. MySQL later gained per-row classification (D70).
 
 **Context.** #647 remains possible when a failed batch outcome is assigned to every row. Even D73's
 stop after the first single-send `Retry` can indefinitely hold healthy neighbours behind an unclassified

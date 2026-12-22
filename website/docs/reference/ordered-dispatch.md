@@ -208,3 +208,7 @@ park a key or exhaust the poison budget, so a classified broker outage recovers 
 By default the predicate is null: unclassified sends retain bounded `MaxDispatchAttempts` poison handling
 and park the key after exhaustion. Configure the same native exception policy on all workers.
 The diagnostic attempt counter saturates at 30. See [SQL Server recovery](sqlserver-store.md#recovery-poison-rows-and-retention).
+
+MySQL native send failures use the registered `IFailureClassifier`, as on PostgreSQL. `Retry` keeps the same durable
+backoff and never parks a key, `DeadLetter` parks the key at once, and `Discard` deletes the row and continues with the
+next one. See [failed sends on MySQL](mysql-store.md#failed-sends).

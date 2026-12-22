@@ -9,7 +9,7 @@ public sealed class MySqlMaintenanceOptions
         get; init;
     } = "relayer_";
 
-    /// <summary>Preparation failures before dead-lettering; native send failures retry with durable backoff. Must match other dispatchers for this store.</summary>
+    /// <summary>Preparation failures before dead-lettering. Failed sends follow the registered IFailureClassifier and do not use this limit. Must match other dispatchers for this store.</summary>
     public int MaxDispatchAttempts
     {
         get; init;

@@ -25,6 +25,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
     private readonly MySqlStoreParameters _complete;
     private readonly MySqlStoreParameters _fail;
     private readonly MySqlStoreParameters _retry;
+    private readonly MySqlStoreParameters _discard;
     private readonly MySqlStoreParameters _count;
     private readonly MySqlStoreParameters _boundedCount;
     private readonly MySqlDispatchMutations _claimBatch;
@@ -80,6 +81,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         _renew = new($"UPDATE {table} SET claim_expires_at = GREATEST(claim_expires_at, @expires) WHERE {fenced}");
         _complete = new($"DELETE FROM {table} WHERE {fenced}");
         _retry = new(MySqlRetrySql.Update(table, dispatchFence, dispatchNow) + MySqlDispatchMutations.AutocommitFence);
+        _discard = new($"DELETE FROM {table} WHERE {dispatchFence}" + MySqlDispatchMutations.AutocommitFence);
         _fail = new($"UPDATE {table} SET attempts=attempts+1,last_error=@error WHERE {dispatchFence}");
         _failureSql = $"""
             {MySqlDeadSql.Copy(table, dead, "attempts>=@limit")};
@@ -266,24 +268,36 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         return FailAsync(claim, error, now, _failureLimit, cancellationToken);
     }
 
-    // Native send failures remain pending, independently of the explicit poison budget.
-    [RuntimeAsyncMethodGeneration(false)]
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<bool> RecordRetryAsync(OutboxClaim claim, string error, DateTimeOffset now,
+    // Retried send failures remain pending, independently of the explicit poison budget.
+    internal ValueTask<bool> RecordRetryAsync(OutboxClaim claim, string error, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        Validate(claim);
         ArgumentNullException.ThrowIfNull(error);
+        return SettleFailedSendAsync(_retry, claim, error, now, cancellationToken);
+    }
+
+    // The broker did not accept the message, so sent history must not record it.
+    internal ValueTask<bool> DiscardAsync(OutboxClaim claim, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        return SettleFailedSendAsync(_discard, claim, null, now, cancellationToken);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> SettleFailedSendAsync(MySqlStoreParameters operation, OutboxClaim claim, string? error,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        Validate(claim);
         EnsureAvailable(cancellationToken);
-        _retry.Claim(claim);
-        _retry.Now(now);
+        operation.Claim(claim);
+        operation.Now(now);
         var recoveryConnection = RecoveryConnection;
         await using var ownedConnection = recoveryConnection is null
             ? await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false)
             : null;
-        var command = _retry.Command;
+        var command = operation.Command;
         command.Connection = recoveryConnection ?? ownedConnection!;
-        command.Parameters["error"].Value = error;
+        command.Parameters["error"].Value = (object?)error ?? DBNull.Value;
 
         try
         {
@@ -588,6 +602,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         _complete.Command.Dispose();
         _fail.Command.Dispose();
         _retry.Command.Dispose();
+        _discard.Command.Dispose();
         _count.Command.Dispose();
         _boundedCount.Command.Dispose();
         _claimBatch.Dispose();

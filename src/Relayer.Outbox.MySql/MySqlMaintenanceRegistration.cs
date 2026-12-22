@@ -41,7 +41,7 @@ public static partial class MySqlOutboxServiceCollectionExtensions
             provider.GetRequiredService<IOptionsMonitor<MySqlMaintenanceOptions>>().Get(name), provider.GetServices<ITransport>(),
             provider.GetRequiredService<ILogger<MySqlMaintenanceWorker>>(), provider.GetRequiredService<ILogger<MySqlDirectDispatcher>>(),
             provider.GetService<RelayerInstrumentation>(), storeName: name,
-            hostLifetime: provider.GetService<IHostApplicationLifetime>()));
+            hostLifetime: provider.GetService<IHostApplicationLifetime>(), scopes: provider.GetRequiredService<IServiceScopeFactory>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<MySqlMaintenanceWorker>(name));
         services.AddSingleton<OutboxSchedulingWorker<MySqlConnector.MySqlConnection>>(provider =>
         {
