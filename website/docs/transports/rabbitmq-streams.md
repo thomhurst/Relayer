@@ -89,7 +89,9 @@ Message execution is tracked in [#316](https://github.com/thomhurst/Relayer/issu
 
 RabbitMQ.Stream.Client 1.13.0 can return from `Consumer.Close()` while a message handler is running. The consumer connection can then reject the handler's checkpoint. The client maintainer closed the [upstream report](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498) after demonstrating a [checkpoint through the locator](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/498#issuecomment-7041377838).
 
-With the `StreamSystem` still open, call `StoreOffset(reference, stream, offset)` on that system after consumer close. For a super stream, pass the partition stream name supplied to the message handler. This works on RabbitMQ 4.1.4 with client 1.13.0. The caller still owns callback completion and must keep the locator open through the final checkpoint. Relayer tracks the remaining graceful shutdown requirement in [#316](https://github.com/thomhurst/Relayer/issues/316).
+With the `StreamSystem` still open, call `StoreOffset(reference, stream, offset)` on that system after consumer close. For a super stream, pass the partition stream name supplied to the message handler. This works on RabbitMQ 4.1.4 with client 1.13.0. The caller still owns callback completion and must keep the locator open through the final checkpoint. Shutdown therefore needs no client change.
+
+Sending and receiving wait for a client release that fixes [client issue 514](https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/514). In versions 1.13.0 and 1.14.0, closing a connection can return one buffer to `ArrayPool<byte>.Shared` twice. Two later users of that buffer can then overwrite each other's bytes.
 
 To use the available connection and topology support, omit send routes and consumers from the RabbitMQ Streams registration.
 
