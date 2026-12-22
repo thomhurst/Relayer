@@ -613,6 +613,8 @@ rotates between turns so a busy table cannot repeatedly prevent other tables fro
 
 Idle cleanup follows `CleanupInterval` independently of `SweepInterval`. A failed cleanup waits for
 `CleanupInterval` before retrying. Recovery continues from its current scan position.
+The error entry names the job that failed: `sweeper` (recovery), `cleanup`, `depth` (dead-letter
+counts) or `lease release`. Only a `sweeper` failure delays recovery of missed sends.
 A full final batch schedules another cleanup after the next recovery sweep, rather than waiting
 `CleanupInterval`. Recovery therefore gets a turn even under sustained expiry. Once all tables have
 returned a partial batch, cleanup returns to `CleanupInterval`. These limits bound work admitted per

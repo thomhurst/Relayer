@@ -20,7 +20,7 @@ public abstract class OutboxMaintenanceContractTests
     protected abstract class MaintenanceFixture : IAsyncDisposable
     {
         public abstract MaintenanceWorker Worker(RecordingTransport transport, int batchSize = 1,
-            bool deadRetention = true, bool inboxRetention = true, int cleanupBatchLimit = 10, Action? failure = null, TimeProvider? idleTimeProvider = null,
+            bool deadRetention = true, bool inboxRetention = true, int cleanupBatchLimit = 10, Action<string, Exception>? failure = null, TimeProvider? idleTimeProvider = null,
             RelayerInstrumentation? instrumentation = null, TimeSpan? sweepInterval = null, TimeSpan? cleanupInterval = null);
 
         public abstract Task Insert(Guid id, DateTimeOffset createdAt, int? lane = null,
@@ -321,7 +321,7 @@ public abstract class OutboxMaintenanceContractTests
     {
         await using var fixture = await CreateFixtureAsync();
         await fixture.DropInboxTable();
-        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource<(string Message, Exception Error)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failures = 0;
         var sends = 0;
@@ -334,17 +334,20 @@ public abstract class OutboxMaintenanceContractTests
 
             return ValueTask.CompletedTask;
         });
-        using var worker = fixture.Worker(transport, deadRetention: false, failure: () =>
+        using var worker = fixture.Worker(transport, deadRetention: false, failure: (message, error) =>
         {
             Interlocked.Increment(ref failures);
-            failed.TrySetResult();
+            failed.TrySetResult((message, error));
         });
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await worker.StartAsync(timeout.Token);
 
         try
         {
-            await failed.Task.WaitAsync(timeout.Token);
+            var failure = await failed.Task.WaitAsync(timeout.Token);
+            // The entry tells an operator that only cleanup is affected, not delivery.
+            await Assert.That(failure.Message).Contains("outbox cleanup failed");
+            await Assert.That(failure.Error).IsAssignableTo<System.Data.Common.DbException>();
             await fixture.Insert(Id(1), DateTimeOffset.UtcNow.AddDays(-1));
             await fixture.Insert(Id(2), DateTimeOffset.UtcNow.AddDays(-1));
             // BatchSize=1 makes the second send prove another sweep finished after the error.
@@ -610,7 +613,7 @@ public abstract class OutboxMaintenanceContractTests
         return Guid.Parse(message.Headers.Span[0].Value.ToString());
     }
 
-    protected sealed class FailureLogger<T>(Action? failure) : ILogger<T>
+    protected sealed class FailureLogger<T>(Action<string, Exception>? failure) : ILogger<T>
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull
         {
@@ -627,7 +630,7 @@ public abstract class OutboxMaintenanceContractTests
         {
             if (exception is not null)
             {
-                failure?.Invoke();
+                failure?.Invoke(formatter(state, exception), exception);
             }
         }
     }

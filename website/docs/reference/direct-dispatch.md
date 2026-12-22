@@ -147,7 +147,8 @@ to 4,096 characters. Restrict database access as these messages can contain endp
 A completion failure after a successful send logs a distinct error and leaves claims held until expiry,
 without changing attempts or `last_error`. If completion deletes fewer rows than were sent, a warning
 reports both counts and the duplicate-delivery risk. Increase `ClaimDuration` if native send or database
-latency exceeds the lease. Neither failure rolls back business data that already committed.
+latency exceeds the lease. The same entries cover a message that is completed on its own after its batch
+failed. Neither failure rolls back business data that already committed.
 If a transport is unregistered, capability lookup throws, or the endpoint reports a nonpositive
 `MaxBatchSize`, the worker logs the error and skips that transport/destination group without claiming
 its rows or consuming send attempts. Other groups in the same commit still dispatch. The skipped rows
