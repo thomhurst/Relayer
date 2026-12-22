@@ -39,7 +39,7 @@ Rules for code on the per-message path (pipeline, middleware, dispatch, serializ
 
 - Follow the [shared C# EditorConfig profile](https://github.com/thomhurst/editorconfig/blob/main/.editorconfig) and [C# style guide](https://github.com/thomhurst/editorconfig/blob/main/csharp.md). The local `.editorconfig` applies the profile and records any Relayer overrides. If the references are unavailable, say so and use the local guidance.
 - Use braces for control-flow bodies, including single statements. Separate logical groups with one blank line and keep related statements together.
-- Use [Curb](https://github.com/nullean/curb) for routine C# formatting. Run `curb format <changed-path>` and `curb check <changed-path>` on changed C# files, then build for Roslyn style analysis. Keep formatting changes scoped to the work.
+- Use [Curb](https://github.com/nullean/curb), pinned in `dotnet-tools.json`, for routine C# formatting. Run `dotnet tool restore`, then `dotnet curb format <changed-path>` and `dotnet curb check <changed-path>` for each changed C# file (extra paths in one call are ignored), then build for Roslyn style analysis. Do not use a global `curb`: older versions produce code that fails the build with IDE0055. Keep formatting changes scoped to the work.
 
 ## Library conventions and contracts
 
