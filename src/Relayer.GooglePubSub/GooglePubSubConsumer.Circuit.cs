@@ -85,6 +85,23 @@ internal sealed partial class GooglePubSubConsumer
             _subscriberStopped = true;
             // The returned task is the subscriber's completion, which RunCircuitAsync awaits.
             _ = _native!.StopAsync(s_drain, _abort.Token);
+
+            if (reject)
+            {
+                // The client waits for every open callback, so messages that wait for a batch must return now.
+                // Only after the client stops pulling, so that they do not come back to this subscriber.
+                // A probe's subscriber needs no stop when it succeeds: its messages never wait for a batch.
+                _batches?.Stop();
+            }
+        }
+    }
+
+    // Another handler may have opened the circuit without having stopped the subscriber yet. Call before a message can return.
+    private void StopIfOpen()
+    {
+        if (_circuit is { State: 1 })
+        {
+            StopSubscriber(reject: true);
         }
     }
 

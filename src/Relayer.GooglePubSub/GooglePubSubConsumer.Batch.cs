@@ -66,7 +66,11 @@ internal sealed partial class GooglePubSubConsumer
             _native = native;
             _clients = clients;
             // Native flow control bounds the queue.
-            _collector = new(owner._batchClock, owner._createBatchExecutor!, delivery => Answer(delivery, SubscriberClient.Reply.Nack));
+            _collector = new(owner._batchClock, owner._createBatchExecutor!, delivery => Answer(delivery, SubscriberClient.Reply.Nack))
+            {
+                // The probe's subscriber gets one message until that message has a reply, so a batch could never fill.
+                SingleDeliveries = owner._probing
+            };
             Completion = _collector.RunAsync(owner._batchConcurrency, RunAsync);
         }
 
@@ -149,8 +153,12 @@ internal sealed partial class GooglePubSubConsumer
 
             try
             {
-                await _owner._receiveBatch!(deliveries, dispositions, _abort.Token).ConfigureAwait(false);
-                Resolve(deliveries.Span, dispositions.Span);
+                // As for a single message, a batch that was collected just before the circuit opened must not test recovery.
+                if (!Volatile.Read(ref _owner._rejecting))
+                {
+                    await _owner._receiveBatch!(deliveries, dispositions, _abort.Token).ConfigureAwait(false);
+                    Resolve(deliveries.Span, dispositions.Span);
+                }
             }
             catch (Exception)
             {
@@ -162,6 +170,8 @@ internal sealed partial class GooglePubSubConsumer
                 {
                     Volatile.Write(ref _owner._active![slot], 0);
                 }
+
+                _owner.StopIfOpen();
 
                 foreach (ref readonly var delivery in deliveries.Span)
                 {

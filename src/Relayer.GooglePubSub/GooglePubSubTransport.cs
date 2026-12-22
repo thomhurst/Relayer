@@ -155,11 +155,6 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
 
     private static void ValidateBatch(ConsumerDefinition<GooglePubSubConsumerOptions> consumer)
     {
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw new NotSupportedException($"Pub/Sub consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
-        }
-
         var required = (long)consumer.BatchSize * consumer.Concurrency;
 
         // Pooled state for every message is allocated at startup.

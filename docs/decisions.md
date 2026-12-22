@@ -133,6 +133,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch) | The SQS circuit counts each message of a batch | Accepted |
 | [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) | A batch handler call can run in one PostgreSQL transaction with its inbox records | Accepted |
 | [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch) | The RabbitMQ circuit returns the messages that wait for a batch | Accepted |
+| [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
 
 ---
 
@@ -2783,7 +2784,7 @@ Implements `IBatchHandler<TMessage>` for Google Pub/Sub consumers (#2274).
 - **Settlement.** Callbacks return after the whole batch has an outcome. Each one returns its own reply. When the pipeline fails, for example because a dead-letter copy cannot be published, messages that already have a reply keep it and the others return `Nack`, as a single message does.
 - **Stop.** The client stops pulling first. Then collection ends at once and every message that no handler received returns `Nack`, also those that the client still passes on. Running batches finish.
 - **Hard stop.** The client cancels the callbacks' token at the stop deadline and after a permanent failure, and then waits for open callbacks. That token ends the collection and cancels the running batches, so a batch that is filling cannot delay the report of a failure.
-- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+- **Circuit breaker.** It counts each message and returns the waiting ones ([D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber)).
 
 **Consequences.** The native API needs one task for each open callback, so a batch consumer allocates one completion for each message. Code that batches directly on the client needs the same. Single-message consumers keep their path and its cost.
 
@@ -2801,7 +2802,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
 
-**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus, Pub/Sub and NATS still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch).
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus and NATS still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), and Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber).
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
 
@@ -2838,3 +2839,19 @@ Extends [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a
 **Consequences.** The queue shows every message as ready during the break, except those of batches that still run. On a quorum queue, opening the circuit costs each waiting message one delivery attempt, as for single messages (D101). Consumers without a circuit breaker make the same native calls and allocate nothing extra.
 
 **Alternative rejected.** Stopping the collector and its workers for each pause would reuse the code for a host stop. Workers of the new collector would then run beside batches of the old one and exceed `Concurrency`.
+
+## D125. The Pub/Sub circuit ends the batch collection with its subscriber
+
+Extends [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) to the batch handlers of [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) (#2330). The batch pipeline counts messages and decides after the whole batch, as for SQS (D121).
+
+**Context.** A stopped `SubscriberClient` completes only after every open callback has a reply. A batch consumer keeps the callbacks of waiting messages open, so a batch that is filling would hold up the stop. `Nack` as the reply returns a message at once.
+
+**Decision.** Each native subscriber already has its own collector and workers, which end with it. The circuit ends them as a host stop does.
+
+- **Waiting messages.** When the circuit opens, the native subscriber stops pulling first. Then the collection ends, and every message that no handler received returns `Nack`, also those that the client still passes on. Running batches finish.
+- **Concurrency and order.** The next subscriber starts after the old one has completed, as in D107. Batches of two subscribers never run at the same time, and an ordering key never has messages in both.
+- **Probe.** The probe subscriber takes one message, so its collector ends a batch after one message instead of waiting for the batch time. Success does not end that collection. A message that the probe subscriber already holds runs alone and keeps its delivery attempt.
+
+**Consequences.** Opening the circuit returns at most the batch size times `Concurrency` messages. A batch that outlasts the break delays recovery. The client can lose an acknowledgement or a return when several callbacks finish during a stop ([googleapis/google-cloud-dotnet#16178](https://github.com/googleapis/google-cloud-dotnet/issues/16178)). That message is delivered again after the acknowledgement deadline. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
+
+**Alternative rejected.** Emptying the collector and keeping its workers for the next subscriber would gain nothing. A native subscriber cannot resume, and its successor has to wait for the running batches anyway.
