@@ -11,7 +11,7 @@ using Relayer.Transports;
 
 namespace Relayer.GooglePubSub.Tests;
 
-// One consumer with a circuit breaker that opens on the first failure, against the session's emulator.
+// One consumer with a circuit breaker, by default one that opens on the first failure, against the session's emulator.
 internal sealed class PubSubCircuitApp : IAsyncDisposable
 {
     private readonly MeterListener _states = new();
@@ -41,6 +41,12 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
         get; init;
     }
 
+    // Used instead of Control when the consumer has a batch size.
+    internal required PubSubBatchControl Batches
+    {
+        get; init;
+    }
+
     internal required PubSubCircuitClock Clock
     {
         get; init;
@@ -62,7 +68,8 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
 
     // Creates the topology, so a test can publish before the consumer starts.
     internal static async Task<PubSubCircuitApp> CreateAsync(CancellationToken token, int concurrency = 1, bool ordered = false,
-        bool legacyFlowControl = false, Action<SubscriberClient.Settings>? settings = null, Action<IServiceCollection>? services = null)
+        bool legacyFlowControl = false, Action<SubscriberClient.Settings>? settings = null, Action<IServiceCollection>? services = null,
+        int batchSize = 1, TimeSpan batchWait = default, int minimumThroughput = 1)
     {
         var broker = await PubSubBroker.StartAsync(token);
         var name = TestContext.Current!.Isolation.GetIsolatedName("circuit");
@@ -70,16 +77,18 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
         var deadLetter = TopicName.FromProjectTopic("relayer-test", name + "-dead");
         var subscription = SubscriptionName.FromProjectSubscription("relayer-test", name);
         var control = new PubSubCircuitControl();
+        var batches = new PubSubBatchControl();
         var clock = new PubSubCircuitClock();
         var calls = new PubSubCircuitCalls();
         var native = new SubscriberClient.Settings
         {
-            FlowControlSettings = new(concurrency, null),
+            FlowControlSettings = new(concurrency * batchSize, null),
             UseLegacyFlowControl = legacyFlowControl,
         };
         settings?.Invoke(native);
         var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(control);
+        builder.Services.AddSingleton(batches);
         builder.Services.AddSingleton<TimeProvider>(clock);
         services?.Invoke(builder.Services);
         builder.Services.AddRelayer(relayer =>
@@ -115,7 +124,7 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
                     consumer.Options.Settings = native;
                     consumer.Options.CircuitBreaker = new()
                     {
-                        MinimumThroughput = 1,
+                        MinimumThroughput = minimumThroughput,
                         BreakDuration = PubSubCircuitClock.Break
                     };
                     consumer.Failures(new()
@@ -123,7 +132,15 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
                         DeadLetterEndpoint = deadLetter.ToString(),
                         RetryDelays = Array.Empty<TimeSpan>()
                     });
-                    consumer.Handler<PubSubCircuitHandler>();
+
+                    if (batchSize == 1)
+                    {
+                        consumer.Handler<PubSubCircuitHandler>();
+                    }
+                    else
+                    {
+                        consumer.Batch(batchSize, batchWait).Handler<PubSubBatchHandler>();
+                    }
                 });
             });
         });
@@ -134,6 +151,7 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
             Topic = topic.ToString(),
             Subscription = subscription.ToString(),
             Control = control,
+            Batches = batches,
             Clock = clock,
             Calls = calls,
         };
@@ -249,6 +267,14 @@ internal sealed class PubSubCircuitClock : TimeProvider
     internal static readonly TimeSpan Break = TimeSpan.FromMinutes(7);
     private readonly ConcurrentQueue<Timer> _timers = new();
 
+    // Longer than any test. It never fires, so only a full batch, a recovery test or a stop ends the collection.
+    internal static readonly TimeSpan UntilFull = TimeSpan.FromHours(1);
+
+    private int _batchWaits;
+
+    // The number of times that a batch started to wait for another message.
+    internal int BatchWaits => Volatile.Read(ref _batchWaits);
+
     internal bool IsBreakPending => _timers.Any(static timer => timer.Due == Break);
 
     // Moves the wall clock only. Circuit timers still fire only through EndBreak.
@@ -269,7 +295,7 @@ internal sealed class PubSubCircuitClock : TimeProvider
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
-        var timer = new Timer(callback, state)
+        var timer = new Timer(this, callback, state)
         {
             Due = dueTime
         };
@@ -277,7 +303,7 @@ internal sealed class PubSubCircuitClock : TimeProvider
         return timer;
     }
 
-    private sealed class Timer(TimerCallback callback, object? state) : ITimer
+    private sealed class Timer(PubSubCircuitClock owner, TimerCallback callback, object? state) : ITimer
     {
         internal TimeSpan Due
         {
@@ -293,6 +319,12 @@ internal sealed class PubSubCircuitClock : TimeProvider
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
             Due = dueTime;
+
+            if (dueTime > UntilFull / 2)
+            {
+                Interlocked.Increment(ref owner._batchWaits);
+            }
+
             return true;
         }
 

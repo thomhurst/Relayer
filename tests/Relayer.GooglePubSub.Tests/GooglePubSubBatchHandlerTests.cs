@@ -295,12 +295,6 @@ public sealed class GooglePubSubBatchHandlerTests
 
         await Assert.That(() => Resolve(static consumer => consumer.Concurrency(100_000).Batch(100_000, TimeSpan.Zero).Handler<PubSubBatchHandler>()))
             .Throws<InvalidOperationException>().WithMessageContaining("lower the batch size or Concurrency");
-        await Assert.That(() => Resolve(static consumer =>
-        {
-            consumer.Options.CircuitBreaker = new();
-            consumer.Options.Settings.FlowControlSettings = new(2, null);
-            consumer.Batch(2, TimeSpan.Zero).Handler<PubSubBatchHandler>();
-        })).Throws<NotSupportedException>().WithMessageContaining("remove CircuitBreaker or use IHandler<TMessage> without Batch");
     }
 
     // Fails the open pull streams as a permanent service error does.

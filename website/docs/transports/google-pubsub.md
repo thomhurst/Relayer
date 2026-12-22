@@ -107,10 +107,11 @@ The native client extends the acknowledgement deadlines while a batch fills and 
 
 When the host stops, running batches finish within the stop deadline. Messages that no handler has received return to the subscription at once.
 
+A batch consumer can use a [circuit breaker](#consumer-failure-circuit), which counts each message of a batch.
+
 Startup rejects combinations that batches do not support:
 
 - a `MaxOutstandingElementCount` other than the batch size times `Concurrency`
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings

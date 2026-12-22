@@ -307,7 +307,7 @@ Check these broker settings before you enable the circuit:
 
 ### Google Pub/Sub
 
-Pub/Sub consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/google-pubsub.md#batch-handlers):
+Pub/Sub consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
 
 ```csharp
 pubsub.Consume(subscription.ToString(), consumer =>
@@ -330,6 +330,7 @@ Opening the circuit stops the native subscriber, so the subscription keeps its m
 
 After `BreakDuration`, Relayer starts a new subscriber that takes one message to test recovery. Success resumes the consumer with its configured flow control. Failure opens the circuit for another `BreakDuration`, and so does a handler that requests `ISettlementFeature.Retry(TimeSpan.Zero)`. The circuit stays half-open while the subscription is empty.
 
+- **[Batch handlers](../transports/google-pubsub.md#batch-handlers)** can use the circuit. It counts each message, so `MinimumThroughput` is a number of messages, not batches. Relayer counts the whole batch before it decides what happens to the failed messages. If the circuit opens, they return to the subscription without a dead-letter copy, and the completed ones are acknowledged. Messages that were waiting for a batch return too. The handler gets a batch of one message when the consumer tests recovery, without waiting for the batch to fill.
 - **Ordering keys.** Returned messages cannot overtake each other inside the consumer. Pub/Sub then delivers the messages of a key again in order.
 - **Long handlers.** Recovery starts only after every running handler finishes, so a handler that takes longer than `BreakDuration` delays it.
 - **Stop.** The host stops without waiting for the break to end. Running handlers drain within the host's shutdown timeout.
@@ -339,7 +340,7 @@ After `BreakDuration`, Relayer starts a new subscriber that takes one message to
 
 Check these settings before you enable the circuit:
 
-- **`MaxDeliveryAttempts` in a native `DeadLetterPolicy`.** Each returned message uses one attempt. Opening the circuit returns at most as many messages as the consumer's concurrency, and each failed probe returns one. Pub/Sub can still forward a message to the native dead-letter topic during a long outage, without Relayer's error history. The default limit is 5 attempts, and consecutive probes can receive the same message, always so when the subscription has a single ordering key. Set the limit and `BreakDuration` for the longest outage you expect. Without a native dead-letter policy there is no limit.
+- **`MaxDeliveryAttempts` in a native `DeadLetterPolicy`.** Each returned message uses one attempt. Opening the circuit returns at most as many messages as the consumer's concurrency, or the batch size times the concurrency with a batch handler. Each failed probe returns one. Pub/Sub can still forward a message to the native dead-letter topic during a long outage, without Relayer's error history. The default limit is 5 attempts, and consecutive probes can receive the same message, always so when the subscription has a single ordering key. Set the limit and `BreakDuration` for the longest outage you expect. Without a native dead-letter policy there is no limit.
 - **`UseLegacyFlowControl`.** With this native setting the client can hold more messages than the consumer's concurrency, and opening the circuit returns all of them. The subscriber that tests recovery always uses the service's flow control.
 - **Acknowledgement deadline.** Pub/Sub can send a message just as the subscriber stops. That message is delivered again after the deadline, and later messages with the same ordering key wait for it.
 

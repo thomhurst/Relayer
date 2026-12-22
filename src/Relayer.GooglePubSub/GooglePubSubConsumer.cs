@@ -151,11 +151,7 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
         reply.Value = null;
         _replies.Return(reply);
 
-        // Another handler may have opened the circuit without having stopped the subscriber yet. Stop it before this message can return.
-        if (_circuit is { State: 1 })
-        {
-            StopSubscriber(reject: true);
-        }
+        StopIfOpen();
     }
 
     internal ValueTask SettleContextAsync(MessageContext context)

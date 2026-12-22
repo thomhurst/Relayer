@@ -97,8 +97,14 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
 
             if (consumer.BatchSize > 1)
             {
-                var batch = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(
-                    pipeline.BuildBatch(registry.Descriptors.Single(consumer.Selects), consumer), new("ce-"), consumer.Concurrency * consumer.BatchSize);
+                var consumeBatch = pipeline.BuildBatch(registry.Descriptors.Single(consumer.Selects), consumer);
+
+                if (consumer.Options.CircuitBreaker is { } batchCircuit)
+                {
+                    worker.ConfigureCircuit(batchCircuit, consumeBatch, telemetry, time);
+                }
+
+                var batch = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(consumeBatch, new("ce-"), consumer.Concurrency * consumer.BatchSize);
                 worker.ConfigureBatch(batch.ProcessBatchAsync, single => new(provider, name, consumer, consumer.Source, singleReceive: single, timeProvider: time),
                     consumer.Concurrency, time);
                 workers.Add(worker);
