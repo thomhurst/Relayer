@@ -2922,7 +2922,7 @@ Extends [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-wit
 
 - A message that the open circuit returns stays with its worker while the worker's native enumeration drains to its end. The worker then waits for the other pulls that the pause cancelled, and sends its NAKs. Every worker ends its own pull before it waits, so workers whose messages fail together never wait for each other.
 - A running handler keeps its worker's pull open. The wait therefore lasts at most one second. After that, the NAK goes out as before.
-- If the break ends while a worker still drains, the worker returns its messages before it runs another handler.
+- Once a worker holds a message to return, it returns the rest of that pull without running a handler, even if the break ends while the pull still drains. A handler would keep the worker's own pull open.
 - The `nak` span starts after the process span has ended, and keeps it as its parent.
 
 **Consequences.** This consumer no longer receives its own returned message during the pause, unless a handler runs for more than a second after the circuit opens. In that case the message can wait in that worker's buffer until its handler ends, or be lost to its ending pull until `AckWait`. A connection loss or a stop does not extend the wait. Consumers without a circuit breaker make the same native calls and allocate nothing extra per message.

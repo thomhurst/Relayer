@@ -310,10 +310,12 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             message.EnsureSuccess();
             var delivery = new NatsDelivery(message, consumer);
 
-            if (returned is { Count: not 0 } && _circuit!.State != 1)
+            if (returned is { Count: not 0 })
             {
-                // The break ended while this pull still drained, so handlers run again and would delay the returned messages.
-                await ReturnAsync(returned, processing).ConfigureAwait(false);
+                // The pause cancelled this pull, so the rest of it returns too, even if the break has already ended.
+                // A handler that ran here would keep the pull open and hold back the messages that wait to return.
+                returned.Add(delivery);
+                continue;
             }
 
             if (active is not null)
@@ -336,6 +338,7 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             }
             catch (Exception error) when (!processing.IsCancellationRequested)
             {
+                _returnParents?.TryRemove(delivery.Message, out _);
                 // Durable failure handling did not complete. Leave this delivery unacked;
                 // native AckWait owns redelivery while healthy workers keep consuming.
                 if (logger is not null)

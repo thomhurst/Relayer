@@ -290,6 +290,47 @@ public sealed class NatsCircuitTests
     }
 
     [Test]
+    public async Task Break_that_ends_during_a_drain_returns_the_whole_pull_before_another_handler_runs()
+    {
+        const int Count = 3;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        await using var returned = await fixture.SubscribeReturnedAsync(native, token);
+        await fixture.PublishAsync(1, Count, token);
+        using var host = fixture.Host(maxMsgs: 10);
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Control.Barrier = first.Task.WaitAsync(token);
+        fixture.Control.Failing = true;
+        await host.StartAsync(token);
+        await Assert.That(await fixture.Control.Values.Reader.ReadAsync(token)).IsEqualTo(1);
+
+        while ((await fixture.ConsumerAsync(token)).Delivered.ConsumerSeq < Count)
+        {
+            await Task.Delay(10, token);
+        }
+
+        // The break ends as soon as the circuit opens, so the worker drains the other messages when a probe is available.
+        fixture.Clock.Recovery.FiresWhenScheduled = true;
+        fixture.Control.Barrier = second.Task.WaitAsync(token);
+        first.SetResult();
+        // The next handler waits. One that ran from the drain would hold back the messages behind it.
+        await WaitForReturnedAsync(returned, Count, token);
+
+        fixture.Control.Failing = false;
+        second.SetResult();
+        await fixture.WaitForAcknowledgedAsync(token);
+        await host.StopAsync(token);
+        // The failed message and the drained ones were each delivered once more, by pulls that started after the return.
+        await Assert.That((await fixture.ConsumerAsync(token)).Delivered.ConsumerSeq).IsEqualTo((ulong)(Count * 2));
+        await Assert.That(fixture.Control.Values.Reader.Count).IsEqualTo(Count);
+        await Assert.That(await fixture.DeadLettersAsync(token)).IsEqualTo(0L);
+    }
+
+    [Test]
     public async Task Returned_message_keeps_its_process_span_as_the_parent_of_its_settlement()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
@@ -935,6 +976,11 @@ public sealed class NatsCircuitTests
 
     private sealed class ManualTimer(Action callback) : ITimer
     {
+        internal bool FiresWhenScheduled
+        {
+            get; set;
+        }
+
         internal void Fire()
         {
             callback();
@@ -942,6 +988,11 @@ public sealed class NatsCircuitTests
 
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
+            if (FiresWhenScheduled)
+            {
+                callback();
+            }
+
             return true;
         }
 
