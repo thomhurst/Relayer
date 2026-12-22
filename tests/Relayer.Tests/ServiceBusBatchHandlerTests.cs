@@ -215,7 +215,6 @@ public class ServiceBusBatchHandlerTests
     [Test]
     [Arguments("calls", "set ProcessorOptions.MaxConcurrentCalls to 6")]
     [Arguments("sessions", "do not support sessions")]
-    [Arguments("circuit", "remove CircuitBreaker")]
     [Arguments("wait", "shorter than ProcessorOptions.MaxAutoLockRenewalDuration")]
     [Arguments("size", "is a batch handler. Add Batch(maxSize, maxWait)")]
     public async Task Unsupported_configuration_fails_at_startup_and_names_the_fix(string invalid, string expected)
@@ -227,11 +226,6 @@ public class ServiceBusBatchHandlerTests
             if (invalid != "size")
             {
                 consumer.Batch(3, invalid == "wait" ? TimeSpan.FromMinutes(5) : TimeSpan.Zero);
-            }
-
-            if (invalid == "circuit")
-            {
-                consumer.Options.CircuitBreaker = new();
             }
 
             if (invalid == "sessions")
@@ -263,6 +257,151 @@ public class ServiceBusBatchHandlerTests
         await fixture.AssertSettledAsync(fixture.Emit(1, 2), "complete", "complete");
     }
 
+    [Test]
+    public async Task Circuit_counts_each_message_once_after_the_whole_batch()
+    {
+        await using var fixture = CircuitFixture(throughput: 6);
+        fixture.Handle = static (batch, _) =>
+        {
+            foreach (var item in batch)
+            {
+                if (item.Message.Value is 1 or 4 or 6)
+                {
+                    item.Fail(new TimeoutException("dependency unavailable"));
+                }
+            }
+
+            return default;
+        };
+        await fixture.StartAsync();
+
+        await fixture.AssertSettledAsync(fixture.Emit(1, 2, 3), "dead_letter", "complete", "complete");
+        await Assert.That(fixture.Processor.Stops).IsEqualTo(0);
+
+        // Three of six messages failed. The failures of this batch return only after the native receives have stopped.
+        var held = fixture.HoldsCallbacksUntilStop();
+        var messages = fixture.Emit(4, 5, 6);
+        held.Callbacks.SetResult([messages[0].Callback, messages[2].Callback]);
+        await fixture.AssertSettledAsync(messages, "abandon", "complete", "abandon");
+        await Assert.That(await held.Result.Task.WaitAsync(fixture.Token)).IsTrue();
+    }
+
+    [Test]
+    public async Task Pause_returns_waiting_messages_and_finishes_the_running_batch_before_recovery()
+    {
+        var clock = new ConsumerCircuitTests.Clock();
+        await using var fixture = CircuitFixture(throughput: 3, clock, concurrency: 2);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Handle = (batch, _) => batch.Items[0].Message.Value == 1 ? new(finish.Task) : throw new TimeoutException("dependency unavailable");
+        await fixture.StartAsync();
+        var running = fixture.Emit(1, 2, 3);
+        await fixture.NextAsync();
+        fixture.Processor.Drain = Task.WhenAll(running.Select(static message => message.Callback));
+
+        await fixture.AssertSettledAsync(fixture.Emit(4, 5, 6), "abandon", "abandon", "abandon");
+        await fixture.NextAsync();
+        // The native processor can still deliver a message that it had received before the stop.
+        await fixture.AssertSettledAsync(fixture.Emit(7), "abandon");
+
+        clock.Recovery.Fire();
+        await Assert.That(fixture.Processor.Starts).IsEqualTo(1);
+        await Assert.That(running.Any(static message => message.Callback.IsCompleted)).IsFalse();
+
+        finish.SetResult();
+        await fixture.AssertSettledAsync(running, "complete", "complete", "complete");
+        await fixture.WaitForAsync(() => fixture.Processor.Starts == 2);
+        await Assert.That(fixture.Processor.MaxConcurrentCalls).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task Recovery_test_takes_one_message_and_success_restores_the_batch_size()
+    {
+        var clock = new ConsumerCircuitTests.Clock();
+        await using var fixture = CircuitFixture(throughput: 3, clock);
+        fixture.Handle = static (_, _) => throw new TimeoutException("dependency unavailable");
+        await fixture.StartAsync();
+        await fixture.AssertSettledAsync(fixture.Emit(1, 2, 3), "abandon", "abandon", "abandon");
+        await fixture.NextAsync();
+
+        for (var start = 2; start <= 3; start++)
+        {
+            var succeeds = start == 3;
+            clock.Recovery.Fire();
+            await fixture.WaitForAsync(() => fixture.Processor.Starts == start);
+            await Assert.That(fixture.Processor.MaxConcurrentCalls).IsEqualTo(1);
+
+            if (succeeds)
+            {
+                fixture.Handle = null;
+            }
+
+            // The batch wait is much longer than the test, so the message must not wait for others.
+            await fixture.AssertSettledAsync(fixture.Emit(start), succeeds ? "complete" : "abandon");
+            await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(1);
+        }
+
+        await fixture.WaitForAsync(() => fixture.Processor.MaxConcurrentCalls == 3);
+        await fixture.AssertSettledAsync(fixture.Emit(4, 5, 6), "complete", "complete", "complete");
+        await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(3);
+        await Assert.That(fixture.Processor.Stops).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task Failure_outside_the_pipeline_fails_the_callbacks_only_after_receives_stop()
+    {
+        await using var fixture = CircuitFixture(throughput: 3);
+        fixture.Handle = static async (batch, _) =>
+        {
+            await batch.Items[0].Context.ServiceBus().CompleteAsync();
+            throw new InvalidOperationException("Failure after a native completion.");
+        };
+        await fixture.StartAsync();
+        var held = fixture.HoldsCallbacksUntilStop();
+        var messages = fixture.Emit(1, 2, 3);
+        held.Callbacks.SetResult([messages[1].Callback, messages[2].Callback]);
+
+        // The native processor abandons the message of a failed callback.
+        await Assert.That(async () => await messages[1].Callback.WaitAsync(fixture.Token)).Throws<InvalidOperationException>();
+        await Assert.That(async () => await messages[2].Callback.WaitAsync(fixture.Token)).Throws<InvalidOperationException>();
+        await messages[0].Callback.WaitAsync(fixture.Token);
+        await Assert.That(await held.Result.Task.WaitAsync(fixture.Token)).IsTrue();
+    }
+
+    [Test]
+    public async Task Failed_restart_returns_messages_instead_of_holding_them()
+    {
+        var clock = new ConsumerCircuitTests.Clock();
+        var fixture = CircuitFixture(throughput: 3, clock);
+        fixture.Handle = static (_, _) => throw new TimeoutException("dependency unavailable");
+        await fixture.StartAsync();
+        await fixture.AssertSettledAsync(fixture.Emit(1, 2, 3), "abandon", "abandon", "abandon");
+        var restarting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Processor.StartWork = () =>
+        {
+            restarting.SetResult();
+            return Task.FromException(new InvalidOperationException("restart failed"));
+        };
+        clock.Recovery.Fire();
+        // A stop that comes before the restart prevents it, and then nothing fails.
+        await restarting.Task.WaitAsync(fixture.Token);
+
+        await Assert.That(async () => await fixture.StopAsync()).Throws<InvalidOperationException>();
+        await fixture.AssertSettledAsync(fixture.Emit(4), "abandon");
+        await Assert.That(async () => await fixture.DisposeAsync()).Throws<InvalidOperationException>();
+    }
+
+    private static Fixture CircuitFixture(int throughput, ConsumerCircuitTests.Clock? clock = null, int concurrency = 1)
+    {
+        return new(consumer =>
+        {
+            consumer.Concurrency(concurrency).Batch(3, s_untilFull).Failures(FailureOptions.None);
+            consumer.Options.CircuitBreaker = new()
+            {
+                MinimumThroughput = throughput
+            };
+        }, calls: 3 * concurrency, time: clock ?? new());
+    }
+
     private sealed record Message(ServiceBusBatchReceiver Receiver, Task Callback);
 
     private sealed class Fixture : IAsyncDisposable
@@ -270,9 +409,15 @@ public class ServiceBusBatchHandlerTests
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromMinutes(1));
         private readonly ServiceBusBatchControl _control = new();
 
-        internal Fixture(Action<ConsumerBuilder<ServiceBusConsumerOptions>> configure, int calls, bool sessions = false)
+        internal Fixture(Action<ConsumerBuilder<ServiceBusConsumerOptions>> configure, int calls, bool sessions = false, TimeProvider? time = null)
         {
             var services = new ServiceCollection();
+
+            if (time is not null)
+            {
+                services.AddSingleton(time);
+            }
+
             services.AddLogging();
             services.AddSingleton(_control);
             services.AddRelayer(builder =>
@@ -333,6 +478,27 @@ public class ServiceBusBatchHandlerTests
         internal Task StopAsync(CancellationToken token = default)
         {
             return ServiceBusReceiveTests.Stop(Provider, token);
+        }
+
+        // Delays the native stop, and reports whether every callback stayed open during the delay.
+        internal (TaskCompletionSource<Task[]> Callbacks, TaskCompletionSource<bool> Result) HoldsCallbacksUntilStop()
+        {
+            var callbacks = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Processor.BeforeStop = () =>
+            {
+                var open = callbacks.Task.GetAwaiter().GetResult();
+                result.TrySetResult(Task.WaitAny(open, TimeSpan.FromMilliseconds(200)) == -1);
+            };
+            return (callbacks, result);
+        }
+
+        internal async Task WaitForAsync(Func<bool> condition)
+        {
+            while (!condition())
+            {
+                await Task.Delay(5, Token);
+            }
         }
 
         internal Task<int[]> NextAsync()

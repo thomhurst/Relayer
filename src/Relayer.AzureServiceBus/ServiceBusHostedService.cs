@@ -80,7 +80,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
 
                 if (batched)
                 {
-                    receivers.Add(ComposeBatch(consumer, pipeline, settlement, handlers, time, logger));
+                    receivers.Add(ComposeBatch(consumer, pipeline, settlement, telemetry, handlers, time, logger));
                     continue;
                 }
 
@@ -116,7 +116,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
 
                 if (consumer.Options.CircuitBreaker is { } circuit)
                 {
-                    receiver.ConfigureCircuit(circuit, composed, telemetry);
+                    receiver.ConfigureCircuit(circuit, composed, telemetry, settlement);
                 }
 
                 receivers.Add(receiver);
@@ -134,7 +134,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
     }
 
     private ServiceBusConsumer ComposeBatch(ConsumerDefinition<ServiceBusConsumerOptions> consumer, ConsumePipelineBuilder pipeline,
-        ServiceBusSettlement settlement, HandlerRegistry handlers, TimeProvider? time, ILogger? logger)
+        ServiceBusSettlement settlement, EndpointTelemetry telemetry, HandlerRegistry handlers, TimeProvider? time, ILogger? logger)
     {
         // Each completion is a request to the broker, so the messages of a batch settle at the same time.
         pipeline.SettleBatchConcurrently(settlement.SettleAsync, ServiceBusSettlement.BatchItemSettled).ConfigureConsumer(provider, consumer);
@@ -145,6 +145,12 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
         receiver.ConfigureBatch(receive.ProcessHandlerBatchAsync,
             (args, token) => settlement.SettleAsync(args, Disposition.Redeliver(TimeSpan.Zero), token),
             single => new(provider, name, consumer, consumer.Source, singleReceive: single, timeProvider: time));
+
+        if (consumer.Options.CircuitBreaker is { } circuit)
+        {
+            receiver.ConfigureCircuit(circuit, composed, telemetry, settlement);
+        }
+
         return receiver;
     }
 

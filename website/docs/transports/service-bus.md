@@ -160,11 +160,12 @@ Failures are handled per message. Items marked with `item.Fail(error)`, unreadab
 
 When the host stops, running batches finish within the stop deadline. Messages that no handler has received are abandoned at once, so another consumer can take them. This uses one delivery attempt of `MaxDeliveryCount`.
 
+Set [`CircuitBreaker`](../guides/failure-handling.md#consumer-circuit-breaking) to pause the consumer while most of its messages fail. Messages that wait for a batch are then abandoned, and one message tests recovery.
+
 Startup rejects combinations that batches do not support:
 
 - a `MaxConcurrentCalls` that does not match
 - `SessionProcessorOptions`, because several open callbacks in one session would lose its order
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings

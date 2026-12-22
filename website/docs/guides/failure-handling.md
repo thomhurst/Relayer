@@ -227,7 +227,14 @@ Opening stops the native queue or session processor on a separate control lane, 
 
 After `BreakDuration`, the native processor restarts and exactly one callback is admitted as a half-open probe. Successful handling, durable sends and native settlement close the circuit. A failed or cancelled probe reopens it. If the probe handler requests `ISettlementFeature.Retry(TimeSpan.Zero)`, Service Bus abandons the delivery and the circuit reopens for another `BreakDuration`. Shutdown drains the native processor and prevents recovery from restarting it. `relayer.circuit.state` records actual transitions: 0 closed, 1 open, 2 half-open, with the existing endpoint tags.
 
-The Service Bus circuit is disabled by default. Startup rejects it on a consumer with a [batch handler](../transports/service-bus.md#batch-handlers).
+The Service Bus circuit is disabled by default.
+
+[Batch handlers](../transports/service-bus.md#batch-handlers) can use the circuit, with these differences:
+
+- **Counting.** The circuit counts each message, so `MinimumThroughput` is a number of messages, not batches. Relayer counts the whole batch before it decides what happens to the failed messages. Permanent failures count too, as for single messages. A failed completion does not count.
+- **Pause.** If the circuit opens, every failed message is abandoned without being dead-lettered, and the completed ones are completed. Messages that no handler has received are abandoned too, instead of staying locked, so other consumers can take them at once. Relayer stops native receives before it abandons a message.
+- **Recovery.** The processor restarts with one concurrent call, and the handler gets a batch of one message without waiting for the batch to fill. Success restores the configured `MaxConcurrentCalls` while the processor runs.
+- **Delivery attempts.** Opening the circuit uses one attempt of each message that the consumer holds, which is at most `MaxConcurrentCalls` messages. Each failed test uses one attempt of one message. A message that Service Bus sends just as the processor stops can stay locked until its lock expires, which also uses one attempt. With a native `PrefetchCount` above zero, the client also locks prefetched messages, during the recovery test too, and their locks can expire during the pause.
 
 Abandoning a failed delivery and allowing a rejected delivery's lock to expire both consume native delivery attempts. During a prolonged outage, Service Bus can dead-letter messages at `MaxDeliveryCount` even while the circuit is open. Size `BreakDuration` together with the queue or subscription's `MaxDeliveryCount` and expected outage duration; circuit retention does not override broker limits or message expiry.
 

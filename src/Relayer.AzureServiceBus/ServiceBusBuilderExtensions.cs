@@ -159,7 +159,7 @@ public sealed class ServiceBusConsumerOptions
     }
 
     /// <summary>Optional failure-rate circuit. Stops native processing while open and admits one recovery probe.
-    /// Startup rejects it on a consumer with a batch handler.</summary>
+    /// Counts each message, also those of a batch handler.</summary>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;

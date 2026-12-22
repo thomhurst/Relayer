@@ -14,6 +14,12 @@ internal sealed class ServiceBusSettlement : IConsumeMiddleware
     private readonly MessageOperationTracing _deadLetter;
     private readonly string? _subscription;
 
+    // Runs before the pipeline abandons a message. Null for consumers that never wait.
+    internal Func<Task>? BeforeAbandon
+    {
+        private get; set;
+    }
+
     internal ServiceBusSettlement(MessageTracing tracing, MessagingEndpoint endpoint)
     {
         _subscription = endpoint.Subscription;
@@ -33,7 +39,19 @@ internal sealed class ServiceBusSettlement : IConsumeMiddleware
     {
         var delivery = ServiceBusDelivery.From(context);
         var disposition = delivery.Disposition;
+
+        if (BeforeAbandon is { } beforeAbandon && disposition.Kind == DispositionKind.Redeliver && beforeAbandon() is { IsCompleted: false } pending)
+        {
+            return SettleAfterAsync(pending, delivery, disposition, context.CancellationToken);
+        }
+
         return SettleAsync(delivery, disposition, context.CancellationToken);
+    }
+
+    private async ValueTask SettleAfterAsync(Task pending, ServiceBusDelivery delivery, Disposition disposition, CancellationToken cancellationToken)
+    {
+        await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await SettleAsync(delivery, disposition, cancellationToken).ConfigureAwait(false);
     }
 
     // Marks the message, so that a failure of another message in the batch does not settle this one again.
