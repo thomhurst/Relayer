@@ -135,6 +135,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch) | The RabbitMQ circuit returns the messages that wait for a batch | Accepted |
 | [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) | The NATS circuit lets native fetches end before it returns messages | Accepted |
 | [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
+| [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) | The Service Bus circuit tests recovery of a batch consumer with one call | Accepted |
 
 ---
 
@@ -2767,7 +2768,7 @@ Implements `IBatchHandler<TMessage>` for Azure Service Bus queue and subscriptio
 - **Unreadable bodies.** A message with an AMQP Value or Sequence body fails alone. The core reads the native body before the batch runs, so one such message would otherwise fail its whole batch until the broker dead-letters every message in it.
 - **Stop.** Native receives stop first, then collection. Messages that no handler received are abandoned at once, while running batches finish. Leaving them to lock expiry would block them for up to the lock duration and also count as a delivery.
 - **Sessions.** Startup rejects batches on session consumers. A batch would need several open callbacks in one session, which gives up the session's order.
-- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+- **Circuit breaker.** It counts each message and returns the waiting ones ([D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call)).
 
 **Consequences.** A batch does not keep the order of the queue, as with any processor that has more than one concurrent call. Each message costs one task for its open callback, which the native client needs to know when handling ends. Single-message consumers get one null check for each message and no allocation.
 
@@ -2803,7 +2804,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
 
-**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka and Service Bus still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), NATS since [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) and Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber).
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka still rejects the combination, because it pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), NATS since [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages), Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) and Service Bus since [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call).
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
 
@@ -2872,3 +2873,21 @@ Extends [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-n
 **Consequences.** Opening the circuit returns at most the batch size times `Concurrency` messages. A batch that outlasts the break delays recovery. The client can lose an acknowledgement or a return when several callbacks finish during a stop ([googleapis/google-cloud-dotnet#16178](https://github.com/googleapis/google-cloud-dotnet/issues/16178)). That message is delivered again after the acknowledgement deadline. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
 
 **Alternative rejected.** Emptying the collector and keeping its workers for the next subscriber would gain nothing. A native subscriber cannot resume, and its successor has to wait for the running batches anyway.
+
+## D126. The Service Bus circuit tests recovery of a batch consumer with one call
+
+Extends the Service Bus consumer circuit to the batch handlers of [D119](#d119-service-bus-batch-handlers-hold-native-callbacks-open) (#2329). The batch pipeline counts messages and decides after the whole batch, as for SQS (D121).
+
+**Context.** The circuit stops `ServiceBusProcessor` and starts it again after the break. The native stop waits for every open callback, and a batch consumer has up to the batch size times `Concurrency` of them. Service Bus counts an abandoned message and an expired lock as one delivery attempt each. In Azure.Messaging.ServiceBus 7.21.0, `ServiceBusProcessor.UpdateConcurrency` changes the number of concurrent calls, also while the processor runs.
+
+**Decision.** Keep the native stop and restart. A pause ends the collector as a host stop does, and the restart creates a new one.
+
+- **Rejected and waiting messages are abandoned.** A single-message consumer leaves the messages that its circuit rejects locked until their locks expire, so that they do not come straight back. For a batch consumer, Relayer cancels the native receives first and abandons afterwards. The cost is the same one attempt, and other consumers can take the messages at once.
+- **Failed messages wait for the same moment.** A batch that opens the circuit abandons its failed messages only after the native receives are cancelled. The processor could otherwise receive them again and use another attempt. The wait also covers callbacks that fail outside the failure pipeline, because the processor abandons their messages itself.
+- **One native call tests recovery.** The restart sets the concurrency to one with `UpdateConcurrency`, and the collector ends a batch after one message. A failed test then uses one attempt of one message, instead of one attempt of every message that the processor could hold.
+- **Success resumes without a restart.** `UpdateConcurrency` restores the configured value on the running processor.
+- **Every failure counts**, also a permanent one, as for single messages on Service Bus. `MaxDeliveryCount` removes a message that fails every test.
+
+**Consequences.** Opening the circuit uses one attempt of each message that the consumer holds. The native stop does not take back a receive request that it has already sent, so a message can arrive at the stopped client and stay locked until its lock expires. A host stop has the same limit. Relayer does not change a native `PrefetchCount`, so prefetched messages can also lose their locks during a pause. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
+
+**Alternatives rejected.** Holding the other messages during a test with full concurrency would keep them ready for a success, but a failed test would use an attempt of each one. Closing the processor and creating a new one for each start would take back open receive requests, but the native client already supports restarting and changing the concurrency.

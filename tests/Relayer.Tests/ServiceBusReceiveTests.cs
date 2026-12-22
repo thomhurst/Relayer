@@ -812,6 +812,7 @@ public sealed class ServiceBusReceiveTests
         } = System.Threading.Channels.Channel.CreateUnbounded<string>();
         internal Task Drain = Task.CompletedTask;
         internal Func<Task>? StartWork;
+        internal Action? BeforeStop;
 
         internal Task Emit(ProcessMessageEventArgs args)
         {
@@ -832,6 +833,7 @@ public sealed class ServiceBusReceiveTests
 
         public override Task StopProcessingAsync(CancellationToken cancellationToken = default)
         {
+            BeforeStop?.Invoke();
             Stops++;
             Lifecycle.Writer.TryWrite("stop");
             return Drain;

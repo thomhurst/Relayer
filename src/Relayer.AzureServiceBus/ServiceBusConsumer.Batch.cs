@@ -31,11 +31,6 @@ internal sealed partial class ServiceBusConsumer
             throw invalid("batch handlers do not support sessions, because several open callbacks in one session would lose its order. Use IHandler<TMessage> without Batch.");
         }
 
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw invalid("remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
-        }
-
         var native = consumer.Options.ProcessorOptions;
         var required = (long)consumer.BatchSize * consumer.Concurrency;
 
@@ -56,8 +51,29 @@ internal sealed partial class ServiceBusConsumer
         // Stop native receives first. Otherwise the messages returned below could arrive here again.
         var stopping = _processor!.StopProcessingAsync(CancellationToken.None);
         batches.Stop();
+        batches.ReceivesStopped.TrySetResult();
         await stopping.ConfigureAwait(false);
         await batches.Completion.ConfigureAwait(false);
+    }
+
+    // Receives one message while the circuit tests recovery, so that a failed test uses one delivery attempt of one message.
+    private void SetProbing(bool probing)
+    {
+        _probing = probing;
+        _batches!.SetProbing(probing);
+        var calls = probing ? 1 : checked(Declaration.BatchSize * Declaration.Concurrency);
+
+        if (_processor!.MaxConcurrentCalls != calls)
+        {
+            _processor.UpdateConcurrency(calls);
+        }
+    }
+
+    // A message that returns while the processor still receives would come straight back and use another delivery attempt.
+    // The circuit always stops the processor soon after it leaves the closed state with a message to return.
+    private Task WaitForPauseAsync()
+    {
+        return _circuit is { State: not 0 } ? _batches!.ReceivesStopped.Task : Task.CompletedTask;
     }
 
     // Lives from one start to the next stop.
@@ -79,6 +95,18 @@ internal sealed partial class ServiceBusConsumer
         internal Task Completion
         {
             get;
+        }
+
+        // Completes when a stop has cancelled the native receives.
+        internal TaskCompletionSource ReceivesStopped
+        {
+            get;
+        } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // A single native callback can never fill a batch, so a probe must not wait for more messages.
+        internal void SetProbing(bool probing)
+        {
+            _collector.SingleDeliveries = probing;
         }
 
         internal Task ReceivedAsync(ProcessMessageEventArgs args)
@@ -144,6 +172,12 @@ internal sealed partial class ServiceBusConsumer
             }
 
             _owner.Deactivate(slot);
+
+            if (failure is not null)
+            {
+                // The native processor abandons the messages of failed callbacks.
+                await _owner.WaitForPauseAsync().ConfigureAwait(false);
+            }
 
             foreach (var delivery in deliveries.Span)
             {

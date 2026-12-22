@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
+using System.Threading.Channels;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
 using Microsoft.Extensions.DependencyInjection;
@@ -150,11 +153,141 @@ public class ServiceBusBatchHandlerEmulatorTests
         await fixture.AssertRemainingAsync(source: [], deadLetters: []);
     }
 
+    [Test]
+    public async Task Open_circuit_returns_every_message_for_one_attempt_each()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var fail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Control.Handle = async (_, token) =>
+        {
+            await fail.Task.WaitAsync(token);
+            throw new TimeoutException("dependency unavailable");
+        };
+        await fixture.StartAsync(static consumer =>
+        {
+            consumer.Concurrency(2).Batch(2, s_untilFull).Failures(FailureOptions.None);
+            consumer.Options.CircuitBreaker = new()
+            {
+                MinimumThroughput = 2
+            };
+        }, calls: 4, new ConsumerCircuitTests.Clock());
+        // One message waits for a batch, and one native callback has nothing to receive.
+        await fixture.SendAsync(1, 2, 3);
+        await fixture.NextAsync();
+        // A message that the processor never received would keep its first attempt.
+        await fixture.ProcessorReceivedAsync(3);
+        fail.SetResult();
+
+        // Another consumer can take every message long before a lock expires.
+        await using var receiver = fixture.CreateReceiver();
+        var attempts = new List<int>();
+
+        while (attempts.Count < 3)
+        {
+            var message = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(30), fixture.Token);
+            await Assert.That(message).IsNotNull();
+            attempts.Add(message!.DeliveryCount);
+            await receiver.CompleteMessageAsync(message, fixture.Token);
+        }
+
+        await fixture.StopAsync();
+        await Assert.That(attempts).IsEquivalentTo(new[] { 2, 2, 2 });
+        await fixture.AssertRemainingAsync(source: [], deadLetters: []);
+    }
+
+    [Test]
+    public async Task One_message_tests_recovery_and_success_resumes_full_batches()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var clock = new ConsumerCircuitTests.Clock();
+        var attempts = new ConcurrentDictionary<int, int>();
+        var healthy = false;
+        fixture.Control.Handle = (batch, _) =>
+        {
+            foreach (var item in batch)
+            {
+                attempts[item.Message.Value] = item.Context.ServiceBus().Message.DeliveryCount;
+            }
+
+            return Volatile.Read(ref healthy) ? default : throw new TimeoutException("dependency unavailable");
+        };
+        await fixture.SendAsync(1, 2, 3);
+        var states = await fixture.StartAsync(static consumer =>
+        {
+            consumer.Batch(3, s_untilFull).Failures(FailureOptions.None);
+            consumer.Options.CircuitBreaker = new()
+            {
+                MinimumThroughput = 3
+            };
+        }, calls: 3, clock);
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(0);
+        await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(3);
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(1);
+
+        clock.Recovery.Fire();
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(2);
+        await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(1);
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(1);
+
+        Volatile.Write(ref healthy, true);
+        clock.Recovery.Fire();
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(2);
+        await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(1);
+        await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(0);
+
+        // A message can still arrive alone just before the consumer resumes, so allow for more than one batch.
+        await fixture.SendAsync(4, 5, 6, 7, 8, 9);
+
+        while ((await fixture.NextAsync()).Length != 3)
+        {
+        }
+
+        await fixture.StopAsync();
+        // Opening the circuit used one attempt of each message, and the failed test used one attempt of one message.
+        await Assert.That(new[] { 1, 2, 3 }.Select(value => attempts[value])).IsEquivalentTo(new[] { 2, 2, 3 });
+        await Assert.That(await fixture.PeekAsync(SubQueue.DeadLetter)).IsEmpty();
+    }
+
+    [Test]
+    public async Task Stop_during_the_pause_keeps_the_failed_messages_and_completes_the_others()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Control.Handle = static (batch, _) =>
+        {
+            foreach (var item in batch)
+            {
+                if (item.Message.Value != 2)
+                {
+                    item.Fail(new TimeoutException("dependency unavailable"));
+                }
+            }
+
+            return default;
+        };
+        await fixture.SendAsync(1, 2, 3);
+        var states = await fixture.StartAsync(static consumer =>
+        {
+            consumer.Batch(3, s_untilFull).Failures(FailureOptions.None);
+            consumer.Options.CircuitBreaker = new()
+            {
+                MinimumThroughput = 3
+            };
+        }, calls: 3, new ConsumerCircuitTests.Clock());
+
+        while (await states.ReadAsync(fixture.Token) != 1)
+        {
+        }
+
+        await fixture.StopAsync();
+        await fixture.AssertRemainingAsync(source: [1, 3], deadLetters: []);
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromMinutes(5));
+        private readonly MeterListener _listener = new();
         private readonly ServiceBusAdministrationClient _administration;
-        private readonly ServiceBusClient _client;
+        private readonly ObservedClient _client;
         private readonly string _name;
         private readonly bool _subscription;
         private ServiceProvider? _provider;
@@ -200,10 +333,17 @@ public class ServiceBusBatchHandlerEmulatorTests
             return fixture;
         }
 
-        internal async Task StartAsync(Action<ConsumerBuilder<ServiceBusConsumerOptions>> configure, int calls)
+        // Returns the recorded states of the circuit breaker.
+        internal async Task<ChannelReader<int>> StartAsync(Action<ConsumerBuilder<ServiceBusConsumerOptions>> configure, int calls, TimeProvider? time = null)
         {
             var services = new ServiceCollection();
             services.AddSingleton(Control);
+
+            if (time is not null)
+            {
+                services.AddSingleton(time);
+            }
+
             services.AddRelayer(builder =>
             {
                 builder.Infrastructure().MessageTypes.Add<ServiceBusBatchPayload>("servicebus.batch");
@@ -222,12 +362,33 @@ public class ServiceBusBatchHandlerEmulatorTests
                 });
             });
             _provider = services.BuildServiceProvider();
+            var metric = _provider.GetRequiredService<RelayerInstrumentation>().CircuitState;
+            var states = Channel.CreateUnbounded<int>();
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument, metric))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            _listener.SetMeasurementEventCallback<int>((_, state, _, _) => states.Writer.TryWrite(state));
+            _listener.Start();
             await ServiceBusReceiveTests.Start(_provider, Token);
+            return states.Reader;
         }
 
         internal Task StopAsync()
         {
             return ServiceBusReceiveTests.Stop(_provider!, Token);
+        }
+
+        // Waits until the processor has passed this many more messages to the consumer.
+        internal async Task ProcessorReceivedAsync(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                await _client.Received.WaitAsync(Token);
+            }
         }
 
         internal Task<int[]> NextAsync()
@@ -259,7 +420,7 @@ public class ServiceBusBatchHandlerEmulatorTests
             await Assert.That(await PeekAsync(SubQueue.DeadLetter)).IsEquivalentTo(deadLetters);
         }
 
-        private async Task<int[]> PeekAsync(SubQueue queue)
+        internal async Task<int[]> PeekAsync(SubQueue queue)
         {
             await using var receiver = CreateReceiver(queue);
             var messages = await receiver.PeekMessagesAsync(10, cancellationToken: Token);
@@ -275,7 +436,32 @@ public class ServiceBusBatchHandlerEmulatorTests
 
             await _client.DisposeAsync();
             await (_subscription ? _administration.DeleteTopicAsync(_name) : _administration.DeleteQueueAsync(_name));
+            _listener.Dispose();
             _timeout.Dispose();
+        }
+    }
+
+    // Reports each message of a queue processor after the consumer has accepted it.
+    private sealed class ObservedClient(string connectionString) : ServiceBusClient(connectionString)
+    {
+        internal SemaphoreSlim Received
+        {
+            get;
+        } = new(0);
+
+        public override ServiceBusProcessor CreateProcessor(string queueName, ServiceBusProcessorOptions options)
+        {
+            return new ObservedProcessor(this, queueName, options);
+        }
+    }
+
+    private sealed class ObservedProcessor(ObservedClient client, string queueName, ServiceBusProcessorOptions options) : ServiceBusProcessor(client, queueName, options)
+    {
+        protected override Task OnProcessMessageAsync(ProcessMessageEventArgs args)
+        {
+            var handling = base.OnProcessMessageAsync(args);
+            client.Received.Release();
+            return handling;
         }
     }
 }

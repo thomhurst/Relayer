@@ -30,6 +30,8 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     private Task? _controlTask;
     private Exception? _controlFailure;
     private ConsumerCircuit? _circuit;
+    // Only for batch handlers. Used by the start, then by the control task.
+    private bool _probing;
     private EndpointTelemetry? _telemetry;
     private int _running;
     private int _disposed;
@@ -140,8 +142,14 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         }
     }
 
-    internal void ConfigureCircuit(ConsumerCircuitOptions options, ConsumePipeline pipeline, EndpointTelemetry telemetry)
+    internal void ConfigureCircuit(ConsumerCircuitOptions options, ConsumePipeline pipeline, EndpointTelemetry telemetry,
+        ServiceBusSettlement settlement)
     {
+        if (_receiveBatch is not null)
+        {
+            settlement.BeforeAbandon = WaitForPauseAsync;
+        }
+
         _telemetry = telemetry;
         _circuit = new ConsumerCircuit(options.FailureRatio, options.MinimumThroughput, options.SamplingDuration,
             options.BreakDuration, _time, SignalProbe);
@@ -217,6 +225,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         if (_receiveBatch is not null)
         {
             _batches = new(this);
+
+            if (_circuit is { } circuit)
+            {
+                SetProbing(circuit.State == 2);
+            }
         }
 
         return _processor is { } processor
@@ -258,6 +271,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
                     await StartNativeAsync(_abort.Token).ConfigureAwait(false);
                     started = true;
                 }
+
+                if (_probing && started && _circuit?.State == 0)
+                {
+                    SetProbing(false);
+                }
             }
         }
         catch (OperationCanceledException) when (_abort.IsCancellationRequested && Volatile.Read(ref _running) == 0)
@@ -265,6 +283,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         }
         catch (Exception error)
         {
+            _batches?.Stop();
             Volatile.Write(ref _controlFailure, error);
             Volatile.Write(ref _running, 0);
 
