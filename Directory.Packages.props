@@ -23,6 +23,9 @@
     <!-- Transitive only (Microsoft.Data.SqlClient, Aspire hosting); pinned to the release patched for
          GHSA-jhxf-6qff-p2jg. Remove once those packages depend on a patched version. -->
     <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
+    <!-- Transitive only (Aspire.Hosting, KubernetesClient); pinned to the release patched for
+         GHSA-r5w3-c3gf-w53h. Remove once those packages depend on a patched version. -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup Label="Build">
