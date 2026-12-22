@@ -328,16 +328,24 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
 
     protected override bool CheckCancellationBeforeRetry => false;
 
-    protected override object? EnterGroup(OutboxDispatchBatch batch, int offset, ITransport transport, out bool admitted)
+    // Background local rows share one claim statement, so size the group to the slots that can run it.
+    protected override int GroupLimit(OutboxDispatchBatch batch, int offset, ITransport transport, int limit, int batchSize, bool background)
+    {
+        return background && PostgreSqlLocalTransport.Find(transport)?.GetReceiver(batch.Rows[offset].Destination) is { ConcurrentDirectDispatch: true } receiver
+            ? Math.Clamp(receiver.AvailableSlots, 1, batchSize)
+            : limit;
+    }
+
+    protected override object? EnterGroup(OutboxDispatchBatch batch, int offset, int count, ITransport transport, out int admitted)
     {
         if (PostgreSqlLocalTransport.Find(transport) is not { } local)
         {
-            admitted = true;
+            admitted = count;
             return null;
         }
 
-        var receiver = local.TryEnter(batch.Rows[offset].Destination);
-        admitted = receiver is not null;
+        var receiver = local.GetReceiver(batch.Rows[offset].Destination);
+        admitted = receiver?.TryEnter(count) ?? 0;
         return receiver;
     }
 
@@ -365,7 +373,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
             receiver.CapacityReleased += _requestDeferredDispatch ??= RequestDeferredDispatch;
         }
 
-        // Local endpoints have MaxBatchSize = 1. Transfer the row before the original batch returns to the pool.
+        // The group loop rejects one row at a time. Transfer the row before the original batch returns to the pool.
         var parked = RentBatch();
         parked.TakeRow(batch, offset);
         waiting.Enqueue(parked);
@@ -444,24 +452,27 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
         return local.ConsumeAsync(_messages[0], _claims[0], batch.Rows[offset].Attempts + 1, _store.DispatchTransaction, cancellationToken);
     }
 
-    protected override bool TryDispatchLocalInBackground(OutboxDispatchBatch batch, int offset, ITransport transport,
+    protected override bool RunsLocalInBackground(object admission)
+    {
+        return ((PostgreSqlLocalTransport.Receiver)admission).ConcurrentDirectDispatch;
+    }
+
+    protected override void StartLocal(OutboxDispatchBatch batch, ref int offset, int index, ITransport transport,
         object admission, CancellationToken cancellationToken)
     {
-        var receiver = (PostgreSqlLocalTransport.Receiver)admission;
-
-        if (!receiver.ConcurrentDirectDispatch)
-        {
-            return false;
-        }
-
         var local = PostgreSqlLocalTransport.Find(transport)!;
         ValidateLocal(local);
         _localDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = _localAttempts ??= new(2, () => new LocalAttempt(this));
         var attempt = attempts.Rent();
+        // Claims keep row order, so the rows skipped here are the ones claimed elsewhere.
+        while (batch.Rows[offset].Id != _claims[index].MessageId)
+        {
+            offset++;
+        }
+
         Interlocked.Increment(ref _localInFlight);
-        attempt.Start(batch, offset, local, receiver, _messages[0], _claims[0], cancellationToken);
-        return true;
+        attempt.Start(batch, offset++, local, (PostgreSqlLocalTransport.Receiver)admission, _messages[index], _claims[index], cancellationToken);
     }
 
     protected override Task DrainLocalDispatchAsync()
@@ -591,9 +602,9 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
         }
     }
 
-    protected override void ExitGroup(object? admission)
+    protected override void ExitGroup(object admission, int slots)
     {
-        ((PostgreSqlLocalTransport.Receiver?)admission)?.Exit();
+        ((PostgreSqlLocalTransport.Receiver)admission).Exit(slots);
     }
 
     // Recovery dispatches these rows only after its pass commits: their claim must commit before the handler runs.

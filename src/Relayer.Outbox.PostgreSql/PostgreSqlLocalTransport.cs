@@ -113,26 +113,33 @@ internal sealed class PostgreSqlLocalTransport : ITransport, ITransportSendTraci
 
         internal bool TryEnter()
         {
+            return TryEnter(1) == 1;
+        }
+
+        // Takes up to the requested number of free slots and returns how many it took.
+        internal int TryEnter(int requested)
+        {
             var active = Volatile.Read(ref _active);
 
             while (active < maximum)
             {
-                var observed = Interlocked.CompareExchange(ref _active, active + 1, active);
+                var taken = Math.Min(requested, maximum - active);
+                var observed = Interlocked.CompareExchange(ref _active, active + taken, active);
 
                 if (observed == active)
                 {
-                    return true;
+                    return taken;
                 }
 
                 active = observed;
             }
 
-            return false;
+            return 0;
         }
 
-        internal void Exit()
+        internal void Exit(int slots = 1)
         {
-            Interlocked.Decrement(ref _active);
+            Interlocked.Add(ref _active, -slots);
             Volatile.Read(ref CapacityReleased)?.Invoke();
         }
     }
