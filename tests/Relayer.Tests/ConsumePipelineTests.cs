@@ -432,6 +432,30 @@ public class ConsumePipelineTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Failing_classifier_gives_the_failure_delegate_the_original_error_and_default_action(bool undefined)
+    {
+        await using var provider = Provider();
+        var error = new InvalidOperationException("handler failure");
+        provider.GetRequiredService<Control>().Invoke = _ => ValueTask.FromException(error);
+        var observed = new List<(Exception Error, FailureAction Action)>();
+        var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<MessageTypeRegistry>(), new Serializer(),
+            (_, failure, action) =>
+            {
+                observed.Add((failure, action));
+                return default;
+            }, new FailureClassifierTests.Faulty(undefined))
+            .Handler(Descriptor(provider)).Build();
+        using var context = pipeline.RentContext(Message());
+
+        await pipeline.ProcessAsync(context);
+
+        await Assert.That(observed).IsEquivalentTo([((Exception)error, FailureAction.Retry)]);
+    }
+
+    [Test]
     public async Task Scope_disposal_failure_propagates_and_does_not_report_successful_failure_handling()
     {
         await using var provider = Provider();

@@ -130,6 +130,26 @@ public class FailureClassifierTests
         await Assert.That(allocated).IsEqualTo(0);
     }
 
+    // A classifier with an error of its own: it throws, or returns an undefined action.
+    internal sealed class Faulty(bool undefined) : IFailureClassifier
+    {
+        internal string Message => undefined ? "IFailureClassifier returned an undefined FailureAction." : "classifier failed";
+
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            return undefined ? (FailureAction)42 : throw new FormatException(Message);
+        }
+    }
+
+    internal sealed class Cancelling(CancellationTokenSource cancellation) : IFailureClassifier
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        }
+    }
+
     private sealed class Fallback : IFailureClassifier
     {
         internal Exception? Error

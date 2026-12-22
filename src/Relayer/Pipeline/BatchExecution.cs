@@ -14,7 +14,6 @@ internal sealed class BatchExecution
     private readonly MessageType _identity;
     private readonly FrozenSet<MessageType>? _additionalIdentities;
     private readonly ConsumeFailureDelegate _failure;
-    private readonly IFailureClassifier _classifier;
     private readonly FailurePipeline? _failures;
     private readonly ActivitySource? _source;
     private readonly ConsumeTracing? _tracing;
@@ -31,7 +30,7 @@ internal sealed class BatchExecution
     }
 
     internal BatchExecution(IServiceScopeFactory scopes, BatchDispatcher dispatch, MessageType identity,
-        IConsumerDefinition consumer, ConsumeFailureDelegate failure, IFailureClassifier classifier,
+        IConsumerDefinition consumer, ConsumeFailureDelegate failure,
         FailurePipeline? failures, ActivitySource? source, ConsumeTracing? tracing, FrozenSet<MessageType>? additionalIdentities,
         Action<MessageContext>? settledConcurrently = null, IConsumeBatchTransaction? transaction = null)
     {
@@ -41,7 +40,6 @@ internal sealed class BatchExecution
         _identity = identity;
         _additionalIdentities = additionalIdentities;
         _failure = failure;
-        _classifier = classifier;
         _failures = failures;
         _source = source;
         _tracing = tracing;
@@ -160,7 +158,7 @@ internal sealed class BatchExecution
                     unrecovered = true;
                     owner.LogFailure(context, error);
                     loggedFailure = error;
-                    await HandleFailureAsync(owner, state, context, error).ConfigureAwait(false);
+                    await HandleFailureAsync(owner, state, context, error, cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -325,7 +323,7 @@ internal sealed class BatchExecution
                     owner.LogFailure(context, error);
                     loggedFailure = error;
 
-                    var action = _classifier.Classify(error, context);
+                    var action = owner.Classify(context, error, cancellationToken);
 
                     if (_failures is not null)
                     {
@@ -576,9 +574,10 @@ internal sealed class BatchExecution
         }
     }
 
-    private async ValueTask HandleFailureAsync(ConsumePipeline owner, State state, DefaultMessageContext context, Exception error)
+    private async ValueTask HandleFailureAsync(ConsumePipeline owner, State state, DefaultMessageContext context, Exception error,
+        CancellationToken cancellationToken)
     {
-        var action = _classifier.Classify(error, context);
+        var action = owner.Classify(context, error, cancellationToken);
 
         if (_failures is null)
         {

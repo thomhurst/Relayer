@@ -266,6 +266,8 @@ To change a decision, add a new entry that supersedes it rather than editing his
 
 **Consequences.** Relayer maintains its own small retry implementation. Users can still use Polly *inside* handlers.
 
+**Amended 2026-12 (#2403): a failing classifier does not decide the outcome.** When a consumer's `IFailureClassifier` throws or returns an undefined `FailureAction`, Relayer logs that error and `DefaultFailureClassifier` decides on the handler's original error. The configured retries, redelivery and dead-lettering apply as if no custom rule matched. Before, the classifier's error replaced the handler's error, so the message got no decision and a Kafka consumer stopped. Cancellation of the delivery still propagates. `Classify` itself may still throw: the consumer handles the error, not the classifier that `FailureClassifierBuilder` builds.
+
 ## D11. Handlers may settle manually
 
 **Decision.**

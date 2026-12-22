@@ -260,11 +260,6 @@ public sealed partial class ConsumePipeline
                                 goto case Stage.PolicyRetry;
                             }
 
-                            if (!Enum.IsDefined(_action))
-                            {
-                                throw new InvalidOperationException("IFailureClassifier returned an undefined FailureAction.");
-                            }
-
                             if (_owner.Circuit is { } failedCircuit && _owner.CircuitCounts(_action))
                             {
                                 _outcomeRecorded = true;
@@ -435,7 +430,7 @@ public sealed partial class ConsumePipeline
                             _context.Settlement.Clear();
                             _failure = _attemptFailure = error;
                             _owner.LogFailure(_context, error);
-                            _action = _owner._classifier.Classify(error, _context);
+                            _action = _owner.Classify(_context, error);
                             _action = _owner._failures!.RecordFailure(_context, error, _action);
                         }
                         catch (Exception policyError)
@@ -463,7 +458,7 @@ public sealed partial class ConsumePipeline
                             _context.Settlement.Clear();
                             _failure = error;
                             _owner.LogFailure(_context, error);
-                            _pending = _owner._failure(_context, error, _owner._classifier.Classify(error, _context))
+                            _pending = _owner._failure(_context, error, _owner.Classify(_context, error))
                                 .ConfigureAwait(false).GetAwaiter();
                             continue;
                         }

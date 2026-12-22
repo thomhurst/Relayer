@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Relayer.InMemory;
 using Relayer.Pipeline;
 using Relayer.Transports;
@@ -452,6 +453,81 @@ public class FailurePipelineTests
         await Assert.That(result.Kind).IsEqualTo(DispositionKind.Complete);
         await Assert.That(transport.Sends.Count).IsEqualTo(0);
         await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(false, 0)]
+    [Arguments(false, 2)]
+    [Arguments(true, 0)]
+    [Arguments(true, 2)]
+    public async Task Failing_classifier_is_logged_and_the_default_policy_handles_the_original_error(bool undefined, int retries)
+    {
+        var logger = new TelemetryTests.Logger();
+        using var provider = Provider(new Transport(), services => services.AddSingleton<ILoggerFactory>(new TelemetryTests.LoggerFactory(logger)));
+        provider.GetRequiredService<Control>().Invoke = Throw;
+        var classifier = new FailureClassifierTests.Faulty(undefined);
+        var result = await Pipeline(provider, new()
+        {
+            RetryDelays = new TimeSpan[retries]
+        }, classifier: classifier, recordMetrics: true).ProcessAsync(new());
+
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(retries + 1);
+        await Assert.That(result.Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(result.DeadLetter.Description).Contains("failed attempt");
+        var history = result.DeadLetter.Headers.ToArray().Single(header => header.Key == FailureHeaders.History).Value.ToString();
+        await Assert.That(history).Contains("failed attempt");
+        await Assert.That(history).DoesNotContain(classifier.Message);
+        // Every attempt logs the handler's error and one classification error.
+        await Assert.That(logger.Entries.Select(static entry => (entry.Id.Id, entry.Exception!.Message)))
+            .IsEquivalentTo(Enumerable.Range(0, retries + 1).SelectMany(_ => new[] { (1, "failed attempt"), (3, classifier.Message) }));
+        await Assert.That(logger.Entries.All(static entry => Equals(entry.Scope["MessageId"], "original"))).IsTrue();
+    }
+
+    [Test]
+    public async Task Failing_classifier_keeps_redelivery_and_permanent_contract_defaults()
+    {
+        var transport = new Transport
+        {
+            Capabilities = new()
+            {
+                DeadLetter = true,
+                MaxRedeliveryDelay = TimeSpan.FromMinutes(1)
+            }
+        };
+        using var provider = Provider(transport);
+        var control = provider.GetRequiredService<Control>();
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = new TimeSpan[2],
+            RedeliveryDelays = [TimeSpan.FromSeconds(5)],
+            Jitter = 0
+        }, classifier: new FailureClassifierTests.Faulty(undefined: false));
+        control.Invoke = Throw;
+        var transient = await pipeline.ProcessAsync(new());
+        await Assert.That(transient.Kind).IsEqualTo(DispositionKind.Redeliver);
+        await Assert.That(transient.Delay).IsEqualTo(TimeSpan.FromSeconds(5));
+        control.Calls = 0;
+        control.Invoke = static _ => throw new MessageEnvelopeException("permanent");
+        await Assert.That((await pipeline.ProcessAsync(new())).Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(control.Calls).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(2)]
+    public async Task Cancellation_while_classifying_propagates_without_a_decision(int retries)
+    {
+        var logger = new TelemetryTests.Logger();
+        using var provider = Provider(new Transport(), services => services.AddSingleton<ILoggerFactory>(new TelemetryTests.LoggerFactory(logger)));
+        provider.GetRequiredService<Control>().Invoke = Throw;
+        using var cancellation = new CancellationTokenSource();
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = new TimeSpan[retries]
+        }, classifier: new FailureClassifierTests.Cancelling(cancellation), recordMetrics: true);
+        await Assert.That(async () => await pipeline.ProcessAsync(new(), cancellation.Token)).Throws<OperationCanceledException>();
+        await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(1);
+        await Assert.That(logger.Entries.Select(static entry => entry.Id.Id)).IsEquivalentTo([1]);
     }
 
     [Test]

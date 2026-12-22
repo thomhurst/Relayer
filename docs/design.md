@@ -379,7 +379,7 @@ exception
       .Build();
   ```
 
-  Rules match the declared exception type and its derived types, in registration order, and the first match wins. Unmatched failures use the default classifier. Classification only decides: it never retries, sends or settles.
+  Rules match the declared exception type and its derived types, in registration order, and the first match wins. Unmatched failures use the default classifier, which also decides when the classifier itself throws or returns an undefined action (D10). Classification only decides: it never retries, sends or settles.
 
 - **Policy** is declared with `consumer.Failures(policy)` on the core builder, the same way on every transport (D74). The default is three in-process retries at 100 ms, 500 ms and 1 s, with no durable redelivery (D69). Each delay entry permits one further attempt, jitter only shortens a delay so capability limits stay valid, and empty lists mean immediate dead-lettering. Permanent failures always skip retries.
 - **Retry timers** follow the [failure-handling guide](../website/docs/guides/failure-handling.md#retries-redelivery-and-dead-letters). The 1 ms system timer minimum applies after jitter to positive in-process backoffs. Durable redelivery keeps the jittered duration for capability-based scheduling.

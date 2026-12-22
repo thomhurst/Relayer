@@ -26,6 +26,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../Shared/BoundedTransportPoolAssertions.cs" Link="Fixtures/BoundedTransportPoolAssertions.cs" />
+    <Compile Include="../Shared/LogCapture.cs" Link="Fixtures/LogCapture.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../samples/KafkaRawJson/KafkaRawJson.csproj" ReferenceOutputAssembly="false" />
