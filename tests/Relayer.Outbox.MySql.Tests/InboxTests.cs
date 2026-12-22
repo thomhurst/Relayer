@@ -100,13 +100,13 @@ public class InboxTests : InboxContractTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task Swallowed_deadlock_fails_a_delivery_that_sends_messages(bool inbox)
+    [MatrixDataSource]
+    public async Task Swallowed_deadlock_fails_the_delivery([Matrix(false, true)] bool inbox, [Matrix(false, true)] bool send)
     {
         await using var database = new Database();
         await database.Start();
         await using var consumer = new Consumer(database, "orders", inbox);
+        consumer.Control.Send = send;
         consumer.AfterSave = context => new(Deadlock.EndTransactionAsync(database.Fixture.Source, async sql =>
         {
             var transaction = context.Services.GetRequiredService<MySqlOutbox>().CurrentTransaction!;
@@ -120,7 +120,23 @@ public class InboxTests : InboxContractTests
         await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(0, 0, 0));
         consumer.AfterSave = null;
         await consumer.DeliverAsync(id);
-        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, inbox ? 1 : 0, 1));
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, inbox ? 1 : 0, send ? 1 : 0));
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Delivery_checks_its_transaction_once_and_a_duplicate_does_not(bool send)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var consumer = new Consumer(database, "orders");
+        consumer.Control.Send = send;
+        var id = Guid.CreateVersion7();
+        await consumer.DeliverAsync(id);
+        await consumer.DeliverAsync(id);
+        await Assert.That(await Deadlock.CountChecksAsync(database.Fixture.Source)).IsEqualTo(1);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, send ? 1 : 0));
     }
 
     [Test]
@@ -410,6 +426,7 @@ public class InboxTests : InboxContractTests
     public sealed class Control
     {
         public int Invocations;
+        public bool Send = true;
         public MessageContext? Context;
         public Func<MessageContext, ValueTask>? AfterSave;
         public Action<MessageContext>? OnDispose;
@@ -437,7 +454,11 @@ public class InboxTests : InboxContractTests
             command.Transaction = transaction;
             command.CommandText = "INSERT INTO orders VALUES ()";
             await command.ExecuteNonQueryAsync(cancellationToken);
-            await sender.SendAsync(new Probe(1), cancellationToken);
+
+            if (control.Send)
+            {
+                await sender.SendAsync(new Probe(1), cancellationToken);
+            }
 
             if (control.AfterSave is { } after)
             {

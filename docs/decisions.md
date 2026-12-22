@@ -119,7 +119,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D107](#d107-the-pubsub-circuit-stops-the-subscriber-and-probes-with-a-new-one) | The Pub/Sub circuit stops the subscriber and probes with a new one | Accepted |
 | [D108](#d108-mysql-ef-core-accepts-any-provider-that-uses-mysqlconnector) | MySQL EF Core accepts any provider that uses MySqlConnector | Accepted |
 | [D109](#d109-mysql-ef-core-consumers-reuse-the-shared-consumer-transaction) | MySQL EF Core consumers reuse the shared consumer transaction | Accepted |
-| [D110](#d110-mysql-outbox-writes-require-a-live-transaction) | MySQL outbox writes require a live transaction | Accepted |
+| [D110](#d110-mysql-consumers-and-outbox-writes-require-a-live-transaction) | MySQL consumers and outbox writes require a live transaction | Accepted |
 | [D111](#d111-mysql-sagas-use-an-integer-version-that-the-save-increases) | MySQL sagas use an integer version that the save increases | Accepted |
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
@@ -2613,7 +2613,7 @@ Extends [D103](#d103-sql-server-ef-core-consumers-reuse-the-shared-consumer-tran
 
 **Consequences.** The schema does not change. When a delivery rolls back while a duplicate waits, InnoDB gives the duplicate a gap lock, at Read Committed as well as at Repeatable Read. Inserts of neighbouring inbox rows then wait until that duplicate's handler ends, and several waiting duplicates can deadlock. The ADO.NET consumer has the same behavior. Deliveries of different messages do not wait for each other otherwise.
 
-## D110. MySQL outbox writes require a live transaction
+## D110. MySQL consumers and outbox writes require a live transaction
 
 Applies the rule of [D106](#d106-postgresql-consumers-reuse-the-adonet-outbox-transaction-and-reject-discarded-commits) to MySQL (#2253).
 
@@ -2623,11 +2623,13 @@ MySqlConnector 3.0.0 has no public transaction state. It discards the server's i
 
 **Decision.** The outbox insert batch starts with `SAVEPOINT relayer_commit; RELEASE SAVEPOINT relayer_commit`. Outside a transaction MySQL ignores `SAVEPOINT` and rejects `RELEASE` with error 1305. The server then skips the rest of the batch, and Relayer reports that the unit must be retried. The ADO.NET and EF Core packages share this batch, so the check covers both consumers and transactions that the application begins.
 
-**Cost.** No additional round trip. Each transaction that stores messages sends two short statements in the existing batch, and each scope that sends allocates one command object. Transactions without messages are unchanged.
+A consumer whose handler sent no messages through the outbox sends the same two statements in one command of their own before the commit. The maintainer accepted this round trip in #2253, so that deliveries are correct by default, as on PostgreSQL. It applies to single messages, batches and sagas. A duplicate that skips the handler is not checked.
 
-**Alternatives rejected.** A savepoint at the start of the transaction needs its own round trip when the inbox is off. Tracking failed commands misses errors raised while reading results, and commands that do not pass through Relayer.
+**Cost.** A transaction that stores messages needs no additional round trip. It sends two short statements in the existing batch, and each scope that sends allocates one command object. A consumer transaction without messages needs one more round trip per message, or per batch on a batch consumer. In a local measurement against MySQL 8.4 it took a median of 0.35 ms, and network latency adds to that. Its commands are pooled.
 
-**Consequences.** A unit that stores no messages still has the defect, except after a failed `SaveChanges` on a context with the outbox. The same check there needs one more round trip per transaction, which is a performance trade-off for the maintainer; #2253 tracks it. The check cannot detect a deadlock in a session with `autocommit=0`, because MySQL then starts a new transaction implicitly.
+**Alternatives rejected.** An option for the consumer check would go unnoticed until work is lost. MySqlConnector's `SaveAsync` and `ReleaseAsync` need one round trip each. A savepoint at the start of the transaction needs its own round trip when the inbox is off. Tracking failed commands misses errors raised while reading results, and commands that do not pass through Relayer.
+
+**Consequences.** A handler that commits implicitly, for example with DDL, now fails its delivery also when it sends no messages. A transaction that the application begins itself and commits without messages still has the defect, except after a failed `SaveChanges` on a context with the outbox. The check cannot detect a deadlock in a session with `autocommit=0`, because MySQL then starts a new transaction implicitly.
 
 ## D111. MySQL sagas use an integer version that the save increases
 
@@ -2643,7 +2645,7 @@ Extends [D104](#d104-saga-persistence-has-one-package-per-ef-core-provider) to M
 
 **Alternatives rejected.** A `BEFORE UPDATE` trigger generates a version, but every application must deploy it, and MySQL cannot return the new value from the `UPDATE`. A `SaveChanges` interceptor also covers updates outside sagas, but changes how the application's context saves. A locking read (`FOR UPDATE`) needs the application to write it in each query and makes messages wait for complete handlers.
 
-**Consequences.** An update outside a saga, such as a manual SQL correction, must increase the version itself. Otherwise a concurrent saga does not detect it. D43's transaction, retry and retention rules apply unchanged. PostgreSQL and SQL Server sagas issue the same statements as before, at the cost of one type check per saved transition. A transition that catches a deadlock has the defect that D110 describes.
+**Consequences.** An update outside a saga, such as a manual SQL correction, must increase the version itself. Otherwise a concurrent saga does not detect it. D43's transaction, retry and retention rules apply unchanged. PostgreSQL and SQL Server sagas issue the same statements as before, at the cost of one type check per saved transition. A transition that catches a deadlock fails its delivery, as D110 describes.
 
 ## D112. RabbitMQ dead-letter management holds one unacknowledged batch
 
@@ -3022,7 +3024,7 @@ Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-
 
 A column for the attempt would need a schema change. Reading the existing rows before the insert would take gap locks at the default isolation level, and could miss a row that another transaction commits in between.
 
-**Consequences.** A deadlock after a rollback is still possible. It goes to the failure policy, as D58 decides for every native error. A handler that catches a deadlock and sends no messages has the defect that D110 describes, for its whole batch; #2253 tracks it.
+**Consequences.** A deadlock after a rollback is still possible. It goes to the failure policy, as D58 decides for every native error. When a handler catches a deadlock and returns, its whole batch fails, as D110 describes.
 
 ## D132. The EF Core consumer transaction surrounds batches on PostgreSQL without its own retries
 
@@ -3055,4 +3057,4 @@ Extends [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postg
 
 **Alternatives rejected.** Recording the batch through `DbSet.AddRange` and `SaveChanges` would fail the whole batch on one duplicate, and would put inbox entities into the application's model and change tracker.
 
-**Consequences.** The limit of #2253 applies to a whole MySQL batch: when the handler catches a deadlock and sends nothing, all messages of the batch complete without their work. The ADO.NET boundary has the same limit.
+**Consequences.** The check of D110 covers a whole MySQL batch: when the handler catches a deadlock and returns, all messages of the batch follow the failure policy. The ADO.NET boundary does the same.

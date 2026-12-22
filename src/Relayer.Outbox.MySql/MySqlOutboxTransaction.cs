@@ -35,9 +35,10 @@ internal sealed class MySqlOutboxTransaction : DbTransaction
         }
     }
 
-    internal Task CommitConsumerAsync(CancellationToken cancellationToken)
+    /// <summary>Commits for the consumer. Pass a check when a handler ran, because it can swallow a deadlock.</summary>
+    internal Task CommitConsumerAsync(MySqlTransactionCheck? check, CancellationToken cancellationToken)
     {
-        return CommitCoreAsync(cancellationToken);
+        return CommitCoreAsync(check, cancellationToken);
     }
 
     internal bool IsActive
@@ -105,10 +106,10 @@ internal sealed class MySqlOutboxTransaction : DbTransaction
     public override Task CommitAsync(CancellationToken cancellationToken = default)
     {
         EnsureCallerOwnership();
-        return CommitCoreAsync(cancellationToken);
+        return CommitCoreAsync(null, cancellationToken);
     }
 
-    private async Task CommitCoreAsync(CancellationToken cancellationToken)
+    private async Task CommitCoreAsync(MySqlTransactionCheck? check, CancellationToken cancellationToken)
     {
         EnsureActive();
         _lifecycle.BeginCompletion();
@@ -120,6 +121,11 @@ internal sealed class MySqlOutboxTransaction : DbTransaction
             if (_owner.Prepare(_native) is { } batch)
             {
                 await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (check is not null)
+            {
+                // The batch above already fails when MySQL has ended the transaction.
+                await check.ExecuteAsync(_native, cancellationToken).ConfigureAwait(false);
             }
 
             var observation = _owner.ObserveCommit();

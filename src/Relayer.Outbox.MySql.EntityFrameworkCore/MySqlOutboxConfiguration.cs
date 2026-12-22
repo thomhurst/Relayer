@@ -85,6 +85,7 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
         internal readonly string Table;
         internal readonly string Insert;
         internal readonly MySqlInbox Inbox;
+        internal readonly MySqlTransactionCheck TransactionCheck = new();
 
         internal Sql(string prefix)
         {
@@ -197,6 +198,12 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
     {
         ValidateTransaction(transaction);
         return _sql.Inbox.InsertBatchAsync((MySqlInboxBatch)batch, (MySqlTransaction)transaction, cancellationToken);
+    }
+
+    internal override ValueTask PrepareConsumerCommitAsync(DbTransaction transaction, bool hasMessages, CancellationToken cancellationToken)
+    {
+        // The insert of the messages carries the same check.
+        return hasMessages ? default : _sql.TransactionCheck.ExecuteAsync((MySqlTransaction)transaction, cancellationToken);
     }
 
     internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,

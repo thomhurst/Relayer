@@ -85,8 +85,6 @@ public abstract class EntityFrameworkCoreBatchInboxContractTests : BatchInboxCon
 
         public sealed override string StockTable => store.StockTable;
 
-        public sealed override bool DetectsEndedTransactionWithoutSends => store.DetectsEndedTransactionWithoutSends;
-
         public sealed override Task SaveOrdersAsync(DbTransaction transaction, Guid[] ids)
         {
             return store.SaveOrdersAsync(transaction, ids);

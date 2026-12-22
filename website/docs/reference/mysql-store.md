@@ -241,10 +241,11 @@ native errors propagate to the ordinary failure policy. The same InnoDB, implici
 ambient-transaction and command-connection restrictions as transactional enqueue apply.
 
 Do not catch a deadlock in the handler and continue. MySQL has already rolled back the complete
-transaction, including the inbox row. If the handler sent messages, the delivery fails and follows
-the failure policy. If it sent none, Relayer does not detect the deadlock
-([#2253](https://github.com/thomhurst/Relayer/issues/2253)): the message is acknowledged without
-its work.
+transaction, including the inbox row. Relayer checks the transaction before the commit, so the
+delivery fails and follows the failure policy. When the handler sent no messages, this check needs
+one more round trip to the database. It cannot detect a deadlock in a session with `autocommit=0`.
+A handler that commits implicitly, for example with DDL, also fails its delivery, although MySQL has
+kept the work.
 
 The boundary supports ADO.NET/Dapper handlers for single messages and [batches](#batch-handlers), with optional unordered commit
 dispatch. For EF Core handlers, use the [EF Core consumer inbox](ef-core-inbox.md#mysql). [Saga persistence](../guides/sagas.md#mysql)
@@ -303,9 +304,8 @@ Dapper runs this insert once for each invoice. For large batches, use one set-ba
   transaction rolls back while several batches wait for its messages, MySQL can end one of the waiting transactions. Your
   own statements can also deadlock. The batch that MySQL ended follows the failure policy.
 - **Different messages.** Batches without a common message do not wait for each other in the inbox.
-- **Caught deadlocks.** Do not catch a deadlock in the handler and continue. The [limit for single messages](#atomic-consumer-inbox)
-  applies here to the whole batch: if the handler sent nothing, all its messages complete without their work
-  ([#2253](https://github.com/thomhurst/Relayer/issues/2253)).
+- **Caught deadlocks.** Do not catch a deadlock in the handler and continue. As for [single messages](#atomic-consumer-inbox),
+  Relayer detects it before the commit. The whole batch then fails and follows the failure policy.
 - **Circuit breaker.** On a transport whose batch handlers support a [circuit breaker](../guides/failure-handling.md), it
   counts every message that rolled back as a failure, so one bad message can count for its whole batch. If the circuit
   opens, those messages return to the queue, stream or subscription without a dead-letter copy. Messages that were already handled still complete.

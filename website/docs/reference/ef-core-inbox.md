@@ -118,9 +118,8 @@ These rules are specific to EF Core:
 - **Isolation level.** You can pass `isolationLevel`. A serialization failure, snapshot update conflict or deadlock then
   follows the failure policy. The immediate conflict retries of [single messages](#transaction-isolation) do not apply.
 - **SQL Server.** Keep batches below 5,000 messages, because SQL Server can lock the whole inbox table from about that size.
-- **MySQL.** Do not catch a deadlock in the handler and continue. If the handler sent nothing through the outbox, Relayer
-  can miss the rollback, and all messages of the batch complete without their work
-  ([#2253](https://github.com/thomhurst/Relayer/issues/2253)).
+- **MySQL.** Do not catch a deadlock in the handler and continue. MySQL has already rolled back the transaction, so the
+  whole batch fails and follows the failure policy.
 - **Unsupported.** Sagas and `AddRelayerTenancy` fail at startup with a batch handler. So does any other middleware,
   including global middleware.
 
@@ -247,9 +246,11 @@ The inbox is automatic when the context has the [MySQL outbox](ef-core-outbox.md
 - With an explicit isolation level and no retrying execution strategy, Relayer retries deadlocks (error 1213) up to
   three times per handling attempt. Without either, a deadlock goes to normal failure handling.
 - A deadlock rolls back the complete transaction, including the inbox row. Do not catch it in the handler and continue.
-  If the handler sent messages through the outbox, or the deadlock was in `SaveChanges` on a context with the outbox, the
-  delivery fails. Otherwise Relayer does not detect it ([#2253](https://github.com/thomhurst/Relayer/issues/2253)): the
-  message is acknowledged without its work.
+  Relayer checks the transaction before the commit, so the delivery fails and follows the failure policy. When the handler
+  sent nothing through the outbox, this check needs one more round trip to the database. It cannot detect a deadlock in a
+  session with `autocommit=0`.
+- Do not run statements that commit implicitly, such as DDL or `TRUNCATE`, in the handler. The delivery then fails,
+  although MySQL has kept the work.
 - A concurrent duplicate waits for the first delivery and then skips the handler. If the first delivery rolls back, one
   waiting duplicate runs the handler. InnoDB can end other waiting duplicates with a deadlock, so enable retries.
 - Handlers for different messages can run at the same time. There is one exception: when a duplicate runs after the

@@ -469,8 +469,8 @@ The MySQL integration differs from PostgreSQL in these ways:
   them before it writes the messages. A mismatch fails the commit and rolls back the business changes.
 - After a deadlock, MySQL rolls back the complete transaction, not only the failed statement. A later commit then fails
   if the deadlock was in `SaveChanges` or the unit has buffered messages. Without messages, a commit after a deadlock in
-  raw SQL succeeds and stores nothing. Roll back and retry the complete unit, as
-  [Retrying execution strategies](#retrying-execution-strategies) shows.
+  raw SQL succeeds and stores nothing, except in a Relayer consumer, where the delivery fails. Roll back and retry the
+  complete unit, as [Retrying execution strategies](#retrying-execution-strategies) shows.
 - Message consumers register the [EF Core consumer inbox](ef-core-inbox.md#mysql) with `MySqlEntityFrameworkCore`.
   [Sagas](../guides/sagas.md#mysql) use `MySqlSaga`.
 

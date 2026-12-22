@@ -191,9 +191,6 @@ public class AdoNetBatchInboxTests : BatchInboxContractTests
 
         public override string StockTable => "stock";
 
-        // MySqlConnector does not report that MySQL ended the transaction. The outgoing messages reveal it (#2253).
-        public override bool DetectsEndedTransactionWithoutSends => false;
-
         public override void AddOutbox(IServiceCollection services)
         {
             services.AddRelayerMySqlOutbox(new MySqlOutboxOptions());

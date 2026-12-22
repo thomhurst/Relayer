@@ -296,7 +296,7 @@ not use MySqlConnector and the MySQL outbox, when `Id` is not the only key with 
 table. One application can reference the saga packages of several databases.
 
 `UseMySqlOutbox` also registers the worker that [durable process timeouts](saga-timeouts.md#registration-and-delivery)
-need. Do not catch a deadlock in a transition; the [MySQL consumer rules](../reference/ef-core-inbox.md#mysql) explain why.
+need. Do not catch a deadlock in a transition. The delivery then fails, as the [MySQL consumer rules](../reference/ef-core-inbox.md#mysql) explain.
 
 ## Concurrency and retries
 
