@@ -28,6 +28,12 @@
       "allowedVersions": "<11.0.0"
     },
     {
+      "description": "Keep MassTransit on the Apache-2.0 v8 line. v9 needs a commercial licence key at runtime (D3).",
+      "matchManagers": ["nuget"],
+      "matchPackageNames": ["MassTransit", "MassTransit.*"],
+      "allowedVersions": "<9.0.0"
+    },
+    {
       "description": "Dependency updates use the repository's draft review lifecycle, overriding inherited automerge rules.",
       "matchPackageNames": [
         "*"

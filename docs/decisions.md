@@ -159,6 +159,8 @@ To change a decision, add a new entry that supersedes it rather than editing his
 
 **Decision.** MIT. No dual licensing and no commercial-only features in this repository.
 
+**Consequences.** Comparison benchmarks use only packages that run without a commercial licence key, so CI and any contributor can reproduce them. MassTransit stays on 8.x, its last Apache-2.0 major version, and `renovate.json` blocks v9 (amended 2026-12).
+
 ## D4. Explicit registration, source generation, no reflection
 
 **Context.**
