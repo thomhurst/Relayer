@@ -108,6 +108,38 @@ public sealed class FailureClassificationTests
     }
 
     [Test]
+    [MatrixDataSource]
+    public async Task Send_error_after_a_failed_batch_is_logged_only_when_the_message_is_discarded(
+        [Matrix("direct", "maintenance")] string mode,
+        [Matrix(FailureAction.Retry, FailureAction.DeadLetter, FailureAction.Discard)] FailureAction action)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        var rejected = Guid.CreateVersion7();
+        await Insert(data, rejected, Rejected);
+        await Insert(data, Guid.CreateVersion7(), Healthy);
+        var logs = new LogCapture();
+        var transport = new Transport();
+        await Dispatch(data, mode, transport, services =>
+                services.AddLogging(builder => builder.AddProvider(logs))
+                    .AddSingleton<IFailureClassifier>(new CallbackClassifier(() => action)));
+        await Assert.That(transport.Batches).IsEqualTo(1);
+        await Assert.That(transport.Singles).IsEqualTo(2);
+        var entries = logs.Take("Failed", "Discarded");
+        await Assert.That(entries.Count).IsEqualTo(action == FailureAction.Discard ? 2 : 1);
+        await Assert.That(entries[0].Event).IsEqualTo("Failed");
+        await Assert.That(entries[0].Exception).IsTypeOf<TimeoutException>();
+
+        if (action == FailureAction.Discard)
+        {
+            await Assert.That(entries[1].Event).IsEqualTo("Discarded");
+            await Assert.That(entries[1].Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(entries[1].Exception).IsTypeOf<RejectedSendException>();
+            await Assert.That(entries[1].Message).Contains(rejected.ToString());
+        }
+    }
+
+    [Test]
     public async Task Discarded_ordered_message_lets_the_same_batch_continue()
     {
         await using var data = new MySqlFixture();
@@ -377,7 +409,8 @@ public sealed class FailureClassificationTests
         public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
         {
             Batches++;
-            throw new RejectedSendException();
+            // Differs from the error of a single send, so tests can tell which one was logged.
+            throw new TimeoutException("batch failed");
         }
 
         public ValueTask<TopologyReport> ApplyTopologyAsync(TopologyMode mode, CancellationToken cancellationToken)

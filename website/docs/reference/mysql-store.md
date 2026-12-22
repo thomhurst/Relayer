@@ -553,6 +553,10 @@ registered `IFailureClassifier` what to do:
 | `DeadLetter` | Moves to the `dead` table | Is parked and copied to the `dead` table. Later messages with its key wait until you [redrive or purge it](#inspect-redrive-and-purge-dead-rows) |
 | `Discard` | Is deleted without a dead copy or a `sent` record | The same, and the next message is sent |
 
+When a batch of unordered messages fails, the worker logs the batch error and sends each message again on its own.
+If such a single send also fails and the classifier returns `Discard`, the worker logs that error with the message ID,
+because no row keeps it. For `Retry` and `DeadLetter` the row keeps the error, so an outage does not add a log entry per message.
+
 Register rules that tell permanent broker rejections from outages. For example, with Azure Service Bus:
 
 ```csharp

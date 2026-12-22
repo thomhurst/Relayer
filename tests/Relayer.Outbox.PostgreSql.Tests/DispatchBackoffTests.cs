@@ -327,6 +327,66 @@ public class DispatchBackoffTests
     }
 
     [Test]
+    [MatrixDataSource]
+    public async Task Send_error_after_a_failed_batch_is_logged_only_when_the_message_is_discarded(
+        [Matrix("direct", "maintenance")] string mode,
+        [Matrix(FailureAction.Retry, FailureAction.DeadLetter, FailureAction.Discard)] FailureAction action)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var rejected = Guid.CreateVersion7();
+        var created = DateTimeOffset.UtcNow.AddDays(-1);
+        await PostgreSqlOutboxStoreTests.Insert(source, new(), rejected, created);
+        await PostgreSqlOutboxStoreTests.Insert(source, new(), Guid.CreateVersion7(), created.AddSeconds(1));
+
+        await using (var setup = source.CreateCommand("UPDATE relayer_outbox SET ordering_key = NULL, body = CASE WHEN id = @bad THEN decode('00', 'hex') ELSE decode('01', 'hex') END"))
+        {
+            setup.Parameters.AddWithValue("bad", rejected);
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        var logs = new LogCapture();
+        await using var provider = new ServiceCollection().AddLogging(builder => builder.AddProvider(logs))
+            .AddSingleton<IFailureClassifier>(new FaultyClassifier(() => action)).BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var logger = provider.GetRequiredService<ILogger<PostgreSqlDirectDispatcher>>();
+        var transport = new MixedBatchTransport(partiallySent: false);
+
+        if (mode == "maintenance")
+        {
+            using var worker = new PostgreSqlMaintenanceWorker(source, new()
+            {
+                RecoveryDelay = TimeSpan.Zero
+            }, [transport], NullLogger<PostgreSqlMaintenanceWorker>.Instance, logger, scopes: scopes);
+            await worker.SweepAsync(default);
+        }
+        else
+        {
+            var rows = new OutboxRecord[2];
+            await Assert.That(await new PostgreSqlOutboxStore(source).ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default)).IsEqualTo(2);
+            using var worker = new PostgreSqlDirectDispatcher(source, new(), new(), [transport], logger, scopes: scopes);
+            await worker.DispatchRecoveredAsync(rows, default);
+        }
+
+        await Assert.That(transport.Batches).IsEqualTo(1);
+        await Assert.That(transport.Singles).IsEqualTo(2);
+        var entries = logs.Take("Failed", "Discarded");
+        await Assert.That(entries.Count).IsEqualTo(action == FailureAction.Discard ? 2 : 1);
+        await Assert.That(entries[0].Event).IsEqualTo("Failed");
+        await Assert.That(entries[0].Exception).IsTypeOf<TimeoutException>();
+
+        if (action == FailureAction.Discard)
+        {
+            await Assert.That(entries[1].Event).IsEqualTo("Discarded");
+            await Assert.That(entries[1].Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(entries[1].Exception).IsTypeOf<RejectedSendException>();
+            await Assert.That(entries[1].Message).Contains(rejected.ToString());
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Discard_with_an_expired_claim_changes_nothing(bool ordered)
@@ -732,7 +792,8 @@ public class DispatchBackoffTests
                 HealthySends++;
             }
 
-            throw new RejectedSendException();
+            // Differs from the error of a single send, so tests can tell which one was logged.
+            throw new TimeoutException("batch failed");
         }
 
         public ValueTask<TopologyReport> ApplyTopologyAsync(TopologyMode mode, CancellationToken cancellationToken)

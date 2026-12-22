@@ -24,14 +24,14 @@ internal sealed class LogCapture : ILoggerProvider, ILogger
         }
     }
 
-    /// <summary>Returns the entries of a <c>LoggerMessage</c> method written so far, and drops all other entries.</summary>
-    internal List<Entry> Take(string method)
+    /// <summary>Returns the entries of the given <c>LoggerMessage</c> methods written so far, and drops all other entries.</summary>
+    internal List<Entry> Take(params ReadOnlySpan<string> methods)
     {
         var entries = new List<Entry>();
 
         while (_entries.Reader.TryRead(out var entry))
         {
-            if (entry.Event == method)
+            if (entry.Event is { } name && methods.Contains(name))
             {
                 entries.Add(entry);
             }

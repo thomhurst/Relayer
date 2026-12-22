@@ -228,10 +228,11 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
         {
             var outcome = await _store.QuarantineAsync(claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
             outcome.RecordTelemetry(_instrumentation, claim.MessageId);
-            return outcome.Accepted;
+            return false;
         }
 
-        return await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+        await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+        return false;
     }
 
     internal ValueTask DispatchRecoveredAsync(OutboxDispatchBatch batch, CancellationToken cancellationToken)
