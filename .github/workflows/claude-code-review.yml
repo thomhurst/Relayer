@@ -49,16 +49,14 @@ jobs:
     outputs:
       head_sha: ${{ steps.target.outputs.head_sha }}
       started_at: ${{ steps.target.outputs.started_at }}
-    # The review reads PR code as data. `pull-requests: write`
-    # is the only write scope, and it is reached solely through the pinned helper
-    # script. Do not add `contents: write` here.
+    # The review reads PR code as data. `pull-requests: write` is the only write
+    # scope. The model has no command that writes: it returns its review as data
+    # and a later step posts it. Do not add `contents: write` here.
     permissions:
       contents: read
       pull-requests: write
 
     env:
-      # Cap the write-capable helper so an injected instruction cannot spam the PR.
-      CLAUDE_CODE_SCRIPT_CAPS: '{"pr-review-comment.sh":2}'
       PR_NUMBER: ${{ needs.resolve.outputs.pr }}
       GH_REPO: ${{ github.repository }}
 
@@ -95,9 +93,6 @@ jobs:
       - name: Run Claude Code Review
         id: claude-review
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
-        env:
-          REVIEW_RECEIPT: ${{ runner.temp }}/claude-review-${{ github.run_id }}-${{ github.run_attempt }}.json
-          REVIEW_HEAD_SHA: ${{ steps.target.outputs.head_sha }}
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The actor is the PR author, who by definition has no write access on a
@@ -129,14 +124,12 @@ jobs:
               * Design/architecture, maintainability, better abstractions and anti-patterns
             - Verify every finding against the actual code before reporting it. Do not invent issues to fill space — if the code is sound, a brief acknowledgement is a valid review; say so rather than manufacturing suggestions.
             - When you do find an issue, suggest a concrete better approach and explain WHY it is better, not just WHAT to change.
-            - Review this exact head even for a trivial change, a draft pull request, or when an earlier review comment exists. Every run requires its own posted verdict; none of these permits skipping the review or its posting step.
-            - ALWAYS post a review, even if no issues are found. If the code is good, acknowledge it.
+            - Review this exact head even for a trivial change, a draft pull request, or when an earlier review comment exists. Every run requires its own posted verdict; none of these permits skipping the review.
+            - ALWAYS return a review, even if no issues are found. If the code is good, acknowledge it.
             - Compare the current state of the PR against any previous PR comments to make sure they have been addressed.
-            - You MUST post your review before finishing, by running:
-              `.github/scripts/pr-review-comment.sh "<your review in markdown>"`
-              This always posts to the triggering pull request; you cannot and must
-              not comment on any other pull request or issue.
-            - End the comment body with exactly one literal verdict marker as the final line. Use `<!-- REVIEW_VERDICT: BLOCKING -->` if you reported any actionable issue that should block merge. Use `<!-- REVIEW_VERDICT: CLEAR -->` only when there are zero actionable findings. Do not put the marker in a code block.
+            - Return the review as your structured output. The workflow posts it to this pull request; do not try to post a comment yourself.
+              * `review`: the complete review in Markdown, as it should appear on the pull request.
+              * `verdict`: `BLOCKING` if you reported any actionable issue that should block merge. `CLEAR` only when there are zero actionable findings.
             - When you find issues, ALWAYS suggest better approaches or architectural improvements, not just minor optimizations.
             - Focus on:
               * Design patterns that could be improved
@@ -146,12 +139,23 @@ jobs:
             - Skip minor style/formatting issues unless they impact readability significantly.
             - Always explain WHY the suggested approach is better, not just WHAT to change.
 
-            Perform the review directly using these instructions and the allowed read tools, then post through the required helper. Do not finish with terminal output alone: a review is incomplete until the helper confirms the comment was posted.
+            Perform the review directly using these instructions and the allowed read tools. If a command is denied, continue with the other tools. Put the whole review in the structured output: text outside it is not posted.
           claude_args: |
-            --add-dir pr-head --allowedTools "Read,Glob,Grep,Bash(.github/scripts/pr-review-comment.sh:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --add-dir pr-head --allowedTools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["review","verdict"],"properties":{"review":{"type":"string","minLength":1,"maxLength":60000},"verdict":{"type":"string","enum":["CLEAR","BLOCKING"]}}}'
           allowed_bots: "dependabot[bot],renovate[bot]"
 
-      # A successful model exit does not prove it posted a review. Verify this
+      # The review never passes through a shell command the model writes. Claude Code
+      # denies such a command when the Markdown in it has a heading or a backtick.
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_OUTPUT: ${{ steps.claude-review.outputs.structured_output }}
+          REVIEW_RECEIPT: ${{ runner.temp }}/claude-review-${{ github.run_id }}-${{ github.run_attempt }}.json
+          REVIEW_HEAD_SHA: ${{ steps.target.outputs.head_sha }}
+        run: python3 .github/scripts/pr_review_comment.py --post
+
+      # A successful exit does not prove a review was posted. Verify this
       # invocation's receipt against GitHub using only the trusted base helper.
       - name: Verify the posted review receipt
         env:
@@ -160,3 +164,10 @@ jobs:
           REVIEW_HEAD_SHA: ${{ steps.target.outputs.head_sha }}
           REVIEW_STARTED_AT: ${{ steps.target.outputs.started_at }}
         run: python3 .github/scripts/pr_review_comment.py --verify-receipt
+
+      # The action logs only how many tool calls were denied.
+      - name: Report denied tool calls
+        if: failure()
+        env:
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
+        run: python3 .github/scripts/pr_review_comment.py --report-denials
