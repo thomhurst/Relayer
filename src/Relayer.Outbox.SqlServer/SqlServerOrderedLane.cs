@@ -17,6 +17,8 @@ internal sealed class SqlServerOrderedLane : IDisposable
     private readonly SqlCommand _complete;
     private readonly SqlCommand _fail;
     private readonly SqlCommand _retry;
+    private readonly SqlCommand _discard;
+    private readonly int _maxAttempts;
     private readonly byte[] _id = new byte[16];
     private readonly byte[] _token = new byte[16];
 
@@ -51,8 +53,10 @@ internal sealed class SqlServerOrderedLane : IDisposable
         _fail = Create(SqlServerDispatchSql.Failure(table, SqlServerOutboxSchema.DeadTable(options), fenced));
         _fail.Parameters.Add("@error", SqlDbType.NVarChar, -1);
         _fail.Parameters.Add("@maxAttempts", SqlDbType.Int).Value = maxAttempts;
+        _maxAttempts = maxAttempts;
         _retry = Create(SqlServerDispatchSql.Retry(table, fenced, "SYSUTCDATETIME()"));
         _retry.Parameters.Add("@error", SqlDbType.NVarChar, -1);
+        _discard = Create(SqlServerDispatchSql.Discard(table, fenced));
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -106,14 +110,21 @@ internal sealed class SqlServerOrderedLane : IDisposable
         return MutateAsync(connection, transaction, _complete, claim, null, token);
     }
 
-    internal ValueTask<bool> FailAsync(SqlConnection connection, SqlTransaction transaction, OutboxClaim claim, string error, CancellationToken token)
+    internal ValueTask<bool> FailAsync(SqlConnection connection, SqlTransaction transaction, OutboxClaim claim, string error, CancellationToken token, bool permanent = false)
     {
+        // A limit of one parks the row now, whatever its attempt count.
+        _fail.Parameters["@maxAttempts"].Value = permanent ? 1 : _maxAttempts;
         return MutateAsync(connection, transaction, _fail, claim, error, token);
     }
 
     internal ValueTask<bool> RetryAsync(SqlConnection connection, SqlTransaction transaction, OutboxClaim claim, string error, CancellationToken token)
     {
         return MutateAsync(connection, transaction, _retry, claim, error, token);
+    }
+
+    internal ValueTask<bool> DiscardAsync(SqlConnection connection, SqlTransaction transaction, OutboxClaim claim, CancellationToken token)
+    {
+        return MutateAsync(connection, transaction, _discard, claim, null, token);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -161,5 +172,6 @@ internal sealed class SqlServerOrderedLane : IDisposable
         _complete.Dispose();
         _fail.Dispose();
         _retry.Dispose();
+        _discard.Dispose();
     }
 }

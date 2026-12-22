@@ -56,7 +56,8 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
                 provider.GetRequiredService<IOptionsMonitor<SqlServerDirectDispatchOptions>>().Get(storeName),
                 provider.GetServices<ITransport>(), provider.GetRequiredService<ILogger<SqlServerDirectDispatcher>>(),
                 instrumentation: provider.GetService<RelayerInstrumentation>(),
-                ordered: provider.GetKeyedService<SqlServerOrderedDispatcher>(storeName)));
+                ordered: provider.GetKeyedService<SqlServerOrderedDispatcher>(storeName),
+                scopes: provider.GetRequiredService<IServiceScopeFactory>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqlServerDirectDispatcher>(storeName));
         return services;
     }

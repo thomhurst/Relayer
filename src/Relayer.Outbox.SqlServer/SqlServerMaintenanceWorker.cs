@@ -1,6 +1,7 @@
 using System.Data;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -39,7 +40,7 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
     internal SqlServerMaintenanceWorker(string connectionString, SqlServerMaintenanceOptions options,
         IEnumerable<ITransport> transports, ILogger<SqlServerMaintenanceWorker> logger,
         ILogger<SqlServerDirectDispatcher>? dispatchLogger = null, RelayerInstrumentation? instrumentation = null, TimeProvider? idleTimeProvider = null, string? storeName = null,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null, IServiceScopeFactory? scopes = null)
         : base(3, options.BatchSize, options.CleanupBatchLimit,
             (options.DeadRetention is not null ? 1 : 0) | (options.InboxRetention is not null ? 2 : 0) | (options.RetainSentMessages ? 4 : 0),
             options.SweepInterval, options.CleanupInterval, options.LeaseDuration, idleTimeProvider,
@@ -55,7 +56,7 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
             BatchSize = options.BatchSize,
             QueueCapacity = 1,
             ClaimDuration = options.ClaimDuration
-        }, transports, dispatchLogger ?? NullLogger<SqlServerDirectDispatcher>.Instance, _store, instrumentation, timeProvider: idleTimeProvider);
+        }, transports, dispatchLogger ?? NullLogger<SqlServerDirectDispatcher>.Instance, _store, instrumentation, timeProvider: idleTimeProvider, scopes: scopes);
         _logger = logger;
         _table = SqlServerOutboxSchema.Table(settings);
         _leases = SqlServerOutboxSchema.LeaseTable(settings);

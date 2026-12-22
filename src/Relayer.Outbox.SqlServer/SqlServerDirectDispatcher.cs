@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Relayer.Transports;
 
@@ -12,7 +13,7 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     private readonly string _claimSql;
     private readonly string _connectionString;
     private readonly SqlServerOutboxOptions _storeOptions;
-    private readonly Func<Exception, bool>? _retrySendFailure;
+    private readonly SqlServerSendFailures _failures;
     private long _recoveredCompletions;
     private List<Guid>? _recoveredIds;
     private long _recoveredPoison;
@@ -26,13 +27,14 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     internal SqlServerDirectDispatcher(string connectionString, SqlServerOutboxOptions storeOptions,
         SqlServerDirectDispatchOptions options, IEnumerable<ITransport> transports, ILogger<SqlServerDirectDispatcher> logger,
-        SqlServerOutboxStore? store = null, RelayerInstrumentation? instrumentation = null, SqlServerOrderedDispatcher? ordered = null, TimeProvider? timeProvider = null)
+        SqlServerOutboxStore? store = null, RelayerInstrumentation? instrumentation = null, SqlServerOrderedDispatcher? ordered = null, TimeProvider? timeProvider = null,
+        IServiceScopeFactory? scopes = null)
         : base(options.QueueCapacity, options.BatchSize, options.ClaimDuration, transports, logger, instrumentation, timeProvider ?? TimeProvider.System)
     {
         _store = store ?? new(connectionString, storeOptions);
         _connectionString = connectionString;
         _storeOptions = storeOptions;
-        _retrySendFailure = storeOptions.RetrySendFailure;
+        _failures = new(storeOptions.RetrySendFailure, scopes, logger);
         _target = new(ValidateConnectionString(connectionString));
         _schema = storeOptions.Schema ?? "dbo";
         _prefix = storeOptions.TablePrefix;
@@ -231,19 +233,39 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     protected override async ValueTask<bool> RecordSendFailureAsync(OutboxDispatchBatch batch, int index, Exception error,
         CancellationToken cancellationToken, bool propagateDatabaseFailures, bool retryable = true)
     {
-        if (SqlServerSendFailure.IsRetryable(_retrySendFailure, error, _logger))
+        var claim = _claims[index];
+        var row = OutboxDispatchFailures.FindRow(batch.Rows, batch.Count, claim.MessageId);
+        var action = await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1,
+            row.TenantId, _messages[index], cancellationToken).ConfigureAwait(false);
+
+        if (action == FailureAction.Retry)
         {
-            return await _store.RecordRetryAsync(_claims[index], OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+            return await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
         }
 
-        await RecordFailureAsync(_claims[index], OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+        if (action == FailureAction.Discard)
+        {
+            if (!await _store.DiscardAsync(claim, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            Discarded(claim.MessageId);
+            return true;
+        }
+
+        await RecordFailureAsync(claim, OutboxErrorText.Describe(error), cancellationToken, permanent: action == FailureAction.DeadLetter).ConfigureAwait(false);
         return true;
     }
 
     // An exhausted row moves to dead storage. Recovery records it once its transaction commits.
-    private async ValueTask RecordFailureAsync(OutboxClaim claim, string error, CancellationToken cancellationToken)
+    private async ValueTask RecordFailureAsync(OutboxClaim claim, string error, CancellationToken cancellationToken, bool permanent = false)
     {
-        if (!await _store.RecordDispatchFailureAsync(claim, error, cancellationToken).ConfigureAwait(false))
+        var dead = permanent
+            ? await _store.QuarantineAsync(claim, error, cancellationToken).ConfigureAwait(false)
+            : await _store.RecordDispatchFailureAsync(claim, error, cancellationToken).ConfigureAwait(false);
+
+        if (!dead)
         {
             return;
         }
@@ -256,6 +278,21 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         {
             Poisoned(1);
             _instrumentation?.ObserveOutboxSettled(claim.MessageId);
+        }
+    }
+
+    // A discarded row leaves the outbox like a sent one. Recovery reports it once its transaction commits.
+    private void Discarded(Guid rowId)
+    {
+        if (_recovering)
+        {
+            _recoveredCompletions++;
+            RecoveredSettlement(rowId);
+        }
+        else
+        {
+            _instrumentation?.AddOutboxPending(-1);
+            _instrumentation?.ObserveOutboxSettled(rowId);
         }
     }
 
@@ -290,7 +327,11 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
     internal void RecoveredQuarantine(Guid rowId)
     {
         _recoveredPoison++;
+        RecoveredSettlement(rowId);
+    }
 
+    private void RecoveredSettlement(Guid rowId)
+    {
         if (_instrumentation?.Observer is not null)
         {
             (_recoveredIds ??= []).Add(rowId);

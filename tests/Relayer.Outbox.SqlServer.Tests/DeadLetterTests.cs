@@ -83,7 +83,8 @@ public sealed class DeadLetterTests(SqlServerFixture database)
         {
             TablePrefix = data.Options.TablePrefix,
             Lanes = 1,
-            MaxDispatchAttempts = 2
+            MaxDispatchAttempts = 2,
+            RetrySendFailure = static _ => false
         }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance);
         var manager = Manager(data);
 

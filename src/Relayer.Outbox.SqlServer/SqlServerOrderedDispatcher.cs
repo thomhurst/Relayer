@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Relayer.Transports;
@@ -14,6 +15,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
     private readonly SqlServerOutboxOptions _store;
     private readonly SqlServerLaneCoordinator _coordinator;
     private readonly SqlServerOrderedLane _lane;
+    private readonly SqlServerSendFailures _failures;
     private readonly Dictionary<string, ITransport> _transports = new(StringComparer.Ordinal);
     private readonly OutboxRecord[] _rows;
     private readonly bool[] _ready;
@@ -32,7 +34,8 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     internal SqlServerOrderedDispatcher(string source, SqlServerOrderedDispatchOptions options,
         IEnumerable<ITransport> transports, ILogger<SqlServerOrderedDispatcher> logger, TimeProvider? timeProvider = null,
-        RelayerInstrumentation? instrumentation = null, IHostApplicationLifetime? hostLifetime = null)
+        RelayerInstrumentation? instrumentation = null, IHostApplicationLifetime? hostLifetime = null,
+        IServiceScopeFactory? scopes = null)
     {
         _source = source;
         _instrumentation = instrumentation;
@@ -44,6 +47,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
         _rows = new OutboxRecord[options.BatchSize];
         _ready = new bool[options.Lanes];
         _logger = logger;
+        _failures = new(options.RetrySendFailure, scopes, logger);
         _timeProvider = timeProvider ?? TimeProvider.System;
 
         foreach (var transport in transports)
@@ -217,22 +221,38 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
                 }
                 catch (Exception error) when (!cancellationToken.IsCancellationRequested)
                 {
-                    var retryable = preparedForSend && SqlServerSendFailure.IsRetryable(_options.RetrySendFailure, error, _logger);
-                    var recorded = retryable
+                    DispatchFailed(_logger, error);
+                    // Null counts the failure against the attempt limit.
+                    FailureAction? action = preparedForSend
+                        ? await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1, row.TenantId, row.Message, cancellationToken).ConfigureAwait(false)
+                        : null;
+
+                    if (action == FailureAction.Discard)
+                    {
+                        if (!await _lane.DiscardAsync(connection, transaction, claim, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw new InvalidOperationException("Ordered outbox claim expired while discarding a failed send.", error);
+                        }
+
+                        sent++;
+                        continue;
+                    }
+
+                    var permanent = action == FailureAction.DeadLetter;
+                    var recorded = action == FailureAction.Retry
                         ? await _lane.RetryAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false)
-                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken, permanent).ConfigureAwait(false);
 
                     if (!recorded)
                     {
                         throw new InvalidOperationException("Ordered outbox claim expired while recording a dispatch failure.", error);
                     }
 
-                    if (!retryable && row.Attempts + 1 >= _options.MaxDispatchAttempts)
+                    if (permanent || (action is null && row.Attempts + 1 >= _options.MaxDispatchAttempts))
                     {
                         poisoned = row.Id;
                     }
 
-                    DispatchFailed(_logger, error);
                     break;
                 }
                 // Do not advance to another row after an uncertain completion. Rollback safely permits duplicates.
@@ -289,7 +309,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
         return (transport, new OutgoingMessage(message.Destination, message.Body, message.Headers, message.OrderingKey).ForOutboxDispatch());
     }
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; native send failures retain durable backoff; a row that exhausts its attempts parks its key until you redrive or purge it through IDeadLetterManager.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "Ordered outbox dispatch failed; retried sends keep a durable backoff; a row that is dead-lettered or exhausts its attempts parks its key until you redrive or purge it through IDeadLetterManager.")]
     private static partial void DispatchFailed(ILogger logger, Exception error);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not release ordered outbox leases; they expire automatically.")]
