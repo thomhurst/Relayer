@@ -227,7 +227,7 @@ Opening stops the native queue or session processor on a separate control lane, 
 
 After `BreakDuration`, the native processor restarts and exactly one callback is admitted as a half-open probe. Successful handling, durable sends and native settlement close the circuit. A failed or cancelled probe reopens it. If the probe handler requests `ISettlementFeature.Retry(TimeSpan.Zero)`, Service Bus abandons the delivery and the circuit reopens for another `BreakDuration`. Shutdown drains the native processor and prevents recovery from restarting it. `relayer.circuit.state` records actual transitions: 0 closed, 1 open, 2 half-open, with the existing endpoint tags.
 
-The Service Bus circuit is disabled by default.
+The Service Bus circuit is disabled by default. Startup rejects it on a consumer with a [batch handler](../transports/service-bus.md#batch-handlers).
 
 Abandoning a failed delivery and allowing a rejected delivery's lock to expire both consume native delivery attempts. During a prolonged outage, Service Bus can dead-letter messages at `MaxDeliveryCount` even while the circuit is open. Size `BreakDuration` together with the queue or subscription's `MaxDeliveryCount` and expected outage duration; circuit retention does not override broker limits or message expiry.
 

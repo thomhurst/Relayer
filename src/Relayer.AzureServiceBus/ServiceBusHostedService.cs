@@ -58,14 +58,8 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                     ClientId = _transport.Client.Identifier,
                     ServerAddress = _transport.Client.FullyQualifiedNamespace,
                 };
-                var settlement = new ServiceBusSettlement(tracing, endpoint);
                 string? subscription = consumer.Options.Subscription;
                 string entity = subscription is null ? consumer.Source : consumer.Source + "/Subscriptions/" + subscription;
-                var failures = new FailurePipeline(provider, name, consumer.Source, entity, consumer.Failure);
-                _transport.ValidateRedeliveryBudget(consumer.Source, subscription, entity, failures.GetLongestNativeRedeliveryRun());
-                var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-                    provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
-                    consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
                 var telemetry = instrumentation.CreateEndpoint(new()
                 {
                     System = "servicebus",
@@ -73,7 +67,28 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                     Subscription = consumer.Options.Subscription,
                     ServerAddress = endpoint.ServerAddress,
                 });
-                pipeline.Tracing(tracing, endpoint).Telemetry(telemetry).Settle(settlement.SettleAsync);
+                var batched = consumer.BatchSize > 1;
+                var settlement = new ServiceBusSettlement(tracing, endpoint);
+                var failures = new FailurePipeline(provider, name, consumer.Source, entity, consumer.Failure)
+                {
+                    // A batch pipeline has no endpoint recorder, so dead-letter copies are counted here.
+                    EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
+                };
+                _transport.ValidateRedeliveryBudget(consumer.Source, subscription, entity, failures.GetLongestNativeRedeliveryRun());
+                var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+                    provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
+                    consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
+                pipeline.Tracing(tracing, endpoint);
+                var logger = provider.GetService<ILoggerFactory>()?.CreateLogger<ServiceBusConsumer>();
+                var time = provider.GetService<TimeProvider>();
+
+                if (batched)
+                {
+                    receivers.Add(ComposeBatch(consumer, pipeline, settlement, telemetry, handlers, time, logger));
+                    continue;
+                }
+
+                pipeline.Telemetry(telemetry).Settle(settlement.SettleAsync);
                 pipeline.ConfigureConsumer(provider, consumer).UseTransportMiddleware(settlement);
 
                 foreach (var handler in handlers.Descriptors)
@@ -85,8 +100,6 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                 }
 
                 var composed = pipeline.Build(consumer.Concurrency);
-                var logger = provider.GetService<ILoggerFactory>()?.CreateLogger<ServiceBusConsumer>();
-                var time = provider.GetService<TimeProvider>();
                 ServiceBusConsumer receiver;
 
                 if (consumer.Options.SessionProcessorOptions is { } sessionOptions)
@@ -102,10 +115,7 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                 {
                     var receive = new ReceivePipeline<ProcessMessageEventArgs, ServiceBusMessageBinding>(composed,
                         ServiceBusMessageBinding.CloudEventsHeaders, consumer.Concurrency);
-                    var native = consumer.Options.Subscription is { } sub
-                        ? _transport.Client.CreateProcessor(consumer.Source, sub, consumer.Options.ProcessorOptions)
-                        : _transport.Client.CreateProcessor(consumer.Source, consumer.Options.ProcessorOptions);
-                    receiver = new(consumer, native, receive.ProcessSettledAsync, time, logger);
+                    receiver = new(consumer, CreateProcessor(consumer), receive.ProcessSettledAsync, time, logger);
                 }
 
                 if (consumer.Options.CircuitBreaker is { } circuit)
@@ -113,13 +123,39 @@ internal sealed class ServiceBusHostedService(IServiceProvider provider, string 
                     receiver.ConfigureCircuit(circuit, composed, telemetry);
                 }
 
+                receivers.Add(receiver);
+            }
+
+            foreach (var receiver in receivers)
+            {
                 receiver.TrackHealth = _transport.HealthTracking;
                 receiver.ReceiverErrors = instrumentation.ServiceBusReceiverErrors;
-                receivers.Add(receiver);
             }
 
             _transport.Consumers.AddRange(receivers);
             _composed = true;
         }
+    }
+
+    private ServiceBusConsumer ComposeBatch(ConsumerDefinition<ServiceBusConsumerOptions> consumer, ConsumePipelineBuilder pipeline,
+        ServiceBusSettlement settlement, EndpointTelemetry telemetry, HandlerRegistry handlers, TimeProvider? time, ILogger? logger)
+    {
+        // Each completion is a request to the broker, so the messages of a batch settle at the same time.
+        pipeline.SettleBatchConcurrently(settlement.SettleAsync, context => ServiceBusSettlement.BatchItemSettled(context, telemetry)).ConfigureConsumer(provider, consumer);
+        var composed = pipeline.BuildBatch(handlers.Descriptors.Single(consumer.Selects), consumer);
+        var receive = new ReceivePipeline<ProcessMessageEventArgs, ServiceBusMessageBinding>(composed, ServiceBusMessageBinding.CloudEventsHeaders,
+            checked(consumer.Concurrency * consumer.BatchSize), preserveSettledFailures: true, features => features.Set(settlement));
+        var receiver = new ServiceBusConsumer(consumer, CreateProcessor(consumer), receive: null, time, logger);
+        receiver.ConfigureBatch(receive.ProcessHandlerBatchAsync,
+            (args, token) => settlement.SettleAsync(args, Disposition.Redeliver(TimeSpan.Zero), token),
+            single => new(provider, name, consumer, consumer.Source, singleReceive: single, timeProvider: time));
+        return receiver;
+    }
+
+    private ServiceBusProcessor CreateProcessor(ConsumerDefinition<ServiceBusConsumerOptions> consumer)
+    {
+        return consumer.Options.Subscription is { } subscription
+            ? _transport!.Client.CreateProcessor(consumer.Source, subscription, consumer.Options.ProcessorOptions)
+            : _transport!.Client.CreateProcessor(consumer.Source, consumer.Options.ProcessorOptions);
     }
 }

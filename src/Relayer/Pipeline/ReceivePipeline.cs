@@ -21,6 +21,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
     private readonly SlotPool<State> _states;
     private readonly SlotPool<BatchState>? _batches;
     private readonly bool _preserveSettledFailures;
+    private readonly Action<MessageFeatures>? _addBatchFeatures;
 
     /// <summary>Adapts a consumer with its transport's CloudEvents header binding.</summary>
     public ReceivePipeline(ConsumePipeline consumer, HeaderNames names, int contextPoolCapacity = 64)
@@ -28,9 +29,12 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
     {
     }
 
-    internal ReceivePipeline(ConsumePipeline consumer, HeaderNames names, int contextPoolCapacity, bool preserveSettledFailures)
+    // Every message of a batch consumer gets the features that addBatchFeatures sets.
+    internal ReceivePipeline(ConsumePipeline consumer, HeaderNames names, int contextPoolCapacity, bool preserveSettledFailures,
+        Action<MessageFeatures>? addBatchFeatures = null)
     {
         _preserveSettledFailures = preserveSettledFailures;
+        _addBatchFeatures = addBatchFeatures;
         ArgumentNullException.ThrowIfNull(consumer);
         ArgumentNullException.ThrowIfNull(names);
         ArgumentOutOfRangeException.ThrowIfLessThan(contextPoolCapacity, 1);
@@ -213,6 +217,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
                 var state = new State(owner._consumer, owner._names, owner._preserveSettledFailures);
                 // Reset, unlike Dispose, never returns it to the consumer's pool.
                 var context = owner._consumer.RentContext();
+                owner._addBatchFeatures?.Invoke(context.Features);
                 context.PinFeatures(state.Native);
                 States[i] = state;
                 Contexts[i] = context;
@@ -306,7 +311,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
 
             try
             {
-                Initialize(message, captureBodyFailure: true);
+                Initialize(message);
                 _context = _consumer.RentContext(this, cancellationToken);
                 _context.Features.Set(Native);
                 _pending = _consumer.ProcessAsync(_context).ConfigureAwait(false).GetAwaiter();
@@ -468,7 +473,7 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             ? Disposition.SettledByHandler
             : Native.Disposition;
 
-        internal void Initialize(in TIncoming message, bool captureBodyFailure = false)
+        internal void Initialize(in TIncoming message)
         {
             Native.Borrowed = message;
 
@@ -476,9 +481,9 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
             {
                 _body = TBinding.GetBody<TBinding>(in message);
             }
-            catch (UnsupportedNativeBodyException error) when (captureBodyFailure)
+            catch (UnsupportedNativeBodyException error)
             {
-                // Keep the native delivery and headers available for the single-message failure policy.
+                // Keep the native delivery and headers available for the failure policy of this message.
                 _bodyFailure = error;
             }
 

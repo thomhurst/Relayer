@@ -85,7 +85,7 @@ bus.Consume("orders", consumer => consumer.Handler<OrderPlacedHandler>());
 
 Relayer composes generated handlers, default JSON serialization, the core failure pipeline, process telemetry and native settlement before starting the processor. The default native `ServiceBusProcessorOptions` uses `PeekLock`, one concurrent callback and `AutoCompleteMessages = false`. Successful handling completes the message only after durable work and asynchronous scope disposal. Poison messages go to the native dead-letter queue without stopping healthy messages.
 
-Pass native options through `consumer.Options.ProcessorOptions`. Set `AutoCompleteMessages = false` on replacement options. `ReceiveAndDelete`, auto-complete, undeclared entities (in Validate and Provision) and batch handlers fail at startup. The portable concurrency declaration must match the native concurrency; Relayer never rewrites native options:
+Pass native options through `consumer.Options.ProcessorOptions`. Set `AutoCompleteMessages = false` on replacement options. `ReceiveAndDelete`, auto-complete and undeclared entities (in Validate and Provision) fail at startup. For single-message handlers, the portable concurrency declaration must match the native concurrency; Relayer never rewrites native options. To process several messages in one call, use a [batch handler](#batch-handlers).
 
 ```csharp
 bus.Consume("orders", consumer =>
@@ -134,6 +134,43 @@ Publish byte payloads as AMQP Data bodies. Relayer treats AMQP Value and Sequenc
 When you declare a native queue or subscription, set its `MaxDeliveryCount` to at least one plus the number of entries in `RedeliveryDelays`. The first delivery uses one attempt, and each immediate abandon needs another delivery. For example, `RedeliveryDelays = [TimeSpan.Zero]` requires `MaxDeliveryCount` of at least 2. In-process `RetryDelays` run on the same delivery and use no additional broker attempts. Startup checks the declared limit in every topology mode. With `TopologyMode.None` and an implied entity, the limit is unknown, so configure the broker to allow enough attempts. Lock expiry and other abandons can use more of the broker's budget.
 
 Inside a handler, `context.ServiceBus()` exposes the unchanged received message and native callback. `CompleteAsync`, `AbandonAsync`, `DeferAsync` and `DeadLetterAsync` call the SDK, use the context cancellation token and suppress automatic settlement only after success. Native defer retains the message for later retrieval by sequence number. Persist that sequence number before deferring. See [manual native settlement](service-bus-receive.md).
+
+## Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call, for example to write them to a database together:
+
+```csharp
+bus.Consume("audit", consumer =>
+{
+    consumer.Batch(50, TimeSpan.FromMilliseconds(200)); // Up to 50 messages, at most 200 ms after the first.
+    consumer.Options.ProcessorOptions.MaxConcurrentCalls = 50;
+    consumer.Handler<AuditHandler>();
+});
+```
+
+This works for queues and for topic subscriptions. The native processor calls back once for each message, so Relayer collects each batch from open callbacks. The wait starts with the first message of a batch. When it ends, the handler receives the messages that have arrived. With `TimeSpan.Zero`, the handler receives the messages that are ready.
+
+**Set `MaxConcurrentCalls` to the batch size times `Concurrency`.** `Concurrency` sets how many batches run at once, and defaults to 1. Each message of a batch holds one native callback open, so batches could never fill with fewer callbacks. Startup rejects any other value.
+
+The messages of a batch are not in queue order, because the processor receives them concurrently.
+
+The processor renews message locks while a batch fills and runs, up to `MaxAutoLockRenewalDuration` (five minutes by default). Keep the wait plus the handling time below it. Startup rejects a wait that is not shorter. If you set `MaxAutoLockRenewalDuration` to zero, keep the total below the lock duration of the queue or subscription. When a lock is lost, Service Bus delivers the message again.
+
+Failures are handled per message. Items marked with `item.Fail(error)`, unreadable bodies and unknown message types are retried or moved to the dead-letter queue, and the other messages succeed. After every message has an outcome, Relayer completes the messages at the same time, with one native call for each. If a completion or a dead-letter operation fails, only the messages that are not yet settled are delivered again, including those that the handler had already processed. Handlers must therefore tolerate repeats.
+
+When the host stops, running batches finish within the stop deadline. Messages that no handler has received are abandoned at once, so another consumer can take them. This uses one delivery attempt of `MaxDeliveryCount`.
+
+Startup rejects combinations that batches do not support:
+
+- a `MaxConcurrentCalls` that does not match
+- `SessionProcessorOptions`, because several open callbacks in one session would lose its order
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+
+Each batch has one `process` span, which contains one settle span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded.
 
 ## Session processors
 
@@ -398,6 +435,10 @@ Set `consumer.Options.CircuitBreaker` to `ConsumerCircuitOptions` to stop queue 
 Abandoning a failed delivery and allowing a rejected delivery's lock to expire both consume native delivery attempts. During a prolonged outage, Service Bus can dead-letter messages at `MaxDeliveryCount` even while the circuit is open. Size `BreakDuration` together with the queue or subscription's `MaxDeliveryCount` and expected outage duration; circuit retention does not override broker limits or message expiry.
 
 If a native circuit stop or recovery start fails, consumption stops and the failure is logged and retained for shutdown. With `AddRelayerServiceBusHealthProviders` and `AddRelayerHealthChecks` registered, consumer health reports the failure as unhealthy. Recreate the application host to resume consumption.
+
+### Batch handler overhead
+
+`ServiceBusBatchReceiveBenchmarks` compares a [batch handler](#batch-handlers) with the same batching written directly on the native processor. Both hold one callback open for each message, open one scope for each batch, deserialize every message and complete the messages of a batch at the same time. Set `RELAYER_SERVICEBUS_CONNECTION_STRING` to a test namespace with Manage rights and run it with `--filter "*ServiceBusBatchReceiveBenchmarks*"`.
 
 ## API naming
 

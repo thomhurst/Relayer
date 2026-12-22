@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
@@ -5,7 +6,7 @@ namespace Relayer.Pipeline;
 
 // Collects the single deliveries of native callbacks into batches for the workers of one consumer, through a BatchReceiveExecutor.
 // Lives from one consumer start to the next stop.
-internal sealed class BatchCollector<T> : IDisposable
+internal sealed class BatchCollector<T>
 {
     private readonly TimeProvider _clock;
     private readonly Action<T> _unhandled;
@@ -46,6 +47,25 @@ internal sealed class BatchCollector<T> : IDisposable
     internal bool TryAdd(in T delivery)
     {
         return _received.Writer.TryWrite(delivery);
+    }
+
+    // Runs the workers, which must end after a stop. Call once.
+    internal async Task RunAsync(int count, Func<Task> worker)
+    {
+        var workers = new Task[count];
+
+        for (var i = 0; i < workers.Length; i++)
+        {
+            workers[i] = Task.Run(() =>
+            {
+                // The activity that started the consumer is unrelated to the messages it will receive.
+                Activity.Current = null;
+                return worker();
+            });
+        }
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+        _wait.Dispose();
     }
 
     internal void Stop()
@@ -156,11 +176,5 @@ internal sealed class BatchCollector<T> : IDisposable
 
         _collected++;
         return 1;
-    }
-
-    // Call after every worker has ended.
-    public void Dispose()
-    {
-        _wait.Dispose();
     }
 }

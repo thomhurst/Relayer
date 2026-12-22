@@ -128,6 +128,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
 | [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) | RabbitMQ batch handlers collect copied deliveries | Accepted |
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
+| [D119](#d119-service-bus-batch-handlers-hold-native-callbacks-open) | Service Bus batch handlers hold native callbacks open | Accepted |
 | [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) | Pub/Sub batch handlers keep native callbacks open | Accepted |
 
 ---
@@ -2743,6 +2744,27 @@ Implements `IDeadLetterManager` for Google Pub/Sub (#2275).
 **Consequences.** A call that finds fewer messages than requested takes about three seconds. A retry policy on the dead-letter subscription delays returned messages, and a native dead-letter policy counts each peek as a delivery attempt. The guide tells users to leave both unset. Normal message handling does not change.
 
 **Alternative rejected.** Pulling only with `ReturnImmediately`, as `gcloud pubsub subscriptions pull` does, makes an empty call fast, but it can report stored messages as missing.
+
+## D119. Service Bus batch handlers hold native callbacks open
+
+Implements `IBatchHandler<TMessage>` for Azure Service Bus queue and subscription consumers (#2273).
+
+**Context.** `ServiceBusProcessor` in Azure.Messaging.ServiceBus 7.21.0 calls back once for each message and has no batch callback. While a callback is open, the processor renews the lock of its message. The core's `BatchReceiveExecutor` collects single messages up to a size and a wait.
+
+**Decision.** Keep the native processor. Each callback adds its message to the core collector and stays open until that message is settled. The core batch pipeline (D28) processes the batches.
+
+- **Native batch receive is not used.** `ServiceBusReceiver.ReceiveMessagesAsync` returns several messages, but its `maxWaitTime` only limits the wait for the first one, and the receiver does not renew locks. Relayer would have to build its own receive loop, lock renewal, error recovery and drain, which the processor already has.
+- **Shared collector.** `BatchCollector<T>` in the core holds the queue, the timed wait, the workers and the stop logic. RabbitMQ (D117) and Google Pub/Sub (D120) use the same class.
+- **Concurrency.** Each message of a batch occupies one native callback, so startup requires `MaxConcurrentCalls` to equal the batch size times `Concurrency`. Fewer callbacks could never fill the batches, and more would only hold locks on waiting messages. Relayer does not change the native value itself.
+- **Batch wait.** Startup requires a wait shorter than `MaxAutoLockRenewalDuration`, because a lock could otherwise be lost before the batch is full. A renewal duration of zero turns renewal off, and Relayer then accepts any wait, because it does not always know the lock duration of the entity.
+- **Settlement.** Service Bus has no batch completion, and each completion is a request to the broker. The core pipeline therefore starts all settlements of a batch and then waits for all of them. RabbitMQ and SQS keep settling in order, because their settlement calls only write to a socket or a shared delete request. NATS also settles in order for now, although it waits for a confirmation of each acknowledgement (#2304).
+- **Failure outside the failure pipeline.** When a settlement fails, only the callbacks of unsettled messages fail. The processor then reports the error and abandons each message, as for a single-message handler.
+- **Unreadable bodies.** A message with an AMQP Value or Sequence body fails alone. The core reads the native body before the batch runs, so one such message would otherwise fail its whole batch until the broker dead-letters every message in it.
+- **Stop.** Native receives stop first, then collection. Messages that no handler received are abandoned at once, while running batches finish. Leaving them to lock expiry would block them for up to the lock duration and also count as a delivery.
+- **Sessions.** Startup rejects batches on session consumers. A batch would need several open callbacks in one session, which gives up the session's order.
+- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+
+**Consequences.** A batch does not keep the order of the queue, as with any processor that has more than one concurrent call. Each message costs one task for its open callback, which the native client needs to know when handling ends. Single-message consumers get one null check for each message and no allocation.
 
 ## D120. Pub/Sub batch handlers keep native callbacks open
 

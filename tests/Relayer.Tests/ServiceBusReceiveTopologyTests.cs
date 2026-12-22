@@ -110,7 +110,7 @@ public sealed class ServiceBusReceiveTopologyTests
             }
         },
             [], 1, 1, TimeSpan.FromMilliseconds(100));
-        ServiceBusConsumer.ValidateDeclaration("listen", options, subscription);
+        ServiceBusConsumer.ValidateDeclaration("listen", options, subscription, new());
         await using var transport = new ServiceBusSendTransport("listen", client, false, options, [], TopologyMode.Validate,
             consumers: [subscription]);
         var report = await transport.ApplyTopologyAsync(TopologyMode.Validate, default);

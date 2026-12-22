@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using RabbitMQ.Client;
@@ -90,25 +89,12 @@ internal sealed partial class RabbitMqConsumer
             _channel = channel;
             _abort = owner._abort.Token;
             _collector = new(owner._clock, owner._createBatchExecutor!, Leave);
-            var workers = new Task[owner.Declaration.Concurrency];
-
-            for (var i = 0; i < workers.Length; i++)
-            {
-                workers[i] = Task.Run(RunAsync);
-            }
-
-            Completion = CompleteAsync(workers);
+            Completion = _collector.RunAsync(owner.Declaration.Concurrency, RunAsync);
         }
 
         internal Task Completion
         {
             get;
-        }
-
-        private async Task CompleteAsync(Task[] workers)
-        {
-            await Task.WhenAll(workers).ConfigureAwait(false);
-            _collector.Dispose();
         }
 
         // The broker delivers everything before this subscription again.
@@ -169,8 +155,6 @@ internal sealed partial class RabbitMqConsumer
 
         private async Task RunAsync()
         {
-            // The activity that started the consumer is unrelated to the messages it will receive.
-            Activity.Current = null;
             var deliveries = new RabbitMqDelivery[_collector.MaximumSize];
             var dispositions = new Disposition[deliveries.Length];
 

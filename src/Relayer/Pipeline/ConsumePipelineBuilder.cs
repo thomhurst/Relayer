@@ -24,6 +24,7 @@ public sealed class ConsumePipelineBuilder
     private EndpointTelemetry? _telemetry;
     private ConsumeDelegate? _settlement;
     private Action<Disposition>? _validateSettlementRequest;
+    private Action<MessageContext>? _batchItemSettled;
     private ConsumeTracing? _tracing;
 
     internal void MapRaw<TMessage>(string? header = null, string? value = null)
@@ -124,7 +125,7 @@ public sealed class ConsumePipelineBuilder
             validateSettlementRequest: _validateSettlementRequest)
         {
             BatchExecution = new BatchExecution(_scopes, batch, identity, consumer, _failure, _classifier, _failures, activitySource, _tracing,
-                additional.Count == 0 ? null : additional.ToFrozenSet())
+                additional.Count == 0 ? null : additional.ToFrozenSet(), _batchItemSettled)
         };
     }
 
@@ -297,6 +298,13 @@ public sealed class ConsumePipelineBuilder
         _settlement = settlement;
         _validateSettlementRequest = validateRequest;
         return this;
+    }
+
+    // Settles the messages of a batch at the same time instead of one after the other, and calls settled after each success.
+    internal ConsumePipelineBuilder SettleBatchConcurrently(ConsumeDelegate settlement, Action<MessageContext> settled)
+    {
+        _batchItemSettled = settled;
+        return Settle(settlement);
     }
 
     /// <summary>Builds this consumer once. Size the context pool for its maximum concurrent deliveries.</summary>
