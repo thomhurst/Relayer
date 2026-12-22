@@ -114,6 +114,37 @@ public class InMemoryTransportTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Consumers_cannot_register_after_the_first_start(bool batch)
+    {
+        await using var transport = Transport();
+        await transport.StartAsync(default);
+        await AssertRejectedAsync();
+        await transport.StopAsync(default);
+        await AssertRejectedAsync();
+
+        async Task AssertRejectedAsync()
+        {
+            await Assert.That(Register).Throws<InvalidOperationException>()
+                .WithMessage("Register in-memory consumers before the first StartAsync.");
+        }
+
+        void Register()
+        {
+            if (batch)
+            {
+                transport.RegisterBatchConsumer("orders", static (_, _, _) => default,
+                    static _ => throw new InvalidOperationException("A rejected consumer must not create an executor."), null, 1);
+            }
+            else
+            {
+                transport.RegisterConsumer("orders", static (_, _) => new(Disposition.Complete));
+            }
+        }
+    }
+
+    [Test]
     public async Task Queue_consumers_compete_and_settle_each_delivery_once()
     {
         await using var transport = Transport();

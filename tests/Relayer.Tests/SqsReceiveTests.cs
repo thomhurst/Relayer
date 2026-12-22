@@ -127,6 +127,64 @@ public sealed class SqsReceiveTests
     }
 
     [Test]
+    public async Task Failed_polls_are_logged_and_wait_longer_until_a_poll_succeeds()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var logs = new LogCapture();
+        var failure = new AmazonSQSException("access denied");
+        using var client = new ReceiveClient { PollFailure = failure };
+        var clock = new BackoffClock();
+        await using var consumer = new SqsConsumer(Declaration(), client, "url", (_, _) =>
+        {
+            // The poll after this message fails again.
+            client.PollFailure = failure;
+            return default;
+        }, clock, logs);
+        await consumer.StartAsync(default);
+
+        foreach (var seconds in new[] { 1, 2, 4, 8, 16, 30 })
+        {
+            var wait = await NextWaitAsync(seconds);
+            client.PollFailure = failure;
+            wait.Fire();
+        }
+
+        var last = await NextWaitAsync(30);
+        await client.Deliveries.Writer.WriteAsync(Message("body", 1), deadline.Token);
+        last.Fire();
+        await NextWaitAsync(1);
+        await consumer.StopAsync(deadline.Token);
+
+        async Task<ConsumerCircuitTests.Timer> NextWaitAsync(int seconds)
+        {
+            var wait = await clock.Waits.Reader.ReadAsync(deadline.Token);
+            await Assert.That(wait.Due).IsEqualTo(TimeSpan.FromSeconds(seconds));
+            var entry = logs.Take("PollFailed").Single();
+            await Assert.That(entry.Level).IsEqualTo(LogLevel.Warning);
+            await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+            await Assert.That(entry.Message).Contains("orders");
+            return wait;
+        }
+    }
+
+    // Each wait ends only when the test fires its timer.
+    private sealed class BackoffClock : TimeProvider
+    {
+        internal Channel<ConsumerCircuitTests.Timer> Waits
+        {
+            get;
+        } = Channel.CreateUnbounded<ConsumerCircuitTests.Timer>();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ConsumerCircuitTests.Timer(callback, state);
+            timer.Change(dueTime, period);
+            Waits.Writer.TryWrite(timer);
+            return timer;
+        }
+    }
+
+    [Test]
     public async Task Failed_processing_is_logged_and_the_worker_continues()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

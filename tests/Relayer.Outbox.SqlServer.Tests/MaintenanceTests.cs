@@ -8,6 +8,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Relayer.Tests;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.SqlServer.Tests;
@@ -44,11 +45,18 @@ public sealed class MaintenanceTests(SqlServerFixture database)
         }
 
         var transport = new Transport();
-        using var worker = Worker(data, transport);
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = Worker(data, transport, logger: loggers.CreateLogger<SqlServerMaintenanceWorker>());
         await Assert.That(await worker.SweepAsync()).IsEqualTo(2);
         await Assert.That(transport.Sent).IsEqualTo(1);
-        await Assert.That(await Scalar($"SELECT COUNT_BIG(*) FROM {SqlServerOutboxSchema.DeadTable(data.Options)} WHERE last_error LIKE '%{error}%' AND attempts=1")).IsEqualTo(1L);
+        var dead = SqlServerOutboxSchema.DeadTable(data.Options);
+        await Assert.That(await Scalar($"SELECT COUNT_BIG(*) FROM {dead} WHERE last_error LIKE '%{error}%' AND attempts=1")).IsEqualTo(1L);
         await Assert.That(await Scalar($"SELECT COUNT_BIG(*) FROM {data.Table}")).IsEqualTo(0L);
+        var reason = await Scalar<string>($"SELECT last_error FROM {dead}");
+        var entry = logs.Take("Quarantined").Single();
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Message).IsEqualTo($"SQL Server outbox row {bad} moved to dead storage: {reason}");
     }
 
     [Test]
@@ -452,7 +460,8 @@ public sealed class MaintenanceTests(SqlServerFixture database)
         await Assert.That(await Scalar($"SELECT COUNT_BIG(*) FROM {SqlServerOutboxSchema.DeadTable(data.Options)} WHERE last_error LIKE '%missing%'")).IsEqualTo(1L);
     }
 
-    private SqlServerMaintenanceWorker Worker(StoreData data, Transport transport, TimeSpan? recoveryDelay = null)
+    private SqlServerMaintenanceWorker Worker(StoreData data, Transport transport, TimeSpan? recoveryDelay = null,
+        ILogger<SqlServerMaintenanceWorker>? logger = null)
     {
         return new(
                 new SqlConnectionStringBuilder(database.ConnectionString) { InitialCatalog = "master", MaxPoolSize = 2 }.ConnectionString,
@@ -463,15 +472,20 @@ public sealed class MaintenanceTests(SqlServerFixture database)
                     BatchSize = 4,
                     RecoveryDelay = recoveryDelay ?? TimeSpan.Zero
                 },
-                [transport], NullLogger<SqlServerMaintenanceWorker>.Instance);
+                [transport], logger ?? NullLogger<SqlServerMaintenanceWorker>.Instance);
     }
 
-    private async Task<long> Scalar(string sql)
+    private Task<long> Scalar(string sql)
+    {
+        return Scalar<long>(sql);
+    }
+
+    private async Task<T> Scalar<T>(string sql)
     {
         await using var connection = new SqlConnection(database.ConnectionString);
         await connection.OpenAsync();
         await using var command = new SqlCommand(sql, connection);
-        return (long)(await command.ExecuteScalarAsync())!;
+        return (T)(await command.ExecuteScalarAsync())!;
     }
 
     private sealed class Transport(Func<CancellationToken, ValueTask>? send = null) : ITransport

@@ -412,7 +412,8 @@ Each pass refreshes its leadership lease on acquisition. An empty pass that take
 of `LeaseDuration` keeps that deadline. All other passes renew at completion.
 
 Malformed encoded headers are transferred immediately to `outbox_dead`, with the raw payload and an
-actionable `last_error`. Recovery can quarantine these rows and dispatch other eligible rows in the
+actionable `last_error`, and logged as an error with the message ID and that reason.
+Recovery can quarantine these rows and dispatch other eligible rows in the
 same pass when the outbox table has `AFTER UPDATE` or `AFTER DELETE` audit triggers that do not return
 result sets. Recovery records missing transports and invalid endpoint capabilities as failed
 attempts without stalling unrelated groups. Preparation and unclassified native send failures use
