@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Npgsql;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -51,6 +52,7 @@ internal sealed class PostgreSqlFixture : IAsyncDisposable
 
             foreach (var database in databases)
             {
+                await WaitForReplicationSlots(database);
                 await Execute($"DROP DATABASE {database} WITH (FORCE)");
             }
         }
@@ -60,6 +62,19 @@ internal sealed class PostgreSqlFixture : IAsyncDisposable
             var failure = new InvalidOperationException($"Could not drop PostgreSQL test database {Database}.", exception);
             Console.Error.WriteLine(failure);
             TestContext.Current!.StateBag.GetOrAdd("PostgreSqlFixture.CleanupFailures", static _ => new List<Exception>()).Add(failure);
+        }
+    }
+
+    // FORCE does not end a session that holds a logical slot, and closing a connection does not wait for its session
+    // to end. This only waits, for a limited time, so a slot that a test leaks still fails the drop.
+    private async Task WaitForReplicationSlots(string database)
+    {
+        var elapsed = Stopwatch.StartNew();
+        await using var active = _admin!.CreateCommand($"SELECT EXISTS (SELECT FROM pg_replication_slots WHERE database = '{database}' AND active)");
+
+        while (await active.ExecuteScalarAsync() is true && elapsed.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            await Task.Delay(20);
         }
     }
 
