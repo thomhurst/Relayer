@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Threading.Channels;
 using Google.Cloud.PubSub.V1;
@@ -72,7 +73,7 @@ public sealed class GooglePubSubBatchHandlerTests
 
             return default;
         };
-        using var deadLettered = new DeadLetterCounter(app.Subscription);
+        using var metrics = new MetricTotals(app.Subscription);
         await app.PublishAsync((1, "a"), (2, "b"), (3, "c"));
         await app.StartAsync();
 
@@ -81,7 +82,10 @@ public sealed class GooglePubSubBatchHandlerTests
 
         await app.Host.StopAsync(app.Token);
         await app.AssertSettledAsync(acknowledged: 3, returned: 0, deadLetters: 1);
-        await Assert.That(deadLettered.Count).IsEqualTo(1);
+        await Assert.That(metrics["relayer.dead_lettered"]).IsEqualTo(1);
+        await Assert.That(metrics["messaging.client.consumed.messages"]).IsEqualTo(3);
+        await Assert.That(metrics["relayer.retries"]).IsEqualTo(1);
+        await Assert.That(metrics["messaging.process.duration"]).IsEqualTo(1);
     }
 
     [Test]
@@ -365,36 +369,46 @@ public sealed class GooglePubSubBatchHandlerTests
         }
     }
 
-    private sealed class DeadLetterCounter : IDisposable
+    // The sum of each counter, and the number of recorded durations.
+    private sealed class MetricTotals : IDisposable
     {
         private readonly MeterListener _listener = new();
-        private long _count;
+        private readonly ConcurrentDictionary<string, long> _totals = new();
 
-        internal DeadLetterCounter(string subscription)
+        internal MetricTotals(string subscription)
         {
             _listener.InstrumentPublished = static (instrument, listener) =>
             {
-                if (instrument.Name == "relayer.dead_lettered")
+                if (instrument.Name is "relayer.dead_lettered" or "relayer.retries" or "messaging.client.consumed.messages" or "messaging.process.duration")
                 {
                     listener.EnableMeasurementEvents(instrument);
                 }
             };
-            _listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            _listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) => Add(instrument, value, tags));
+            _listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) => Add(instrument, 1, tags));
+            _listener.Start();
+
+            void Add(Instrument instrument, long value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
             {
                 foreach (var tag in tags)
                 {
-                    // Parallel tests use the same instrument name.
+                    // Parallel tests use the same instrument names.
                     if (Equals(tag.Value, subscription))
                     {
-                        Interlocked.Add(ref _count, value);
+                        _totals.AddOrUpdate(instrument.Name, value, (_, total) => total + value);
                         return;
                     }
                 }
-            });
-            _listener.Start();
+            }
         }
 
-        internal long Count => Interlocked.Read(ref _count);
+        internal long this[string instrument]
+        {
+            get
+            {
+                return _totals.GetValueOrDefault(instrument);
+            }
+        }
 
         public void Dispose()
         {

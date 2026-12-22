@@ -1,6 +1,8 @@
+using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Relayer.Pipeline;
 using Relayer.Serialization;
+using Relayer.Transports;
 using static Relayer.Tests.BatchPipelineTests;
 
 namespace Relayer.Tests;
@@ -10,9 +12,10 @@ namespace Relayer.Tests;
 public class BatchPipelineAllocationTests
 {
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task Warmed_batches_add_no_allocations_beyond_identical_fresh_DI_scope_and_sender(bool bufferedSends)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task Warmed_batches_add_no_allocations_beyond_identical_fresh_DI_scope_and_sender(bool bufferedSends, bool metrics)
     {
         const int Iterations = 1_000;
         await using var provider = Provider(size: 10);
@@ -20,8 +23,27 @@ public class BatchPipelineAllocationTests
         using var batchCancellation = new CancellationTokenSource();
         var deliveries = Enumerable.Range(0, 10).Select(_ => new CancellationTokenSource()).ToArray();
         var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        using var instrumentation = new RelayerInstrumentation();
+        using var listener = new MeterListener();
+        long durations = 0;
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) =>
+        {
+        });
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) => durations++);
+
+        if (metrics)
+        {
+            listener.EnableMeasurementEvents(instrumentation.Consumed);
+            listener.EnableMeasurementEvents(instrumentation.ProcessDuration);
+        }
+
         var consumer = new ConsumePipelineBuilder(scopes, provider.GetRequiredService<MessageTypeRegistry>(),
             provider.GetRequiredService<IMessageSerializer>(), static (_, error, _) => ValueTask.FromException(error))
+            .Telemetry(instrumentation.CreateEndpoint(new()
+            {
+                System = "test",
+                Destination = "source"
+            }))
             .BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, AllocationHandler>(), Definition(provider));
         var message = new ConsumeMessage { MessageId = "allocation", MessageType = new("batch.payload", 1), Body = new(new byte[] { 1 }) };
         var contexts = new DefaultMessageContext[10];
@@ -99,6 +121,8 @@ public class BatchPipelineAllocationTests
         {
             delivery.Dispose();
         }
+
+        await Assert.That(durations).IsEqualTo(metrics ? Iterations * 2 : 0);
 
         if (firstMismatch is { } mismatch)
         {

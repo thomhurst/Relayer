@@ -40,7 +40,7 @@ public sealed class ConsumePipelineBuilder
     }
 
     /// <summary>Builds a homogeneous batch consumer using its existing size, wait and concurrency declaration.</summary>
-    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry counts dead-lettered messages only.</remarks>
+    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry records one process duration for each batch.</remarks>
     public ConsumePipeline BuildBatch(HandlerDescriptor descriptor, IConsumerDefinition consumer,
         System.Diagnostics.ActivitySource? activitySource = null)
     {
@@ -251,7 +251,7 @@ public sealed class ConsumePipelineBuilder
     }
 
     /// <summary>Attaches this endpoint's process metrics and generated failure logging.</summary>
-    /// <remarks>A batch consumer uses the recorder to count dead-lettered messages. It does not record the per-message process metrics.</remarks>
+    /// <remarks>A batch consumer counts every message, but records one duration for each batch and no critical time.</remarks>
     public ConsumePipelineBuilder Telemetry(EndpointTelemetry telemetry)
     {
         EnsureMutable();

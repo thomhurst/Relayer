@@ -161,15 +161,17 @@ public class InMemoryBatchTests
         // Resolve first: the listener callback also runs while other tests build their providers.
         var meter = app.Meter;
         using var metrics = new MeterListener();
-        var deadLettered = 0L;
+        var totals = new ConcurrentDictionary<string, long>();
         metrics.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Name == "relayer.dead_lettered" && instrument.Meter == meter)
+            if (instrument.Name is "relayer.dead_lettered" or "relayer.retries" or "messaging.client.consumed.messages" or "messaging.process.duration"
+                && instrument.Meter == meter)
             {
                 listener.EnableMeasurementEvents(instrument);
             }
         };
-        metrics.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref deadLettered, value));
+        metrics.SetMeasurementEventCallback<long>((instrument, value, _, _) => totals.AddOrUpdate(instrument.Name, value, (_, total) => total + value));
+        metrics.SetMeasurementEventCallback<double>((instrument, _, _, _) => totals.AddOrUpdate(instrument.Name, 1, static (_, total) => total + 1));
         metrics.Start();
         await app.Send(1, 2, 3);
         await app.Start();
@@ -181,7 +183,10 @@ public class InMemoryBatchTests
         await Assert.That(app.Harness.Read<BatchOrder>(app.Harness.DeadLettered.Single().Message).Id).IsEqualTo(2);
         await Assert.That((await app.Harness.WaitForConsumedAsync<BatchOrder>(order => order.Id == 3).WaitAsync(s_limit)).Id).IsEqualTo(3);
         await Assert.That(app.Harness.WaitForConsumedAsync<BatchOrder>(order => order.Id == 2).IsCompleted).IsFalse();
-        await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(1);
+        await Assert.That(totals["relayer.dead_lettered"]).IsEqualTo(1);
+        await Assert.That(totals["messaging.client.consumed.messages"]).IsEqualTo(3);
+        await Assert.That(totals["relayer.retries"]).IsEqualTo(1);
+        await Assert.That(totals["messaging.process.duration"]).IsEqualTo(1);
 
         if (log)
         {

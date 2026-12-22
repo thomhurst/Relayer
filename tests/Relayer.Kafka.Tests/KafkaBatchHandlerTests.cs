@@ -91,9 +91,31 @@ public class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
         // End-of-partition markers must not reach the handler or the dead-letter topic.
         using var host = BuildHost(topics, control, configureConsumer: native => native.WithPartitionEof());
         long deadLettered = 0;
+        long consumed = 0;
+        long retries = 0;
+        long durations = 0;
+        var instruments = host.Services.GetRequiredService<RelayerInstrumentation>();
         using var listener = new MeterListener();
-        listener.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref deadLettered, count));
-        listener.EnableMeasurementEvents(host.Services.GetRequiredService<RelayerInstrumentation>().DeadLettered);
+        listener.SetMeasurementEventCallback<long>((instrument, count, _, _) =>
+        {
+            if (instrument == instruments.DeadLettered)
+            {
+                Interlocked.Add(ref deadLettered, count);
+            }
+            else if (instrument == instruments.Consumed)
+            {
+                Interlocked.Add(ref consumed, count);
+            }
+            else
+            {
+                Interlocked.Add(ref retries, count);
+            }
+        });
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) => Interlocked.Increment(ref durations));
+        listener.EnableMeasurementEvents(instruments.DeadLettered);
+        listener.EnableMeasurementEvents(instruments.Consumed);
+        listener.EnableMeasurementEvents(instruments.Retries);
+        listener.EnableMeasurementEvents(instruments.ProcessDuration);
         listener.Start();
         await host.StartAsync(token);
         await WaitAsync(() => control.Handled.Count == 6 && Interlocked.Read(ref deadLettered) == 4, token);
@@ -107,6 +129,10 @@ public class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
         await Assert.That((await ReadAsync(topics.DeadLetter, token)).Select(record => record.Id))
             .IsEquivalentTo(["input-5", "input-6", "input-7", "input-8"]);
         await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(4);
+        await Assert.That(Interlocked.Read(ref consumed)).IsEqualTo(10);
+        await Assert.That(Interlocked.Read(ref retries)).IsEqualTo(2);
+        // Dekaf decides how many batches the ten records form.
+        await Assert.That(Interlocked.Read(ref durations)).IsBetween(1, 10);
     }
 
     [Test]
