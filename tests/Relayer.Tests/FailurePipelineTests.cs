@@ -1614,6 +1614,40 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments(0, false, 0)]
+    [Arguments(1, false, 0)]
+    [Arguments(1, true, 1)]
+    public async Task Long_error_text_keeps_its_start_up_to_the_limit(int excess, bool pairAtLimit, int dropped)
+    {
+        const int MessageLimit = 1024;
+        const int StackTraceLimit = 2048;
+        var error = new TextFailure(Text(MessageLimit), Text(StackTraceLimit));
+        using var provider = Provider(new Transport { Capabilities = new() { DeadLetter = true } });
+        provider.GetRequiredService<Control>().Invoke = _ => throw error;
+        var result = await Pipeline(provider, FailureOptions.None).ProcessAsync(new());
+
+        await Assert.That(result.DeadLetter.Description).IsEqualTo(error.Message[..(MessageLimit - dropped)]);
+        using var history = JsonDocument.Parse(result.DeadLetter.Headers.ToArray().Single(p => p.Key == FailureHeaders.History).Value.ToString());
+        var attempt = history.RootElement.GetProperty("Attempts")[0];
+        await Assert.That(attempt.GetProperty("Message").GetString()).IsEqualTo(error.Message[..(MessageLimit - dropped)]);
+        await Assert.That(attempt.GetProperty("StackTrace").GetString()).IsEqualTo(error.StackTrace[..(StackTraceLimit - dropped)]);
+        await Assert.That(history.RootElement.GetProperty("Truncated").GetBoolean()).IsEqualTo(excess > 0);
+
+        // Varied text, so that only the start of the original matches. A surrogate pair can straddle the limit.
+        string Text(int limit)
+        {
+            var text = string.Create(limit + excess, 0, static (span, _) =>
+            {
+                for (var i = 0; i < span.Length; i++)
+                {
+                    span[i] = (char)('a' + i % 23);
+                }
+            });
+            return pairAtLimit ? text[..(limit - 1)] + "\U0001F600" : text;
+        }
+    }
+
+    [Test]
     [Arguments(2)]
     [Arguments(10)]
     public async Task History_keeps_the_time_of_each_failure_across_a_redelivery(int attemptsPerDelivery)
@@ -1855,6 +1889,11 @@ public class FailurePipelineTests
         public override string Message => new('m', 1000);
 
         public override string StackTrace => new('s', FailureMetadata.MaxStackTraceChars);
+    }
+
+    private sealed class TextFailure(string message, string stackTrace) : Exception(message)
+    {
+        public override string StackTrace => stackTrace;
     }
 
     private sealed class LongFailure : Exception

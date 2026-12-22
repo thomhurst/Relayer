@@ -30,8 +30,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     private Task? _controlTask;
     private Exception? _controlFailure;
     private ConsumerCircuit? _circuit;
-    // Only for batch handlers. Used by the start, then by the control task.
+    // True while one native call tests recovery. Never for sessions. Written by the start, then by the control task.
     private bool _probing;
+    private bool _reopened;
+    // Completes when a stop has cancelled the native receives. Each start of a recovery test replaces it.
+    private TaskCompletionSource? _receivesStopped;
     private EndpointTelemetry? _telemetry;
     private int _running;
     private int _disposed;
@@ -171,6 +174,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
 
         if (opened)
         {
+            Volatile.Write(ref _reopened, true);
             Volatile.Write(ref _pauseRequested, 1);
         }
 
@@ -225,11 +229,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         if (_receiveBatch is not null)
         {
             _batches = new(this);
+        }
 
-            if (_circuit is { } circuit)
-            {
-                SetProbing(circuit.State == 2);
-            }
+        if (_circuit is { } circuit && _processor is not null)
+        {
+            SetProbing(circuit.State == 2);
         }
 
         return _processor is { } processor
@@ -243,8 +247,31 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
             return StopBatchesAsync(batches);
         }
 
-        return _processor is { } processor
+        var stopping = _processor is { } processor
                 ? processor.StopProcessingAsync(CancellationToken.None) : _sessions!.StopProcessingAsync(CancellationToken.None);
+        _receivesStopped?.TrySetResult();
+        return stopping;
+    }
+
+    // Receives one message while the circuit tests recovery, so that a failed test uses one delivery attempt of one message.
+    // Lowers the limit only before a start, because the running processor cancels the handlers above a lower limit.
+    private void SetProbing(bool probing)
+    {
+        if (probing)
+        {
+            Volatile.Write(ref _reopened, false);
+            _receivesStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        _batches?.SetProbing(probing);
+        Volatile.Write(ref _probing, probing);
+        var configured = _receiveBatch is null ? Declaration.Concurrency : checked(Declaration.BatchSize * Declaration.Concurrency);
+        var calls = probing ? 1 : configured;
+
+        if (_processor!.MaxConcurrentCalls != calls)
+        {
+            _processor.UpdateConcurrency(calls);
+        }
     }
 
     private async Task ControlAsync(bool started)
@@ -346,7 +373,26 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
             return batches.ReceivedAsync(args);
         }
 
-        return (TrackHealth ? ProcessTrackedAsync(args) : _receive!(args, _abort.Token)).AsTask();
+        var handling = TrackHealth ? ProcessTrackedAsync(args) : _receive!(args, _abort.Token);
+        return Volatile.Read(ref _probing) ? FinishProbeAsync(handling, _receivesStopped!) : handling.AsTask();
+    }
+
+    // The processor receives again when its callback returns. After a failed test, the callback therefore stays open until
+    // the receives are cancelled. The circuit would otherwise reject the next message, which uses a delivery attempt.
+    // A reopened circuit always stops the processor, so this wait ends.
+    private async Task FinishProbeAsync(ValueTask handling, TaskCompletionSource receivesStopped)
+    {
+        try
+        {
+            await handling.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (Volatile.Read(ref _reopened))
+            {
+                await receivesStopped.Task.ConfigureAwait(false);
+            }
+        }
     }
 
     internal Task ProcessSessionAsync(ProcessSessionMessageEventArgs args)

@@ -137,6 +137,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
 | [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) | The Service Bus circuit tests recovery of a batch consumer with one call | Accepted |
 | [D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records) | The Kafka circuit holds a batch and retries its unfinished records | Accepted |
+| [D129](#d129-the-service-bus-circuit-tests-recovery-of-single-message-consumers-with-one-call) | The Service Bus circuit tests recovery of single-message consumers with one call | Accepted |
 
 ---
 
@@ -2909,3 +2910,19 @@ Extends the Kafka consumer circuit to the batch handlers of [D99](#d99-kafka-bat
 **Consequences.** The next batch of a lane starts only after the held batch is finished, so ordering is the same as without a circuit. Releasing a held batch replays all of its records, including the finished ones, because Dekaf has marked none of them. Consumers without a circuit breaker make the same native calls and allocate nothing extra. With one, the bookkeeping is pooled per handler.
 
 **Alternative rejected.** Testing recovery with one record is right for transports that limit delivery attempts. Kafka has no such limit, so a failed test with several records brings none of them closer to the dead-letter topic. One record would also split the batch into more handler calls, and a record that always fails would keep the healthy records behind it from being tested.
+
+## D129. The Service Bus circuit tests recovery of single-message consumers with one call
+
+Extends [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) to queue and subscription consumers without a batch handler (#2341).
+
+**Context.** The processor restarted with its configured concurrency, and the circuit admitted one message. The other calls each received a message that the circuit rejected. Those messages stayed locked until their locks expired, which used one delivery attempt each in every failed test.
+
+**Decision.**
+
+- **One native call tests recovery.** The restart sets the concurrency to one with `UpdateConcurrency`, and a success restores the configured value on the running processor. The limit is lowered only while the processor is stopped, because a running processor cancels the handlers above a lower limit.
+- **A failed test keeps its callback open until the native receives are cancelled.** The processor receives again as soon as a callback returns, which could be before the stop. The circuit would then reject the next message. The failed message is settled before this wait, so other consumers can take it at once.
+- **Session consumers keep their configured concurrency.** In Azure.Messaging.ServiceBus 7.21.0, `ServiceBusSessionProcessor.UpdateConcurrency` does not close the receivers of the sessions that it removes while the processor is stopped. In a test, such a session stayed locked for a minute, until its lock expired. Every recovery could therefore delay healthy sessions. [An SDK issue](https://github.com/Azure/azure-sdk-for-net/issues/65828) asks for a fix.
+
+**Consequences.** A failed test uses one attempt of one message for queues and subscriptions. The rules for opening the circuit do not change: messages that it rejects then are still left to lock expiry. A native `PrefetchCount` above zero still locks more messages. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
+
+**Alternatives rejected.** Abandoning the rejected messages at once would use the same number of attempts. Limiting only the calls per session would still receive one message for each session.
