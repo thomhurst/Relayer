@@ -298,7 +298,7 @@ const status = [
   ['Avro with generated codecs and startup-prepared schema registry', 'Implemented; Native AOT/trimming unsupported', true],
   ['SQS receiving, health and SNS topic/queue/subscription topology', 'Implemented', true],
   ['RabbitMQ topology, confirmed sends, receive/settlement and health', 'Implemented', true],
-  ['RabbitMQ Streams native connection and topology', 'Unpublished. Message execution awaits native graceful shutdown', true],
+  ['RabbitMQ Streams native connection and topology', <>Unpublished. Sending and receiving are <Link to="https://github.com/thomhurst/Relayer/issues/316">planned</Link> and wait for a client release that fixes <Link to="https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/514">client issue 514</Link></>, true],
   ['Google Cloud Pub/Sub native publishing, streaming pull, durable poison copies and topology', 'Implemented; prepared-client Native AOT coverage', true],
   ['NATS JetStream', 'Implemented; native comparison validated', true],
   ['Apache Pulsar transport', 'Planned; Native AOT prerequisite', false],
