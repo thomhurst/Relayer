@@ -364,6 +364,12 @@ By default the worker records the error and a durable exponential retry deadline
 not exhaust `MaxDispatchAttempts`. A completion error after a successful
 send leaves attempts unchanged. An expired or interrupted
 send may be delivered again: this is at-least-once delivery, not an atomic broker/database commit.
+
+Direct dispatch and recovery claim each batch in one transaction and complete it in another, so a batch waits
+for two durable commits instead of two for each message. If the completion fails after the send, every row of the batch
+stays in the table, and maintenance sends all of its messages again after their claims expire. Make handlers
+idempotent, or use the [inbox](#atomic-consumer-inbox). A smaller `BatchSize` limits how many messages one failure can repeat.
+
 Size `ClaimDuration` for the slowest expected database and broker operation. Direct dispatch accepts
 1 microsecond through 1,000,000 days at registration. MySQL stores claim expiry as `DATETIME(6)`.
 Direct dispatch uses the client UTC timestamp at MySQL's microsecond precision. It rounds fractional
@@ -653,10 +659,6 @@ The worker records the message and deletes its row in one transaction, so a work
 and a failure keeps the row and adds no record. A message that is sent again after a failure has one record. If your
 application reuses a message ID, the record describes the latest send.
 
-Direct dispatch and recovery complete each batch of sent messages in one transaction. If that transaction fails, every
-message of the batch is sent again. With the option off, each message commits separately, so only the messages that did
-not complete are sent again.
-
 Every worker's database user needs `INSERT` and `UPDATE` on the `sent` table, and the maintenance user also needs
 `SELECT` and `DELETE`. The server needs row-based binary logging, which is the MySQL default. Each worker checks this when it
 starts by running the insert without any rows. A missing table or permission therefore fails startup instead of failing
@@ -667,8 +669,8 @@ described above. Keep maintenance running with `RetainSentMessages` enabled whil
 option, existing records stay until you delete them.
 
 When the option is disabled, workers run the same SQL as before and do not need the table. When it is enabled, each
-message adds one metadata row and one index entry, and each direct or recovery batch adds two round trips to begin and
-commit its transaction. `MySqlOutboxCompletionBenchmarks` compares both settings.
+message adds one metadata row and one index entry. A direct or recovery batch of one message also adds two round trips to
+begin and commit a transaction. Larger batches already use one. `MySqlOutboxCompletionBenchmarks` compares both settings.
 [Message lookup](#find-a-missing-message) can report these records.
 
 ## Find a missing message

@@ -1032,13 +1032,12 @@ See [sent-message history](../website/docs/reference/sqlserver-store.md#sent-mes
 delete a row and record it in one statement, so completion runs `INSERT ... SELECT ... FOR UPDATE` and then `DELETE` in
 one `READ COMMITTED` transaction. The insert checks the claim and locks the row. The delete checks only `ROW_COUNT()`, so
 a claim that expires between the statements cannot leave a record beside a live row. Ordered dispatch uses the
-transaction that it already has. Direct dispatch and recovery use one transaction per completed batch: a transaction per
-message would need one durable commit each. The cost is that a failed completion resends the whole batch, which
-at-least-once delivery allows. The message ID is the primary key, and `ON DUPLICATE KEY UPDATE` keeps the latest send of a
-reused ID, as on PostgreSQL, so a reused ID cannot fail a completion after its send. Cleanup deletes history at
-`READ COMMITTED`, because the gap locks of MySQL's default isolation level block workers that record new sends. Disabled
-workers keep their completion SQL and commit each message separately. Workers run the insert without rows at startup, so
-a missing table or permission, or statement-based binary logging, fails before the first send.
+transaction that it already has. Direct dispatch and recovery use one transaction per completed batch, as they do without
+history (D55), and also for a batch of one message. The message ID is the primary key, and `ON DUPLICATE KEY UPDATE`
+keeps the latest send of a reused ID, as on PostgreSQL, so a reused ID cannot fail a completion after its send. Cleanup
+deletes history at `READ COMMITTED`, because the gap locks of MySQL's default isolation level block workers that record
+new sends. Disabled workers keep their completion SQL. Workers run the insert without rows at startup, so a missing
+table or permission, or statement-based binary logging, fails before the first send.
 See [sent-message history](../website/docs/reference/mysql-store.md#sent-message-history).
 
 **Consequences.** Recovery remains at-least-once; crashes between native acceptance and completion replay the
@@ -1574,10 +1573,21 @@ recording commits the dead copy and live-row transition in an explicit transacti
 Direct claims use the client UTC timestamp at `DATETIME(6)` precision. Round the duration up
 before formatting the expiry so the stored deadline is at least that duration from the claim timestamp.
 
+**One commit per batch (#2281).** A claim or completion of more than one row runs in one native
+transaction. Autocommit would make each row wait for its own durable commit, which dominated the
+cost of a batch. One row still autocommits, because an explicit transaction adds two round trips.
+The transaction uses `REPEATABLE READ`, MySQL's default, because MySQL rejects `READ COMMITTED`
+writes under statement-based binary logging. Sent history keeps `READ COMMITTED` and already
+rejects that logging mode at startup. A batch now holds its row locks until it commits. Direct
+dispatch and recovery can therefore deadlock when both claim the same rows in a different order.
+MySQL then rolls back one batch before its send, and recovery finds any rows that remain. Sorting
+each batch by message ID would avoid this, but it would change the order in which a batch is sent.
+
 **Consequences.** MySQL batching remains experimental upstream and does not promise one round
-trip. Partial claim batches may leave expiring claims after an error; no send begins without all
-outcomes being read. Completion failure never increments broker failure attempts. Queue overflow,
-shutdown, expiry and post-send database errors leave durable work with the same at-least-once
+trip. A failed claim batch claims no rows, and no send begins without all outcomes being read. A
+failed completion keeps every row of the batch, so all of its messages are sent again, which
+at-least-once delivery allows. Completion failure never increments broker failure attempts. Queue
+overflow, shutdown, expiry and post-send database errors leave durable work with the same at-least-once
 boundary as D33. Ordered dispatch, inbox and recovery remain separate deliverables; no eventual
 delivery guarantee is inferred from commit notification alone. See the
 [MySQL reference](../website/docs/reference/mysql-store.md#commit-triggered-unordered-dispatch).

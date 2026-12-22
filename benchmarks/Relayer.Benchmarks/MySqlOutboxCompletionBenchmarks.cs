@@ -6,7 +6,7 @@ using Relayer.Transports;
 
 namespace Relayer.Benchmarks;
 
-/// <summary>Measures completion of claimed rows with and without sent history. Requires RELAYER_BENCHMARK_MYSQL.</summary>
+/// <summary>Measures the claim of pending rows, and their completion with and without sent history. Requires RELAYER_BENCHMARK_MYSQL.</summary>
 [MemoryDiagnoser]
 public class MySqlOutboxCompletionBenchmarks
 {
@@ -15,9 +15,10 @@ public class MySqlOutboxCompletionBenchmarks
     private MySqlOutboxStore _store = null!;
     private MySqlOrderedLane _lane = null!;
     private OutboxClaim[] _claims = [];
+    private bool[] _claimed = [];
     private string _seed = null!;
 
-    [Params(1, 100)]
+    [Params(1, 2, 100)]
     public int Rows
     {
         get; set;
@@ -42,6 +43,7 @@ public class MySqlOutboxCompletionBenchmarks
         _store = new(_source, _options);
         _lane = new(_source, _options, TimeSpan.FromMinutes(5), 10);
         _claims = new OutboxClaim[Rows];
+        _claimed = new bool[Rows];
         _seed = $"""
             INSERT INTO {MySqlOutboxSchema.Table(_options)} (id, transport, destination, message_type, headers, body, created_at, claim_token, claim_expires_at)
             VALUES (@id, 'events', 'orders', 'order;v=1', X'', X'01', UTC_TIMESTAMP(6), @token, UTC_TIMESTAMP(6) + INTERVAL 1 HOUR)
@@ -50,8 +52,21 @@ public class MySqlOutboxCompletionBenchmarks
         await create.ExecuteNonQueryAsync();
     }
 
-    [IterationSetup]
-    public void Seed()
+    [IterationSetup(Targets = [nameof(Batch), nameof(Ordered)])]
+    public void SeedClaimed()
+    {
+        Seed();
+    }
+
+    [IterationSetup(Target = nameof(Claim))]
+    public void SeedPending()
+    {
+        Seed();
+        using var release = _source.CreateCommand($"UPDATE {MySqlOutboxSchema.Table(_options)} SET claim_token = NULL, claim_expires_at = NULL");
+        release.ExecuteNonQuery();
+    }
+
+    private void Seed()
     {
         using var connection = _source.OpenConnection();
         using var transaction = connection.BeginTransaction();
@@ -70,7 +85,20 @@ public class MySqlOutboxCompletionBenchmarks
         transaction.Commit();
     }
 
-    // Direct dispatch and recovery complete a batch. History puts the batch in one transaction.
+    // Direct dispatch and recovery claim a batch before they send it. Sent history does not change this path.
+    [Benchmark]
+    public async Task Claim()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _store.ClaimBatchAsync(_claims, _claimed, now, now.AddMinutes(5), default);
+
+        if (_claimed.AsSpan().Contains(false))
+        {
+            throw new InvalidOperationException("Incomplete benchmark claim.");
+        }
+    }
+
+    // Direct dispatch and recovery complete a batch in one transaction. Without history, a single row autocommits.
     [Benchmark]
     public async Task<long> Batch()
     {

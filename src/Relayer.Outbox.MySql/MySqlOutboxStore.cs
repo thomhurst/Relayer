@@ -90,7 +90,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
             SELECT NOT EXISTS (SELECT 1 FROM {table} WHERE id=@id);
             """;
         _claimBatch = new($"UPDATE {table} SET claim_token = @token, claim_expires_at = {dispatchExpires} WHERE id = @id AND lane IS NULL AND {EligibleAt(dispatchNow)}");
-        _completeBatch = new(MySqlSentHistory.Complete(options, dispatchFence), transactional: _retainSent);
+        _completeBatch = new(MySqlSentHistory.Complete(options, dispatchFence), recordsHistory: _retainSent);
         _count = new($"SELECT COUNT(*) FROM {table} WHERE {eligible}");
         _boundedCount = new($"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {eligible} LIMIT @countLimit) AS pending");
         _boundedCount.Command.Parameters.Add("countLimit", MySqlDbType.Int64);
@@ -526,7 +526,7 @@ public sealed class MySqlOutboxStore : IOutboxStore, IDisposable
         }
         finally
         {
-            // Without history each native mutation autocommits, so earlier acknowledged deletes survive later failures.
+            // A batch that did not commit has no outcomes. A single autocommitted delete keeps its outcome if a later read fails.
             for (var i = 0; i < outcomes.Length; i++)
             {
                 if (outcomes[i])
