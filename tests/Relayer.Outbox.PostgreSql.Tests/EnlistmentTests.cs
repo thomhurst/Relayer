@@ -440,6 +440,36 @@ public class EnlistmentTests
     }
 
     [Test]
+    public async Task Disposing_an_outer_selection_first_fails_and_keeps_the_inner_owner()
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services();
+        await using var scope = provider.CreateAsyncScope();
+        var orders = scope.ServiceProvider.GetRequiredService<OrdersContext>();
+        var audits = scope.ServiceProvider.GetRequiredService<AuditContext>();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        var outbox = scope.ServiceProvider.GetRequiredService<EntityFrameworkCoreOutbox>();
+
+        using var outer = orders.EnlistRelayerOutbox();
+        using var inner = audits.EnlistRelayerOutbox();
+
+        await Assert.That(() => outer.Dispose())
+            .Throws<InvalidOperationException>().WithMessageContaining("reverse creation order");
+
+        await sender.SendAsync(new Probe(1));
+        await orders.SaveChangesAsync();
+        await Assert.That(await database.Count()).IsEqualTo(0L);
+        await audits.SaveChangesAsync();
+        await Assert.That(await database.Count()).IsEqualTo(1L);
+
+        inner.Dispose();
+        await Assert.That(outbox.IsActive).IsTrue();
+        outer.Dispose();
+        await Assert.That(outbox.IsActive).IsFalse();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Automatic_savepoint_rollback_discards_only_sends_since_last_successful_save(bool synchronous)
@@ -1007,6 +1037,47 @@ public class EnlistmentTests
             .IsEqualTo(1L);
         await Assert.That(await database.Scalar("SELECT count(*) FROM batch_log")).IsEqualTo(3L);
         await Assert.That(await database.Scalar("SELECT count(*) FROM orders")).IsEqualTo(3L);
+    }
+
+    [Test]
+    [Arguments("test_", 7)]
+    [Arguments("other_", 32)]
+    public async Task Contexts_sharing_a_transaction_reject_different_outbox_settings(string tablePrefix, int lanes)
+    {
+        await using var database = new Database();
+        await database.Start();
+        await using var provider = database.Services();
+        await using var scope = provider.CreateAsyncScope();
+        var orders = scope.ServiceProvider.GetRequiredService<OrdersContext>();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        var options = new DbContextOptionsBuilder<AuditContext>();
+        options.UseNpgsql(orders.Database.GetDbConnection()).AddRelayerOutbox(scope.ServiceProvider, new()
+        {
+            Schema = Database.Options.Schema,
+            TablePrefix = tablePrefix,
+            Lanes = lanes
+        });
+        await using var audits = new AuditContext(options.Options);
+        await using var transaction = await orders.Database.BeginTransactionAsync();
+        await audits.Database.UseTransactionAsync(transaction.GetDbTransaction());
+
+        using (orders.EnlistRelayerOutbox())
+        {
+            await sender.SendAsync(new Probe(1));
+        }
+
+        using (audits.EnlistRelayerOutbox())
+        {
+            await sender.SendAsync(new Probe(2));
+        }
+
+        await orders.SaveChangesAsync();
+        await audits.SaveChangesAsync();
+        await Assert.That(async () => await transaction.CommitAsync())
+            .Throws<InvalidOperationException>().WithMessageContaining("must use identical outbox");
+
+        await transaction.RollbackAsync();
+        await Assert.That(await database.Count()).IsEqualTo(0L);
     }
 
     [Test]
