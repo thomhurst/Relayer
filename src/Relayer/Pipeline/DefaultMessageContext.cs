@@ -97,10 +97,22 @@ public sealed class DefaultMessageContext : MessageContext, IDisposable
         get; set;
     }
 
+    private Disposition? _failureDisposition;
+
     internal Disposition? FailureDisposition
     {
-        get; set;
+        get
+        {
+            return _failureDisposition;
+        }
+        set
+        {
+            _failureDisposition = value;
+        }
     }
+
+    // Reads the kind in place, because this runs for every settled message and the disposition is a large struct.
+    internal bool DeadLettersNatively => Nullable.GetValueRefOrDefaultRef(in _failureDisposition).Kind == DispositionKind.DeadLetter;
 
     internal Disposition ObservedDisposition => _receive?.Disposition ?? FailureDisposition ?? Disposition.Complete;
 

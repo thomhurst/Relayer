@@ -405,7 +405,7 @@ public sealed partial class ConsumePipeline
                                 return;
                             }
 
-                            if (_owner._settlement is not null && _context.FailureDisposition is { Kind: DispositionKind.DeadLetter })
+                            if (_owner._settlement is not null && _context.DeadLettersNatively)
                             {
                                 _owner.Telemetry?.RecordDeadLettered();
                             }

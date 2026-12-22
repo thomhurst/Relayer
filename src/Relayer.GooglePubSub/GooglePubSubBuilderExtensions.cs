@@ -74,7 +74,6 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
         foreach (var declaration in definition.Consumers)
         {
             var consumer = (ConsumerDefinition<GooglePubSubConsumerOptions>)declaration;
-            var batched = consumer.BatchSize > 1;
             var endpoint = new MessagingEndpoint { System = "gcp_pubsub", Destination = transport.TopicFor(consumer.Source), Subscription = consumer.Source };
             var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
             {
@@ -82,15 +81,11 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 Destination = endpoint.Destination,
                 Subscription = endpoint.Subscription
             });
-            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy)
-            {
-                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
-                EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
-            };
+            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
-                .Tracing(tracing, endpoint);
+                .Tracing(tracing, endpoint).Telemetry(telemetry);
             var worker = transport.CreateConsumer(consumer);
 
             if (transport.HealthTracking)
@@ -98,11 +93,10 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 worker.EnableHealthTracking(consumer.Concurrency, time);
             }
 
-            pipeline.Settle(worker.SettleContextAsync);
+            pipeline.Settle(worker.SettleContextAsync).ConfigureConsumer(provider, consumer);
 
-            if (batched)
+            if (consumer.BatchSize > 1)
             {
-                pipeline.ConfigureConsumer(provider, consumer);
                 var batch = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(
                     pipeline.BuildBatch(registry.Descriptors.Single(consumer.Selects), consumer), new("ce-"), consumer.Concurrency * consumer.BatchSize);
                 worker.ConfigureBatch(batch.ProcessBatchAsync, single => new(provider, name, consumer, consumer.Source, singleReceive: single, timeProvider: time),
@@ -110,8 +104,6 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 workers.Add(worker);
                 continue;
             }
-
-            pipeline.Telemetry(telemetry).ConfigureConsumer(provider, consumer);
 
             foreach (var handler in registry.Descriptors)
             {

@@ -40,7 +40,7 @@ public sealed class FailurePipeline
         get; init;
     }
 
-    // A transactional producer acknowledges the write before its consumer transaction commits.
+    // Replaces the endpoint recorder when a transactional producer acknowledges the write before its transaction commits.
     internal Action? EnlistDeadLetterCount
     {
         get; init;

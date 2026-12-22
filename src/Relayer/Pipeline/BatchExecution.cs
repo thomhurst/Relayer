@@ -327,6 +327,7 @@ internal sealed class BatchExecution
                     try
                     {
                         await settle(context).ConfigureAwait(false);
+                        RecordNativeDeadLetter(context);
                     }
                     catch (Exception error)
                     {
@@ -417,6 +418,7 @@ internal sealed class BatchExecution
             try
             {
                 await state.Settlements[i].ConfigureAwait(false);
+                RecordNativeDeadLetter(contexts.Span[i]);
                 settled(contexts.Span[i]);
             }
             catch (Exception error)
@@ -437,6 +439,15 @@ internal sealed class BatchExecution
         }
 
         return first;
+    }
+
+    // The failure pipeline counts dead-letter copies. A native dead-letter counts only after its settlement succeeds.
+    private static void RecordNativeDeadLetter(DefaultMessageContext context)
+    {
+        if (context.DeadLettersNatively)
+        {
+            context.Telemetry?.RecordDeadLettered();
+        }
     }
 
     private async ValueTask HandleFailureAsync(DefaultMessageContext context, Exception error)

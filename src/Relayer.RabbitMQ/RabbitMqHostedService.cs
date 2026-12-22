@@ -229,7 +229,6 @@ internal sealed class RabbitMqReceiveComposer
             ServerAddress = endpoint.ServerAddress,
             ServerPort = endpoint.ServerPort
         });
-        var batched = _consumer.BatchSize > 1;
         var policy = _consumer.Failure;
         var failures = new FailurePipeline(_provider, _name, _consumer.Source, _consumer.Source, new()
         {
@@ -238,26 +237,19 @@ internal sealed class RabbitMqReceiveComposer
             Jitter = policy.Jitter,
             CopyTimeout = policy.CopyTimeout,
             DeadLetterEndpoint = policy.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(_consumer.Source),
-        }, Copy)
-        {
-            // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
-            EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
-        };
+        }, Copy);
         var tracing = _provider.GetRequiredService<MessageTracing>();
         var settlement = new RabbitMqSettlement(tracing, endpoint);
         var pipeline = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
             _provider.GetRequiredService<MessageTypeRegistry>(), _provider.GetMessageSerializer(_name), failures,
             _consumer.FailureClassifier ?? _provider.GetService<IFailureClassifier>());
-        pipeline.Tracing(tracing, endpoint).Settle(settlement.SettleAsync);
+        pipeline.Tracing(tracing, endpoint).Telemetry(telemetry).Settle(settlement.SettleAsync).ConfigureConsumer(_provider, _consumer);
         var handlers = _provider.GetRequiredService<HandlerRegistry>().Descriptors;
 
-        if (batched)
+        if (_consumer.BatchSize > 1)
         {
-            pipeline.ConfigureConsumer(_provider, _consumer);
             return (pipeline.BuildBatch(handlers.Single(_consumer.Selects), _consumer), telemetry);
         }
-
-        pipeline.Telemetry(telemetry).ConfigureConsumer(_provider, _consumer);
 
         foreach (var handler in handlers)
         {

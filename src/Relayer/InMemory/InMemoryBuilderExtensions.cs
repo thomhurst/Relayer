@@ -121,20 +121,15 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
             });
             var clock = provider.GetRequiredService<IOptionsMonitor<InMemoryTransportOptions>>().Get(name).TimeProvider;
             var failure = new FailurePipeline(provider, name, consumer.Source, consumer.Options.Group ?? consumer.Source,
-                true, consumer.Failure, Copy, provider.GetService<IFailureScheduler>(), clock)
-            {
-                // A batch pipeline has no endpoint recorder, so its dead letters are counted here and at settlement.
-                EnlistDeadLetterCount = batchHandler is null ? null : () => telemetry.RecordDeadLettered(),
-            };
+                true, consumer.Failure, Copy, provider.GetService<IFailureScheduler>(), clock);
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name),
                 failure, consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), endpoint);
+            pipeline.Tracing(provider.GetRequiredService<MessageTracing>(), endpoint).Telemetry(telemetry).Settle(SettleAsync);
+            pipeline.ConfigureConsumer(provider, consumer);
 
             if (batchHandler is not null)
             {
-                pipeline.Settle(context => SettleBatchItemAsync(context, telemetry));
-                pipeline.ConfigureConsumer(provider, consumer);
                 var batch = new ReceivePipeline<InMemoryDelivery, InMemoryMessageBinding>(pipeline.BuildBatch(batchHandler, consumer),
                     headerNames, checked(consumer.BatchSize * consumer.Concurrency));
                 registrations.Add(() => transport.RegisterBatchConsumer(consumer.Source, batch.ProcessBatchAsync,
@@ -143,9 +138,6 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
                     consumer.Options.Group, consumer.Concurrency));
                 continue;
             }
-
-            pipeline.Telemetry(telemetry).Settle(SettleAsync);
-            pipeline.ConfigureConsumer(provider, consumer);
 
             foreach (var handler in handlers.Descriptors)
             {
@@ -188,19 +180,6 @@ internal sealed class InMemoryHostedService(IServiceProvider provider, string na
     {
         var message = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Message.Message;
         return new(destination, message.Body, message.Headers, message.OrderingKey);
-    }
-
-    private static ValueTask SettleBatchItemAsync(MessageContext context, EndpointTelemetry telemetry)
-    {
-        var deadLetter = context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Disposition.Kind == DispositionKind.DeadLetter;
-        var settlement = SettleAsync(context);
-
-        if (deadLetter)
-        {
-            telemetry.RecordDeadLettered();
-        }
-
-        return settlement;
     }
 
     private static ValueTask SettleAsync(MessageContext context)
