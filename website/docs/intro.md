@@ -18,13 +18,13 @@ Relayer uses the native client for I/O, ordering and settlement. It adds [failur
 
 Suppose an order service already writes JSON with CloudEvents headers to Kafka. Add a read-only audit consumer in a separate group. It gets its own offsets, so it can replay retained orders without taking partitions from billing. Keep side effects disabled during comparison.
 
-**Plain JSON without CloudEvents?** On `main`, [map existing JSON producers](transports/envelopes.md#existing-json-producers) with `consumer.Raw<OrderPlaced>()` or a type header. That option is unavailable in 0.3.1. Check the ID requirements before enabling an inbox.
+**Plain JSON without CloudEvents?** [Map existing JSON producers](transports/envelopes.md#existing-json-producers) with `consumer.Raw<OrderPlaced>()` or a type header. Check the ID requirements before enabling an inbox.
 
 The following two programs use .NET 10 with implicit usings and Apache Kafka 4.1.0 on `localhost:9092`. Create `orders` and `orders.dead-letter` first. Use a test topic with no other message types.
 
 ### Native producer
 
-In a console app with [Dekaf 1.31.0](https://www.nuget.org/packages/Dekaf/1.31.0), send one order. Reuse the same event ID if you retry this publication.
+In a console app with [Dekaf 1.35.0](https://www.nuget.org/packages/Dekaf/1.35.0), send one order. Reuse the same event ID if you retry this publication.
 
 ```csharp
 using Dekaf;
@@ -44,7 +44,7 @@ await producer.ForTopic("orders").ProduceAsync(
 
 ### Relayer consumer
 
-In a separate worker with the .NET generic host, reference [Relayer 0.3.1](https://www.nuget.org/packages/Relayer/0.3.1) and [Relayer.Kafka 0.3.1](https://www.nuget.org/packages/Relayer.Kafka/0.3.1). Replace the worker's `Program.cs` with this code.
+In a separate worker with the .NET generic host, reference [Relayer 0.6.0](https://www.nuget.org/packages/Relayer/0.6.0) and [Relayer.Kafka 0.6.0](https://www.nuget.org/packages/Relayer.Kafka/0.6.0). Replace the worker's `Program.cs` with this code.
 
 ```csharp
 using Dekaf.Consumer;

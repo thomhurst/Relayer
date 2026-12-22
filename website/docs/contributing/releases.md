@@ -178,6 +178,18 @@ nothing is overwritten. Never move a release tag to change an existing NuGet ver
 Releases run one at a time. New releases leave the active release running and can queue up to
 100 pending releases. GitHub Actions cancels additional runs if the queue is full.
 
+### Update the quick start after a release
+
+The quick start names exact package versions, and no workflow updates them. After a stable release is listed on
+[NuGet](https://www.nuget.org/packages/Relayer.Kafka), open a PR that updates them:
+
+1. Take the Dekaf version from the dependencies of the new `Relayer.Kafka` package. `main` can already use a later one.
+2. Build both programs in the [quick start](../intro.md#try-one-kafka-consumer) from the published packages, not from
+   project references, and run them against Kafka. Check that the order is handled. Then make the handler throw, and check
+   that it is retried once and that a copy arrives in `orders.dead-letter`.
+3. Update the versions in `website/docs/intro.md`, the sample title in `website/src/pages/index.js` and `README.md`.
+4. Search those files for text that says a feature is only on `main`, and remove it if the release includes the feature.
+
 ### Recover a release whose CI did not pass
 
 If a release was published on a commit whose CI was cancelled or failed for a reason unrelated to the code,
