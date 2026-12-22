@@ -14,6 +14,11 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     MessageTracing tracing, ILogger<NatsConsumerWorker>? logger = null, string? deadLetterSubject = null, string? clientId = null,
     NatsServerEndpoint server = default)
 {
+    private const string UnsupportedSettlement = "NATS settlement uses confirmed ACK after durable work. NAK cannot update failure headers; use in-process retries and a DeadLetterEndpoint, or native message APIs explicitly.";
+    private static readonly AckOpts s_confirmed = new()
+    {
+        DoubleAck = true
+    };
     private readonly MessageOperationTracing _ack = new(tracing, new()
     {
         System = "nats",
@@ -374,20 +379,14 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
 
         if (disposition.Kind != DispositionKind.Complete && !redeliver)
         {
-            throw new NotSupportedException("NATS settlement uses confirmed ACK after durable work. NAK cannot update failure headers; use in-process retries and a DeadLetterEndpoint, or native message APIs explicitly.");
+            throw new NotSupportedException(UnsupportedSettlement);
         }
 
-        // A batch shares one process span, so a failed settlement marks it here instead of through its message.
-        var batchProcess = _batch is null ? null : Activity.Current;
         using var activity = (redeliver ? _nak! : _ack).Start();
-        var confirmed = new AckOpts
-        {
-            DoubleAck = true
-        };
 
         try
         {
-            await (redeliver ? delivery.Message.NakAsync(confirmed, token) : delivery.Message.AckAsync(confirmed, token)).ConfigureAwait(false);
+            await (redeliver ? delivery.Message.NakAsync(s_confirmed, token) : delivery.Message.AckAsync(s_confirmed, token)).ConfigureAwait(false);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
@@ -395,7 +394,6 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             // be retried by a parallel recovery loop: native AckWait owns redelivery.
             MessageOperationTracing.Fail(activity, "_OTHER");
             (context as DefaultMessageContext)?.CoreProcessing.RecordSettlementFailure(error);
-            MessageOperationTracing.Fail(batchProcess, "_OTHER");
 
             if (logger is not null)
             {

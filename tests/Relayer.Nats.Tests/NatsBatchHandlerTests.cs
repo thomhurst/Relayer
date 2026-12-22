@@ -133,14 +133,61 @@ public sealed class NatsBatchHandlerTests
     }
 
     [Test]
-    public async Task Failed_acknowledgement_leaves_only_its_own_message()
+    public async Task Acknowledgements_of_a_batch_overlap()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
         var token = deadline.Token;
         var broker = await NatsSessionBroker.Current.WaitAsync(token);
         var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token);
-        using var host = fixture.Host(3, s_second);
+        using var host = fixture.Host(3, TimeSpan.Zero);
+        await host.StartAsync(token);
+        var replies = "held." + fixture.Stream;
+        await using var requests = await native.SubscribeCoreAsync<byte[]>(replies, cancellationToken: token);
+        await native.PingAsync(token);
+        var context = new NatsJSContext(native);
+        var deliveries = new NatsDelivery[3];
+
+        for (var i = 0; i < deliveries.Length; i++)
+        {
+            var body = Encoding.UTF8.GetBytes($$"""{"Value":{{i}}}""");
+            var message = new NatsMsg<ReadOnlyMemory<byte>>(fixture.Stream, replies, body.Length, Fixture.Headers(), body, native);
+            deliveries[i] = new(new NatsJSMsg<ReadOnlyMemory<byte>>(message, context), null!);
+        }
+
+        // The running host composed this pipeline, so the test covers the registration as well.
+        var worker = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats").Consumers.Single();
+        var processing = worker.ReceiveBatch!(deliveries, new Disposition[3], token).AsTask();
+        var held = new List<NatsMsg<byte[]>>();
+
+        // Confirms nothing until every acknowledgement has arrived. If they waited for each other, the first would time out.
+        while (held.Count < deliveries.Length)
+        {
+            var next = requests.Msgs.ReadAsync(token).AsTask();
+            await Assert.That(await Task.WhenAny(next, processing)).IsSameReferenceAs(next);
+            held.Add(await next);
+        }
+
+        await Assert.That(processing.IsCompleted).IsFalse();
+
+        foreach (var request in held)
+        {
+            await request.ReplyAsync(cancellationToken: token);
+        }
+
+        await processing;
+        await host.StopAsync(token);
+    }
+
+    [Test]
+    public async Task Failed_acknowledgements_leave_only_their_own_messages()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token);
+        using var host = fixture.Host(4, s_second);
         var spans = new ConcurrentQueue<Activity>();
         var tracing = host.Services.GetRequiredService<MessageTracing>();
         using var listener = new ActivityListener
@@ -150,45 +197,42 @@ public sealed class NatsBatchHandlerTests
             ActivityStopped = spans.Enqueue
         };
         ActivitySource.AddActivityListener(listener);
-        await fixture.PublishAsync(1, 3, token);
+        await fixture.PublishAsync(1, 4, token);
         var context = new NatsJSContext(native);
         var consumer = await context.GetConsumerAsync(fixture.Stream, "worker", token);
         var deliveries = new List<NatsDelivery>();
 
         await foreach (var message in consumer.FetchAsync(new()
         {
-            MaxMsgs = 3
+            MaxMsgs = 4
         }, NatsRawSerializer<ReadOnlyMemory<byte>>.Default, token))
         {
             deliveries.Add(new(message, consumer));
         }
 
-        // Nobody subscribes to this reply subject, so the server cannot confirm the second acknowledgement.
-        var lost = deliveries[1].Message;
-        var unconfirmed = new NatsMsg<ReadOnlyMemory<byte>>(lost.Subject, "nobody." + fixture.Stream, lost.Size, lost.Headers, lost.Data, native);
-        deliveries[1] = new(new NatsJSMsg<ReadOnlyMemory<byte>>(unconfirmed, context), consumer);
+        // Nobody subscribes to this reply subject, so the server cannot confirm the first and third acknowledgements.
+        foreach (var index in new[] { 0, 2 })
+        {
+            var lost = deliveries[index].Message;
+            var unconfirmed = new NatsMsg<ReadOnlyMemory<byte>>(lost.Subject, "nobody." + fixture.Stream, lost.Size, lost.Headers, lost.Data, native);
+            deliveries[index] = new(new NatsJSMsg<ReadOnlyMemory<byte>>(unconfirmed, context), consumer);
+        }
 
-        var definition = Definition(host);
-        var worker = new NatsConsumerWorker(fixture.Stream, "worker", new(), 1, tracing);
-        var pipeline = new ConsumePipelineBuilder(host.Services.GetRequiredService<IServiceScopeFactory>(),
-            host.Services.GetRequiredService<MessageTypeRegistry>(), host.Services.GetMessageSerializer("nats"),
-            static (_, error, _) => ValueTask.FromException(error))
-            .Tracing(tracing, new()
-            {
-                System = "nats",
-                Destination = fixture.Stream
-            })
-            .Settle(worker.SettleContextAsync)
-            .BuildBatch(host.Services.GetRequiredService<HandlerRegistry>().Descriptors.Single(definition.Selects), definition);
-        var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(pipeline, new("ce-"), 3);
-        worker.ConfigureBatch(NatsBatchRequests.Create(definition)!, receive.ProcessBatchAsync);
-        await receive.ProcessBatchAsync(deliveries.ToArray(), new Disposition[3], token);
+        // The host starts after the fetch, so its own loop receives nothing while the messages wait for AckWait.
+        await host.StartAsync(token);
+        var worker = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats").Consumers.Single();
+        await Assert.That(async () => await worker.ReceiveBatch!(deliveries.ToArray(), new Disposition[4], token))
+            .Throws<NatsNoRespondersException>();
 
-        await Assert.That((await fixture.ConsumerAsync(token)).NumAckPending).IsEqualTo(1);
+        await Assert.That((await fixture.ConsumerAsync(token)).NumAckPending).IsEqualTo(2);
         var process = spans.Single(span => Equals(span.GetTagItem("messaging.operation.name"), "process"));
         await Assert.That(process.Status).IsEqualTo(ActivityStatusCode.Error);
-        await Assert.That(spans.Where(span => Equals(span.GetTagItem("messaging.operation.name"), "ack")).Select(span => span.Status))
-            .IsEquivalentTo(new[] { ActivityStatusCode.Unset, ActivityStatusCode.Error, ActivityStatusCode.Unset }, CollectionOrdering.Matching);
+        await Assert.That(process.GetTagItem("error.type")).IsEqualTo("_OTHER");
+        var acknowledgements = spans.Where(span => Equals(span.GetTagItem("messaging.operation.name"), "ack")).ToArray();
+        await Assert.That(acknowledgements.Count(span => span.Status == ActivityStatusCode.Error)).IsEqualTo(2);
+        await Assert.That(acknowledgements.Count(span => span.Status == ActivityStatusCode.Unset)).IsEqualTo(2);
+        await Assert.That(acknowledgements.All(span => span.ParentSpanId == process.SpanId)).IsTrue();
+        await host.StopAsync(token);
     }
 
     [Test]
@@ -689,7 +733,13 @@ public sealed class NatsBatchHandlerTests
 
         internal async Task PublishAsync(string body, CancellationToken token)
         {
-            var headers = new NatsHeaders
+            (await _jetStream!.PublishAsync(_subject, body, NatsUtf8PrimitivesSerializer<string>.Default, headers: Headers(), cancellationToken: token))
+                .EnsureSuccess();
+        }
+
+        internal static NatsHeaders Headers()
+        {
+            return new()
             {
                 ["ce-specversion"] = "1.0",
                 ["ce-id"] = Guid.NewGuid().ToString("N"),
@@ -697,8 +747,6 @@ public sealed class NatsBatchHandlerTests
                 ["ce-type"] = "nats.batch.work;v=1",
                 ["content-type"] = "application/json"
             };
-            (await _jetStream!.PublishAsync(_subject, body, NatsUtf8PrimitivesSerializer<string>.Default, headers: headers, cancellationToken: token))
-                .EnsureSuccess();
         }
 
         internal async Task<ConsumerInfo> ConsumerAsync(CancellationToken token)

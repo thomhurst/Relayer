@@ -129,7 +129,17 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint).Telemetry(telemetry);
             var worker = transport.CreateConsumer(consumer.Options.Stream, consumer.Source, consumer.Options.Settings,
                 consumer.Concurrency, consumer.Failure.DeadLetterEndpoint);
-            pipeline.Settle(worker.SettleContextAsync);
+
+            if (batchHandler is null)
+            {
+                pipeline.Settle(worker.SettleContextAsync);
+            }
+            else
+            {
+                // Each confirmed acknowledgement is a round trip to the server, so the messages of a batch settle at the same time.
+                pipeline.SettleBatchConcurrently(worker.SettleBatchItemAsync, NatsConsumerWorker.BatchItemSettled);
+            }
+
             pipeline.ConfigureConsumer(provider, consumer);
 
             if (batchHandler is not null)
