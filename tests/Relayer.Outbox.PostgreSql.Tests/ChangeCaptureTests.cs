@@ -3,12 +3,14 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Npgsql.Replication;
 using Npgsql.Replication.PgOutput;
 using NpgsqlTypes;
+using Relayer.Tests;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -572,6 +574,8 @@ public class ChangeCaptureTests
         await Provision(source, fixture.ConnectionString);
         var transport = new RecordingTransport();
         var clock = new RecordingTimerProvider();
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
         var interval = TimeSpan.FromTicks(ticks);
         var expectedPeriod = TimeSpan.FromMilliseconds(milliseconds);
         using var worker = new PostgreSqlChangeCaptureWorker(source,
@@ -590,7 +594,7 @@ public class ChangeCaptureTests
                 ReconnectDelay = interval,
                 IdleCheckpointInterval = interval
             },
-            [transport], NullLogger<PostgreSqlChangeCaptureWorker>.Instance, NullLogger<PostgreSqlMaintenanceWorker>.Instance,
+            [transport], loggers.CreateLogger<PostgreSqlChangeCaptureWorker>(), NullLogger<PostgreSqlMaintenanceWorker>.Instance,
             NullLogger<PostgreSqlDirectDispatcher>.Instance, timeProvider: clock);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await worker.StartAsync(timeout.Token);
@@ -614,6 +618,10 @@ public class ChangeCaptureTests
 
             // Wait for the replacement stream so startup recovery cannot dispatch the new row.
             await Assert.That(await clock.ReconnectDelay.Task.WaitAsync(timeout.Token)).IsEqualTo(expectedPeriod);
+            // The worker logs the failure before it starts the reconnect delay.
+            var disconnect = logs.Take("Reconnecting").FirstOrDefault();
+            await Assert.That(disconnect?.Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(disconnect?.Exception).IsAssignableTo<NpgsqlException>();
             await Streaming(source, timeout.Token);
             await using var current = source.CreateCommand($"SELECT active_pid FROM pg_replication_slots WHERE slot_name = '{Slot}'");
             await Assert.That((int)(await current.ExecuteScalarAsync(timeout.Token))!).IsNotEqualTo(previous);
