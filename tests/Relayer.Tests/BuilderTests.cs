@@ -466,6 +466,25 @@ public class BuilderTests
     }
 
     [Test]
+    public async Task Captured_transport_builder_rejects_late_topology_routes_requests_and_serializers()
+    {
+        TransportBuilder<BrokerOptions, ConsumerOptions> transport = null!;
+        new ServiceCollection().AddRelayer(relayer =>
+            relayer.AddTransport<BrokerOptions, ConsumerOptions>("events", builder => transport = builder));
+
+        await AssertFrozen(() => transport.TopologyMode = TopologyMode.None);
+        await AssertFrozen(() => transport.Send<OrderPlaced>(["late", "later"], static _ => "late"));
+        await AssertFrozen(() => transport.Request<OrderPlaced, OrderCancelled>("late", "replies"));
+        await AssertFrozen(() => transport.UseSerializer(static _ => throw new NotSupportedException()));
+        await AssertFrozen(() => transport.UseSerializerFromServices(static _ => throw new NotSupportedException()));
+
+        static async Task AssertFrozen(Action change)
+        {
+            await Assert.That(change).Throws<InvalidOperationException>().WithMessage("The transport declaration is frozen.");
+        }
+    }
+
+    [Test]
     public async Task Invalid_bound_values_are_reported_with_other_transports_errors()
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
