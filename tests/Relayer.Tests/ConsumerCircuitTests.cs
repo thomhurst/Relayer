@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using Relayer.Pipeline;
+using Relayer.Transports;
 
 namespace Relayer.Tests;
 
@@ -83,6 +86,57 @@ public class ConsumerCircuitTests
         });
         await Assert.That(admitted).IsEqualTo(1);
         await Assert.That(circuit.State).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task Last_recorded_state_is_current_when_a_probe_closes_the_circuit_while_its_offer_is_recorded()
+    {
+        var time = new Clock();
+        using var instrumentation = new RelayerInstrumentation();
+        var telemetry = instrumentation.CreateEndpoint(new()
+        {
+            System = "test",
+            OperationName = "process"
+        });
+        ConsumerCircuit circuit = null!;
+        circuit = new ConsumerCircuit(1, 1, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), time, () => circuit.RecordState(telemetry));
+        using var disposal = circuit;
+        var recorded = new ConcurrentQueue<int>();
+        var probe = new Thread(() =>
+        {
+            circuit.TryEnter(out var admitted);
+            circuit.Complete(admitted, false);
+            circuit.RecordState(telemetry);
+        });
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, instrumentation))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            }
+        };
+        listener.SetMeasurementEventCallback<int>((_, state, _, _) =>
+        {
+            if (state == 2)
+            {
+                // The probe closes the circuit before this value is recorded. It then has to wait to record its own.
+                probe.Start();
+                SpinWait.SpinUntil(() => circuit.State == 0 && (probe.ThreadState & (ThreadState.WaitSleepJoin | ThreadState.Stopped)) != 0);
+            }
+
+            recorded.Enqueue(state);
+        });
+        listener.Start();
+
+        await Assert.That(circuit.Complete(false, true)).IsTrue();
+        time.Recovery.Fire();
+        probe.Join();
+
+        await Assert.That(circuit.State).IsEqualTo(0);
+        await Assert.That(recorded).IsEquivalentTo(new[] { 2, 0 }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
     }
 
     [Test]

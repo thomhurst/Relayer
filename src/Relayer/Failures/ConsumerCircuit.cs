@@ -19,6 +19,7 @@ internal sealed class ConsumerCircuit : IDisposable
     private readonly Action? _probeAvailable;
     private readonly ITimer _sampling;
     private readonly ITimer _recovery;
+    private readonly Lock _recording = new();
     private long _state;
     private int _disposed;
 
@@ -56,6 +57,18 @@ internal sealed class ConsumerCircuit : IDisposable
         ProbeAvailable or ProbeRunning => 2,
         _ => 0
     };
+
+    // Records the current state after a change, and returns it. Changes on different threads can overlap. Each one reads the
+    // state inside the lock, so the last value recorded is never older than the state that the circuit settles in.
+    internal int RecordState(EndpointTelemetry? telemetry)
+    {
+        lock (_recording)
+        {
+            var state = State;
+            telemetry?.RecordCircuitState(state);
+            return state;
+        }
+    }
 
     // Distinguishes an unclaimed probe from one that is already running. Both report state 2.
     internal bool IsProbeAvailable => Volatile.Read(ref _state) == ProbeAvailable;

@@ -45,8 +45,7 @@ internal sealed partial class GooglePubSubConsumer
 
     private void CircuitChanged(bool opened)
     {
-        var state = _circuit!.State;
-        _circuitTelemetry!.RecordCircuitState(state);
+        var state = _circuit!.RecordState(_circuitTelemetry);
 
         if (opened)
         {
