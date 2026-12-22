@@ -3079,10 +3079,12 @@ Extends the shared outbox dead-letter manager (#2429).
 **Decision.** `IDeadLetterManager.RedriveFromAsync(source, cursor, filter, maxMessages)` scans the rows after a cursor that `PeekAsync` returned. The HTTP redrive request accepts the same value as `cursor`. The PostgreSQL, SQL Server and MySQL managers support it through the row query that peek already uses. The row limit, locks and single transaction are those of `RedriveAsync`.
 
 - **A default interface method.** Existing implementations of `IDeadLetterManager` keep working. The default rejects the cursor with an `ArgumentException`, the type that managers already use for a bad peek cursor, so HTTP returns `400`. No source ignores a cursor.
-- **Brokers reject a cursor.** RabbitMQ, SQS and Pub/Sub have no read position. Service Bus receives from the head of the queue, and Kafka redrive follows the committed offsets of its group. JetStream could start at a sequence, but this change does not add it.
+- **Most brokers reject a cursor.** RabbitMQ, SQS and Pub/Sub have no read position. Service Bus receives from the head of the queue, and Kafka redrive follows the committed offsets of its group.
 - **`null` is an error over HTTP.** `nextCursor` is null after the last page. A client that passes it on would otherwise redrive from the first message.
 - **Purge has no cursor.** It has no filter, so a purge from a cursor would delete rows that the caller did not select.
 
 **Alternatives rejected.** A new parameter on `RedriveAsync` breaks every implementation. An overload of `RedriveAsync` makes calls that pass `null` or `default` ambiguous. A redrive by message ID needs new SQL for each database and a second way to select messages.
 
 **Consequences.** To redrive one message, pass the cursor that was used to read its page, not the cursor which that page returned.
+
+**Amended 2026-12 (#2432): JetStream redrives from a cursor.** The cursor already holds the stream sequence at which the next read starts (D115), so `RedriveFromAsync` starts its scan there with the same native read. A cursor of another subject or a malformed one fails before any request. The other brokers still reject a cursor.

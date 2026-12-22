@@ -23,7 +23,7 @@ public interface IDeadLetterManager
     /// <param name="maxMessages">The number of messages to scan, including those that the filter does not select.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>The number of redriven messages.</returns>
-    /// <exception cref="ArgumentException">The cursor is invalid, or the source cannot redrive from a cursor. The database outboxes support it; the message brokers do not.</exception>
+    /// <exception cref="ArgumentException">The cursor is invalid, or the source cannot redrive from a cursor. The database outboxes and NATS JetStream support it; the other message brokers do not.</exception>
     ValueTask<int> RedriveFromAsync(string source, string cursor, Func<DeadLetterMessage, bool>? filter = null,
         int maxMessages = 20, CancellationToken cancellationToken = default)
     {

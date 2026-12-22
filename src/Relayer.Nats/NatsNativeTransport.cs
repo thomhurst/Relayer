@@ -9,7 +9,7 @@ using Relayer.Transports;
 
 namespace Relayer.Nats;
 
-internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
+internal sealed partial class NatsNativeTransport : ITransport, ITransportSendTracing
 {
     private readonly NatsOpts _options;
     private readonly NatsJSOpts? _jetStreamOptions;
@@ -27,6 +27,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
     private readonly FrozenDictionary<string, Endpoint> _endpoints;
     private readonly FrozenSet<(string Stream, string Name)> _declaredConsumers;
     private readonly MessageTracing _tracing;
+    private readonly ILogger<NatsNativeTransport>? _logger;
     private readonly ILogger<NatsConsumerWorker>? _consumerLogger;
 
     internal List<NatsConsumerWorker> Consumers
@@ -58,6 +59,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
     {
         Name = name;
         _tracing = tracing;
+        _logger = logging?.CreateLogger<NatsNativeTransport>();
         _consumerLogger = logging?.CreateLogger<NatsConsumerWorker>();
         ArgumentNullException.ThrowIfNull(options.ConnectionOptions);
         _options = options.ConnectionOptions;
@@ -212,15 +214,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             }
             catch
             {
-                try
-                {
-                    await StopConsumersAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                finally
-                {
-                    await CloseAsync().ConfigureAwait(false);
-                }
-
+                await RollBackStartupAsync().ConfigureAwait(false);
                 throw;
             }
         }
@@ -229,6 +223,29 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             _lifecycle.Release();
         }
     }
+
+    // Logs its own errors, so that the caller can rethrow the startup error.
+    private async ValueTask RollBackStartupAsync()
+    {
+        var errors = await DrainConsumersAsync(CancellationToken.None).ConfigureAwait(false);
+
+        try
+        {
+            await CloseAsync().ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            (errors ??= []).Add(error);
+        }
+
+        if (errors is not null && _logger is { } logger)
+        {
+            StartupRollbackFailed(logger, errors.Count == 1 ? errors[0] : new AggregateException(errors), Name);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "NATS transport '{Transport}' could not stop all consumers or close its connection after startup failed.")]
+    private static partial void StartupRollbackFailed(ILogger logger, Exception exception, string transport);
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
@@ -325,6 +342,15 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     private async Task StopConsumersAsync(CancellationToken token, bool afterStop = false)
     {
+        if (await DrainConsumersAsync(token, afterStop).ConfigureAwait(false) is { } errors)
+        {
+            ExceptionDispatchInfo.Capture(errors[0]).Throw();
+        }
+    }
+
+    // Returns the error of every consumer that failed to stop, or null.
+    private async Task<List<Exception>?> DrainConsumersAsync(CancellationToken token, bool afterStop = false)
+    {
         var stops = new Task[Consumers.Count];
 
         // Signal every native pull loop before waiting for any worker's drain.
@@ -333,7 +359,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             stops[i] = Consumers[i].StopAsync(token);
         }
 
-        Exception? failure = null;
+        List<Exception>? errors = null;
 
         for (var i = 0; i < stops.Length; i++)
         {
@@ -350,14 +376,11 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
             }
             catch (Exception error)
             {
-                failure ??= error;
+                (errors ??= []).Add(error);
             }
         }
 
-        if (failure is not null)
-        {
-            ExceptionDispatchInfo.Capture(failure).Throw();
-        }
+        return errors;
     }
 
     private void EnsureConnection()
