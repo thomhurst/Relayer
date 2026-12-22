@@ -4,9 +4,11 @@ using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
+using Relayer.Tests;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.MySql.Tests;
@@ -327,11 +329,18 @@ public sealed class MaintenanceTests
         await data.Execute("UPDATE relayer_outbox SET headers=X'FF'");
         await data.Insert(Guid.CreateVersion7(), DateTimeOffset.UtcNow.AddDays(-1));
         var transport = new Transport();
-        using var worker = Worker(data, transport);
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = Worker(data, transport, loggers.CreateLogger<MySqlMaintenanceWorker>());
         await Assert.That(await worker.SweepAsync()).IsEqualTo(2);
         await Assert.That(transport.Sent).IsEqualTo(1);
         await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead WHERE headers=X'FF' AND last_error LIKE '%Malformed%'")).IsEqualTo(1L);
         await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(0L);
+        await using var select = data.Source.CreateCommand("SELECT last_error FROM relayer_dead");
+        var reason = (string)(await select.ExecuteScalarAsync())!;
+        var entry = logs.Take("Quarantined").Single();
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Message).IsEqualTo($"MySQL outbox row {id} moved to dead storage: {reason}");
     }
 
     [Test]
@@ -610,7 +619,8 @@ public sealed class MaintenanceTests
             }).Build();
     }
 
-    private static MySqlMaintenanceWorker Worker(MySqlFixture data, Transport transport)
+    private static MySqlMaintenanceWorker Worker(MySqlFixture data, Transport transport,
+        ILogger<MySqlMaintenanceWorker>? logger = null)
     {
         return new(data.Source,
                 new()
@@ -618,7 +628,7 @@ public sealed class MaintenanceTests
                     BatchSize = 4,
                     RecoveryDelay = TimeSpan.Zero,
                     MaxDispatchAttempts = 2
-                }, [transport], NullLogger<MySqlMaintenanceWorker>.Instance);
+                }, [transport], logger ?? NullLogger<MySqlMaintenanceWorker>.Instance);
     }
 
     private static string SweeperResource(string database, MySqlOutboxOptions options)

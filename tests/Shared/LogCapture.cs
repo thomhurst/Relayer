@@ -24,6 +24,22 @@ internal sealed class LogCapture : ILoggerProvider, ILogger
         }
     }
 
+    /// <summary>Returns the entries of a <c>LoggerMessage</c> method written so far, and drops all other entries.</summary>
+    internal List<Entry> Take(string method)
+    {
+        var entries = new List<Entry>();
+
+        while (_entries.Reader.TryRead(out var entry))
+        {
+            if (entry.Event == method)
+            {
+                entries.Add(entry);
+            }
+        }
+
+        return entries;
+    }
+
     public ILogger CreateLogger(string categoryName)
     {
         return this;
