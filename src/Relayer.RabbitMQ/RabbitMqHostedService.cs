@@ -123,6 +123,12 @@ internal sealed class RabbitMqConsumerControl(IServiceProvider provider, string 
                 var receiver = new RabbitMqConsumer(consumer, consumer.Options, composer.ProcessAsync,
                     provider.GetRequiredService<MessageTracing>(), provider.GetService<TimeProvider>(), _transport.Options.ConnectionFactory, provider.GetService<ILogger<RabbitMqConsumer>>());
 
+                if (consumer.BatchSize > 1)
+                {
+                    receiver.ConfigureBatch(composer.ProcessBatchAsync, single => new(provider, name, consumer, consumer.Source,
+                        singleReceive: single, timeProvider: provider.GetService<TimeProvider>()));
+                }
+
                 if (consumer.Options.CircuitBreaker is { } circuit)
                 {
                     receiver.ConfigureCircuit(circuit, composer.Pipeline, composer.Telemetry);
@@ -183,7 +189,7 @@ internal sealed class RabbitMqReceiveComposer
         _consumer = consumer;
         _options = options;
         (Pipeline, Telemetry) = Compose();
-        _receive = new(Pipeline, new("cloudEvents:"), consumer.Concurrency, preserveSettledFailures: true);
+        _receive = new(Pipeline, new("cloudEvents:"), checked(consumer.Concurrency * consumer.BatchSize), preserveSettledFailures: true);
     }
 
     internal ConsumePipeline Pipeline
@@ -201,6 +207,11 @@ internal sealed class RabbitMqReceiveComposer
         return _receive.ProcessAsync(delivery, token);
     }
 
+    internal ValueTask ProcessBatchAsync(ReadOnlyMemory<RabbitMqDelivery> deliveries, Memory<Disposition> dispositions, CancellationToken token)
+    {
+        return _receive.ProcessBatchAsync(deliveries, dispositions, token);
+    }
+
     private (ConsumePipeline Pipeline, EndpointTelemetry Telemetry) Compose()
     {
         var endpoint = new MessagingEndpoint
@@ -211,6 +222,14 @@ internal sealed class RabbitMqReceiveComposer
             ServerAddress = _options.ConnectionFactory.HostName,
             ServerPort = _options.ConnectionFactory.Endpoint.Port,
         };
+        var telemetry = _provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+        {
+            System = "rabbitmq",
+            Destination = _consumer.Source,
+            ServerAddress = endpoint.ServerAddress,
+            ServerPort = endpoint.ServerPort
+        });
+        var batched = _consumer.BatchSize > 1;
         var policy = _consumer.Failure;
         var failures = new FailurePipeline(_provider, _name, _consumer.Source, _consumer.Source, new()
         {
@@ -219,23 +238,28 @@ internal sealed class RabbitMqReceiveComposer
             Jitter = policy.Jitter,
             CopyTimeout = policy.CopyTimeout,
             DeadLetterEndpoint = policy.DeadLetterEndpoint ?? RabbitMqConsumer.DefaultDeadLetterEndpoint(_consumer.Source),
-        }, Copy);
+        }, Copy)
+        {
+            // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
+            EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
+        };
         var tracing = _provider.GetRequiredService<MessageTracing>();
         var settlement = new RabbitMqSettlement(tracing, endpoint);
         var pipeline = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
             _provider.GetRequiredService<MessageTypeRegistry>(), _provider.GetMessageSerializer(_name), failures,
             _consumer.FailureClassifier ?? _provider.GetService<IFailureClassifier>());
-        var telemetry = _provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
-        {
-            System = "rabbitmq",
-            Destination = _consumer.Source,
-            ServerAddress = endpoint.ServerAddress,
-            ServerPort = endpoint.ServerPort
-        });
-        pipeline.Tracing(tracing, endpoint).Telemetry(telemetry).Settle(settlement.SettleAsync);
-        pipeline.ConfigureConsumer(_provider, _consumer);
+        pipeline.Tracing(tracing, endpoint).Settle(settlement.SettleAsync);
+        var handlers = _provider.GetRequiredService<HandlerRegistry>().Descriptors;
 
-        foreach (var handler in _provider.GetRequiredService<HandlerRegistry>().Descriptors)
+        if (batched)
+        {
+            pipeline.ConfigureConsumer(_provider, _consumer);
+            return (pipeline.BuildBatch(handlers.Single(_consumer.Selects), _consumer), telemetry);
+        }
+
+        pipeline.Telemetry(telemetry).ConfigureConsumer(_provider, _consumer);
+
+        foreach (var handler in handlers)
         {
             if (_consumer.Selects(handler))
             {

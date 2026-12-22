@@ -156,6 +156,19 @@ public sealed class ReceivePipeline<TIncoming, TBinding>
                     ? native : batch.Contexts[i].FailureDisposition ?? native);
             }
         }
+        catch when (_preserveSettledFailures)
+        {
+            // The transport must return the other messages without settling these again.
+            for (var i = 0; i < count; i++)
+            {
+                if (batch.States[i].Native.Disposition is { Kind: DispositionKind.SettledByHandler } settled)
+                {
+                    messages.Settle(i, settled);
+                }
+            }
+
+            throw;
+        }
         finally
         {
             // Include the slot whose native binding or context initialization threw.

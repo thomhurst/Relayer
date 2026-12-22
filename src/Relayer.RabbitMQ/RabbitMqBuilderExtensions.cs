@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.RabbitMQ;
@@ -39,10 +40,11 @@ public static class RabbitMqBuilderExtensions
         {
             var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
             var options = provider.GetRequiredService<IOptionsMonitor<RabbitMqTransportOptions>>().Get(name);
+            var handlers = provider.GetRequiredService<HandlerRegistry>();
 
             foreach (var declaration in definition.Consumers)
             {
-                RabbitMqConsumer.Validate((ConsumerDefinition<RabbitMqConsumerOptions>)declaration, options.Queues);
+                RabbitMqConsumer.Validate((ConsumerDefinition<RabbitMqConsumerOptions>)declaration, handlers, options.Queues);
             }
 
             return new RabbitMqNativeTransport(name,
@@ -65,13 +67,13 @@ public static class RabbitMqBuilderExtensions
 /// <summary>Native consumer channel, QoS and failure configuration.</summary>
 public sealed class RabbitMqConsumerOptions
 {
-    /// <summary>Native channel options. ConsumerDispatchConcurrency must match Concurrency.</summary>
+    /// <summary>Native channel options. ConsumerDispatchConcurrency must match Concurrency, or stay 1 for a batch handler.</summary>
     public CreateChannelOptions ChannelOptions
     {
         get; set;
     } = new(false, false, consumerDispatchConcurrency: 1);
 
-    /// <summary>Native per-consumer prefetch count; zero means unlimited.</summary>
+    /// <summary>Native per-consumer prefetch count; zero means unlimited. A batch handler needs at least the batch size times Concurrency.</summary>
     public ushort PrefetchCount
     {
         get; set;
@@ -85,7 +87,8 @@ public sealed class RabbitMqConsumerOptions
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
     /// <remarks>Opening cancels the native consumer, so the queue keeps its messages. After the break, one message tests recovery.
-    /// Only failures classified as retryable count. Startup rejects a queue declared with AutoDelete, because the broker deletes it on cancel.</remarks>
+    /// Only failures classified as retryable count. Startup rejects a queue declared with AutoDelete, because the broker deletes it on cancel,
+    /// and a batch handler.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;
