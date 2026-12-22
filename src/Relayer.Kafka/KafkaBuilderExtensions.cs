@@ -124,11 +124,6 @@ public static class KafkaBuilderExtensions
         {
             throw new NotSupportedException($"Kafka consumer '{consumer.Source}': use Batch({consumer.BatchSize}, TimeSpan.Zero). Dekaf hands over the records it has already buffered and cannot wait for a fuller batch.");
         }
-
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw new NotSupportedException($"Kafka consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
-        }
     }
 
     internal static string GetDeadLetterTopic(IConsumerDefinition consumer)
@@ -155,8 +150,9 @@ public sealed class KafkaConsumerOptions
     }
 
     /// <summary>Optional failure-rate protection. Disabled when null.</summary>
-    /// <remarks>Requires single-message handlers. While the circuit is open, rejected records wait in their key lane and are retried when it admits a probe.
-    /// Native backpressure pauses their partitions once buffers fill. They are never marked processed while waiting.</remarks>
+    /// <remarks>Counts messages, also for a batch handler. While the circuit is open, rejected records wait in their key lane and are retried when it
+    /// admits a probe. A held batch passes only its unfinished records to the handler again. Native backpressure pauses their partitions once buffers fill.
+    /// They are never marked processed while waiting.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;

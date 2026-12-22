@@ -15,7 +15,7 @@ namespace Relayer.Kafka.Tests;
 
 // Application batch handlers over Dekaf's RunPartitionedBatchesAsync and the core batch pipeline.
 [ClassDataSource<KafkaHeaderSnapshotBroker>(Shared = SharedType.PerTestSession)]
-public class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
+public partial class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
 {
     private const string TypeName = "tests.kafka.batch.input";
 
@@ -294,10 +294,17 @@ public class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
     }
 
     private IHost BuildHost(Topics topics, KafkaBatchControl control, int concurrency = 1, PartitionedProcessingOptions? processing = null,
-        bool missingDeadLetter = false, Action<ConsumerBuilder<byte[], byte[]>>? configureConsumer = null)
+        bool missingDeadLetter = false, Action<ConsumerBuilder<byte[], byte[]>>? configureConsumer = null,
+        ConsumerCircuitOptions? circuit = null, KafkaReceiveTests.CircuitClock? clock = null)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
+
+        if (clock is not null)
+        {
+            builder.Services.AddSingleton<TimeProvider>(clock);
+        }
+
         builder.Services.Configure<HostOptions>(options => options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore);
         builder.Services.AddSingleton(control);
         builder.Services.AddRelayer(relayer =>
@@ -322,6 +329,7 @@ public class KafkaBatchHandlerTests(KafkaHeaderSnapshotBroker broker)
                 {
                     consumer.Options.Group = topics.Input;
                     consumer.Options.Processing = processing;
+                    consumer.Options.CircuitBreaker = circuit;
                     consumer.Concurrency(concurrency).Batch(10, TimeSpan.Zero);
                     consumer.Failures(new()
                     {
@@ -455,7 +463,7 @@ public sealed class KafkaBatchControl
 {
     internal Func<int, bool>? Fails
     {
-        get; init;
+        get; set;
     }
 
     internal TaskCompletionSource? Block

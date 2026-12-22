@@ -222,7 +222,9 @@ public sealed class CreateInvoices(PostgreSqlOutbox outbox, ISender sender) : IB
 - **Circuit breaker.** On [Amazon SQS](../guides/failure-handling.md#amazon-sqs),
   [RabbitMQ](../guides/failure-handling.md#rabbitmq) and [Google Pub/Sub](../guides/failure-handling.md#google-pubsub),
   a circuit breaker counts every message that rolled back as a failure, so one bad message can count for its whole batch.
-  If the circuit opens, those messages return to the queue or subscription without a dead-letter copy. Messages that were already handled still complete.
+  If the circuit opens, those messages return to the queue or subscription without a dead-letter copy. Messages that were already handled still complete. A
+  [Kafka](../guides/failure-handling.md#consumer-circuit-breaking) circuit breaker counts in the same way, but holds those
+  messages and tries them again after the break.
 - **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Durability and recovery

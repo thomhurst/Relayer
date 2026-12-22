@@ -165,7 +165,6 @@ public class KafkaConfigurationTests
     [Arguments("missing-batch", "Add Batch(maxSize, TimeSpan.Zero)")]
     [Arguments("single-handler", "exactly one IBatchHandler<TMessage>")]
     [Arguments("mixed-handlers", "exactly one IBatchHandler<TMessage>")]
-    [Arguments("circuit", "remove CircuitBreaker")]
     [Arguments("native-size", "Processing.MaxHandlerBatchSize (20)")]
     [Arguments("partition-buffer", "Set it to at least 100")]
     [Arguments("consumer-buffer", "Processing.MaxBufferedRecords (49)")]
@@ -192,7 +191,6 @@ public class KafkaConfigurationTests
                 consumer.Handler<KafkaReceiveHandler>();
             }
 
-            consumer.Options.CircuitBreaker = scenario == "circuit" ? new() : null;
             consumer.Options.Processing = scenario switch
             {
                 "native-size" => new() { MaxHandlerBatchSize = 20 },
@@ -224,7 +222,9 @@ public class KafkaConfigurationTests
     }
 
     [Test]
-    public async Task Exactly_once_consumers_reject_a_circuit_breaker_at_startup()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Exactly_once_consumers_reject_a_circuit_breaker_at_startup(bool batch)
     {
         var services = new ServiceCollection();
         services.AddRelayer(builder => builder.Kafka("events", kafka => kafka.Consume("orders", consumer =>
@@ -235,7 +235,16 @@ public class KafkaConfigurationTests
                 CommitPolicy = PartitionCommitPolicy.CommitCompletedInTransaction
             };
             consumer.Options.CircuitBreaker = new();
-            consumer.Handler<KafkaReceiveHandler>();
+
+            if (batch)
+            {
+                consumer.Batch(10, TimeSpan.Zero);
+                consumer.Handler<KafkaBatchHandler>();
+            }
+            else
+            {
+                consumer.Handler<KafkaReceiveHandler>();
+            }
         })));
         await using var provider = services.BuildServiceProvider();
         await Assert.That(() => provider.GetServices<ITransport>().ToArray())

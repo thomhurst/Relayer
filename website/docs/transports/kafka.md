@@ -185,9 +185,10 @@ Failures are handled per record. Items marked with `item.Fail(error)`, unreadabl
 
 A retried item runs after the rest of its batch. If later records with the same key depend on it, stop at the first failure and mark that item and every later item with that key as failed, so they are retried in order. Items that still fail after the last retry are all copied to the dead-letter topic.
 
+A batch consumer can use a [circuit breaker](../guides/failure-handling.md#consumer-circuit-breaking), which counts each message and holds a batch until all of its records are finished. The circuit breaker cannot be combined with exactly-once processing.
+
 Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once): sends and dead-letter copies commit with the batch's offsets. Startup rejects combinations that batches do not support:
 
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
