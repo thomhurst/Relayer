@@ -643,44 +643,7 @@ public class ConsumeTracingTests
 
             return default;
         };
-        var tracing = provider.GetRequiredService<MessageTracing>();
-        var stopped = new ConcurrentQueue<Activity>();
-        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var listener = new ActivityListener
-        {
-            ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
-            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = activity =>
-            {
-                stopped.Enqueue(activity);
-
-                if (activity.OperationName == "process orders")
-                {
-                    processed.TrySetResult();
-                }
-            },
-        };
-        ActivitySource.AddActivityListener(listener);
-        var hosted = provider.GetServices<IHostedService>().ToArray();
-
-        try
-        {
-            foreach (var service in hosted)
-            {
-                await service.StartAsync(default);
-            }
-
-            await using var scope = provider.CreateAsyncScope();
-            await scope.ServiceProvider.GetRequiredService<ISender>().SendAsync(1);
-            await processed.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        }
-        finally
-        {
-            for (var i = hosted.Length - 1; i >= 0; i--)
-            {
-                await hosted[i].StopAsync(default);
-            }
-        }
+        var stopped = await RunHostedAsync(provider, [null]);
 
         var send = stopped.Single(a => a.OperationName == "send orders");
         var process = stopped.Single(a => a.OperationName == "process orders");
@@ -690,7 +653,36 @@ public class ConsumeTracingTests
         await Assert.That(settlement.OperationName).IsEqualTo(mode >= 2 ? "dead_letter orders" : "complete orders");
         await Assert.That(process.Status).IsEqualTo(mode == 2 ? ActivityStatusCode.Error : ActivityStatusCode.Unset);
         await Assert.That(process.GetTagItem("messaging.destination.partition.id")).IsEqualTo("0");
-        await Assert.That(stopped.Count).IsEqualTo(3);
+        await Assert.That(stopped.Length).IsEqualTo(3);
+    }
+
+    [Test]
+    [Arguments(false, null)]
+    [Arguments(true, "conversation-7")]
+    public async Task In_memory_settlement_span_states_the_identity_of_its_message(bool includeBodySize, string? conversation)
+    {
+        await using var provider = HostedProvider(configure: services =>
+        {
+            services.AddSingleton(Options.Create(new TracingOptions { IncludeBodySize = includeBodySize }));
+            services.AddSingleton<IActivityEnricher, TaggingEnricher>();
+        });
+        Dictionary<string, string>? headers = null;
+        provider.GetRequiredService<Control>().Handle = context =>
+        {
+            headers = Headers(context);
+            return default;
+        };
+        var stopped = await RunHostedAsync(provider, [conversation]);
+
+        var settlement = stopped.Single(a => a.OperationName == "complete orders");
+        await Assert.That(settlement.GetTagItem("messaging.message.id")).IsEqualTo(headers!["ce_id"]);
+        await Assert.That(settlement.GetTagItem("cloudevents.event_type")).IsEqualTo("number;v=1");
+        await Assert.That(settlement.GetTagItem("cloudevents.event_source")).IsEqualTo("/shop");
+        await Assert.That(settlement.GetTagItem("messaging.message.conversation_id")).IsEqualTo(conversation);
+        await Assert.That(settlement.GetTagItem("messaging.message.body.size")).IsEqualTo(includeBodySize ? 1 : null);
+        // The enricher runs once the message attributes are set.
+        await Assert.That(settlement.GetTagItem(TaggingEnricher.Tag)).IsEqualTo(headers["ce_id"]);
+        await Assert.That(settlement.GetTagItem("error.type")).IsNull();
     }
 
     [Test]
@@ -703,8 +695,11 @@ public class ConsumeTracingTests
         {
             RetryDelays = []
         });
+        var ids = new ConcurrentQueue<string>();
         provider.GetRequiredService<Control>().Handle = context =>
         {
+            ids.Enqueue(Headers(context)["ce_id"]);
+
             try
             {
                 context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Message.Redeliver(TimeSpan.MaxValue);
@@ -715,6 +710,36 @@ public class ConsumeTracingTests
 
             return default;
         };
+        var stopped = await RunHostedAsync(provider, [null, "conversation-7"]);
+
+        await Assert.That(logger.Entries.Count).IsEqualTo(2);
+        var errors = stopped.Where(a => a.OperationName == "redeliver orders" && a.Status == ActivityStatusCode.Error).ToArray();
+        await Assert.That(logger.Entries.Select(e => e.SpanId!)).IsEquivalentTo(errors.Select(a => a.SpanId.ToString()));
+        await Assert.That(errors.All(a => a.GetTagItem("error.type") as string == "_OTHER")).IsTrue();
+        await Assert.That(errors.Select(a => (string)a.GetTagItem("messaging.message.id")!)).IsEquivalentTo(ids);
+
+        foreach (var error in errors)
+        {
+            var scope = logger.Entries.Single(e => e.SpanId == error.SpanId.ToString()).Scope!;
+            await Assert.That(scope["MessageId"]).IsEqualTo(error.GetTagItem("messaging.message.id"));
+            await Assert.That(scope["MessageType"]).IsEqualTo("number;v=1");
+            await Assert.That(scope["CorrelationId"]).IsEqualTo(error.GetTagItem("messaging.message.conversation_id"));
+        }
+
+        await Assert.That(logger.Entries.Count(e => e.Scope!["CorrelationId"] is "conversation-7")).IsEqualTo(1);
+        await Assert.That(stopped.Where(a => a.OperationName == "process orders").All(a =>
+            a.Status == (caught ? ActivityStatusCode.Unset : ActivityStatusCode.Error))).IsTrue();
+    }
+
+    private static Dictionary<string, string> Headers(MessageContext context)
+    {
+        return context.Features.GetRequired<NativeMessage<InMemoryDelivery>>().Message.Message.Headers.ToArray()
+            .ToDictionary(header => header.Key, header => header.Value.ToString());
+    }
+
+    // Sends one message for each conversation ID and returns the spans once every message is processed.
+    private static async Task<Activity[]> RunHostedAsync(ServiceProvider provider, string?[] conversations)
+    {
         var stopped = new ConcurrentQueue<Activity>();
         var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var count = 0;
@@ -727,7 +752,7 @@ public class ConsumeTracingTests
             {
                 stopped.Enqueue(activity);
 
-                if (activity.OperationName == "process orders" && Interlocked.Increment(ref count) == 2)
+                if (activity.OperationName == "process orders" && Interlocked.Increment(ref count) == conversations.Length)
                 {
                     processed.TrySetResult();
                 }
@@ -745,8 +770,18 @@ public class ConsumeTracingTests
 
             await using var scope = provider.CreateAsyncScope();
             var sender = scope.ServiceProvider.GetRequiredService<ISender>();
-            await sender.SendAsync(1);
-            await sender.SendAsync(1);
+
+            foreach (var conversation in conversations)
+            {
+                await sender.SendAsync(1, options =>
+                {
+                    if (conversation is not null)
+                    {
+                        options.Headers["ce_correlationid"] = conversation;
+                    }
+                });
+            }
+
             await processed.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
@@ -757,14 +792,11 @@ public class ConsumeTracingTests
             }
         }
 
-        await Assert.That(logger.Entries.Count).IsEqualTo(2);
-        var errors = stopped.Where(a => a.OperationName == "redeliver orders" && a.Status == ActivityStatusCode.Error).ToArray();
-        await Assert.That(logger.Entries.Select(e => e.SpanId!)).IsEquivalentTo(errors.Select(a => a.SpanId.ToString()));
-        await Assert.That(stopped.Where(a => a.OperationName == "process orders").All(a =>
-            a.Status == (caught ? ActivityStatusCode.Unset : ActivityStatusCode.Error))).IsTrue();
+        return stopped.ToArray();
     }
 
-    private static ServiceProvider HostedProvider(ILoggerFactory? loggerFactory = null, FailureOptions? failures = null)
+    private static ServiceProvider HostedProvider(ILoggerFactory? loggerFactory = null, FailureOptions? failures = null,
+        Action<IServiceCollection>? configure = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton<Control>();
@@ -790,7 +822,7 @@ public class ConsumeTracingTests
                         MaxBatchSize = 100
                     },
                 });
-                transport.Send<int>("orders");
+                transport.Send<int>("orders", route => route.SendOptions = new() { Source = "/shop" });
                 transport.Consume("orders", consumer =>
                 {
                     consumer.Handler<Handler>();
@@ -802,6 +834,7 @@ public class ConsumeTracingTests
                 });
             });
         });
+        configure?.Invoke(services);
         return services.BuildServiceProvider();
     }
 
@@ -1131,9 +1164,21 @@ public class ConsumeTracingTests
         }
     }
 
+    private sealed class TaggingEnricher : IActivityEnricher
+    {
+        internal const string Tag = "test.enriched_message_id";
+
+        public void Enrich(Activity activity)
+        {
+            activity.SetTag(Tag, activity.GetTagItem("messaging.message.id"));
+        }
+    }
+
     private sealed class Logger : ILogger
     {
-        internal List<(Exception? Error, string? TraceId, string? SpanId)> Entries
+        private readonly LoggerExternalScopeProvider _scopes = new();
+
+        internal List<(Exception? Error, string? TraceId, string? SpanId, Dictionary<string, object?>? Scope)> Entries
         {
             get;
         } = [];
@@ -1145,13 +1190,15 @@ public class ConsumeTracingTests
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull
         {
-            return null;
+            return _scopes.Push(state);
         }
 
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error, Func<TState, Exception?, string> formatter)
         {
             var values = ((IEnumerable<KeyValuePair<string, object?>>)(object)state!).ToDictionary();
-            Entries.Add((error, (string?)values["TraceId"], (string?)values["SpanId"]));
+            Dictionary<string, object?>? innermost = null;
+            _scopes.ForEachScope((scope, _) => innermost = (scope as IEnumerable<KeyValuePair<string, object?>>)?.ToDictionary(), 0);
+            Entries.Add((error, (string?)values["TraceId"], (string?)values["SpanId"], innermost));
         }
     }
 
