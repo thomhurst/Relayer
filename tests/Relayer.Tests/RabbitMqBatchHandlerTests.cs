@@ -79,8 +79,9 @@ public class RabbitMqBatchHandlerTests
 
             return default;
         };
-        await fixture.PublishAsync(1, 2, 3);
         using var host = await fixture.StartAsync(consumer => consumer.Batch(3, s_untilFull).Failures(new() { RetryDelays = [TimeSpan.Zero] }), prefetch: 3);
+        using var metrics = new TelemetryTests.Capture(host.Services.GetRequiredService<RelayerInstrumentation>());
+        await fixture.PublishAsync(1, 2, 3);
 
         await Assert.That(await fixture.NextAsync()).IsEquivalentTo(new[] { 1, 2, 3 }, CollectionOrdering.Matching);
         await Assert.That(await fixture.NextAsync()).IsEquivalentTo(new[] { 2 });
@@ -90,6 +91,7 @@ public class RabbitMqBatchHandlerTests
         var dead = (await fixture.Channel.BasicGetAsync("orders.dead-letter", true, fixture.Token))!;
         await Assert.That(Encoding.UTF8.GetString(dead.Body.Span)).IsEqualTo("{\"Value\":2}");
         await Assert.That(Encoding.UTF8.GetString((byte[])dead.BasicProperties.Headers![FailureHeaders.Attempts]!)).IsEqualTo("2");
+        await Assert.That(metrics.Values.Where(static value => value.Name == "relayer.dead_lettered").Sum(static value => value.Number)).IsEqualTo(1);
     }
 
     [Test]
