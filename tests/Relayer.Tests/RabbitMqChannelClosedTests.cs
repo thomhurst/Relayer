@@ -219,7 +219,7 @@ public class RabbitMqChannelClosedTests
         return channel.BasicAckAsync(ulong.MaxValue, false, token);
     }
 
-    private static async Task AssertChannelFailureAsync(RabbitMqConsumer consumer, string cause, CancellationToken token)
+    internal static async Task AssertChannelFailureAsync(RabbitMqConsumer consumer, string cause, CancellationToken token)
     {
         var failure = await Assert.That(async () => await consumer.Completion.WaitAsync(TimeSpan.FromSeconds(30), token)).Throws<InvalidOperationException>();
         await Assert.That(failure!.Message).Contains("orders");

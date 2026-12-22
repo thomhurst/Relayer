@@ -49,7 +49,7 @@ public class RabbitMqBatchReceiveBenchmarks
     private async Task SetupAsync(bool relayer)
     {
         var uri = Environment.GetEnvironmentVariable("RELAYER_RABBITMQ_URI")
-            ?? throw new InvalidOperationException("Set RELAYER_RABBITMQ_URI to a test RabbitMQ broker.");
+        ?? throw new InvalidOperationException("Set RELAYER_RABBITMQ_URI to a test RabbitMQ broker.");
         var factory = new ConnectionFactory { Uri = new(uri) };
         _connection = await factory.CreateConnectionAsync();
         _publisher = await _connection.CreateChannelAsync(new(true, true));
@@ -140,7 +140,10 @@ public class RabbitMqBatchReceiveBenchmarks
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         _raw = await _connection.CreateChannelAsync(new(false, false, consumerDispatchConcurrency: 1), timeout.Token);
         await _raw.BasicQosAsync(0, Prefetch, false, timeout.Token);
-        var received = Channel.CreateUnbounded<BasicDeliverEventArgs>(new() { SingleReader = true });
+        var received = Channel.CreateUnbounded<BasicDeliverEventArgs>(new()
+        {
+            SingleReader = true
+        });
         await _raw.BasicConsumeAsync(_queue, false, new CopyingConsumer(_raw, received.Writer), timeout.Token);
 
         while (_count < Records && await received.Reader.WaitToReadAsync(timeout.Token))

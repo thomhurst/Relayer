@@ -4,7 +4,6 @@ using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using RabbitMQ.Client;
-using RabbitMQ.Client.Exceptions;
 using Relayer.RabbitMQ;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
@@ -233,7 +232,7 @@ public class RabbitMqBatchHandlerTests
             await fixture.WaitForSourceAsync(ready: (uint)values.Length, consumers: 0);
 
             // Neither worker can report the failure: one batch is still running and the other never fills.
-            await Assert.That(async () => await fixture.Consumer(host).Completion.WaitAsync(TimeSpan.FromSeconds(30), fixture.Token)).Throws<AlreadyClosedException>();
+            await RabbitMqChannelClosedTests.AssertChannelFailureAsync(fixture.Consumer(host), "unknown delivery tag", fixture.Token);
         }
         finally
         {
