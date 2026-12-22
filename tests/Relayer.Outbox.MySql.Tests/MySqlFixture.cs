@@ -112,17 +112,20 @@ internal sealed class MySqlServer : IAsyncDisposable
     internal async Task StartAsync()
     {
         _started = true;
-        await _docker.RunAsync(["run", "--detach", "--rm", "--name", _name, "--publish", "127.0.0.1::3306",
+        await _docker.RunAsync([
+            "run", "--detach", "--rm", "--name", _name, "--publish", "127.0.0.1::3306",
             // Parallel schema creation shares the Docker disk with other test sessions. This server lives only for this session.
             "--tmpfs", "/var/lib/mysql",
             "--env", "MYSQL_ROOT_PASSWORD=relayer-test", "--env", "MYSQL_ROOT_HOST=%", "mysql:8.4",
             // Every test shares this server: allow their combined sessions.
-            "--max-connections=1000"]);
+            "--max-connections=1000"
+        ]);
         var port = (await _docker.RunAsync(["port", _name, "3306/tcp"])).Trim().Split(':')[^1];
         // Non-default GUID and DateTime settings prove the store owns its wire representation,
         // without overriding application configuration on the source.
-        ConnectionString = $"Server=127.0.0.1;Port={port};User ID=root;Password=relayer-test;Connection Timeout=2;SslMode=Disabled;GuidFormat=LittleEndianBinary16;DateTimeKind=Local";
-        await using var probe = new MySqlDataSource(ConnectionString + ";Pooling=false");
+        ConnectionString = $"Server=127.0.0.1;Port={port};User ID=root;Password=relayer-test;SslMode=Disabled;GuidFormat=LittleEndianBinary16;DateTimeKind=Local";
+        // Short readiness attempts must not become the timeout for concurrent test logins.
+        await using var probe = new MySqlDataSource(ConnectionString + ";Connection Timeout=2;Pooling=false");
         var timeout = Stopwatch.StartNew();
 
         while (true)
