@@ -357,10 +357,11 @@ autocommit disabled fails with a configuration error. Check the server default a
 connection-opened callback on the dispatch data source.
 Claim and completion commands use `MySqlBatch`, including native `ROW_COUNT()` results for exact
 per-command outcomes. A successful broker send deletes only rows whose token still matches and
-whose claim has not expired. After the native client finishes its own send retries, a broker failure
-records the error and a durable exponential retry deadline in `deliver_at`: 1 second, 2 seconds,
-4 seconds, up to 5 minutes. The diagnostic attempt count saturates at 30. Native send errors do
-not exhaust `MaxDispatchAttempts` or move rows to dead storage. A completion error after a successful
+whose claim has not expired. After the native client finishes its own send retries, the
+[failure classifier](#failed-sends) decides what happens to a message that the broker did not accept.
+By default the worker records the error and a durable exponential retry deadline in `deliver_at`: 1 second,
+2 seconds, 4 seconds, up to 5 minutes. The diagnostic attempt count saturates at 30. Retried sends do
+not exhaust `MaxDispatchAttempts`. A completion error after a successful
 send leaves attempts unchanged. An expired or interrupted
 send may be delivered again: this is at-least-once delivery, not an atomic broker/database commit.
 Size `ClaimDuration` for the slowest expected database and broker operation. Direct dispatch accepts
@@ -423,9 +424,10 @@ lease and request cancellation after half a lease; native completion is awaited 
 ownership, including shutdown. Size leases for expected send and database latency.
 
 A future-due or live-claimed head blocks later rows. Database due checks remove `deliver_at`
-from the native send. Native send failures persist attempts, errors and the same exponential retry
-deadline as direct dispatch, and commit a successful prefix. They never park a row. Until its deadline,
-a retrying head stalls its lane, including other keys. Preparation failures such as missing transports,
+from the native send. Failed sends follow the same [failure classifier](#failed-sends) as direct dispatch,
+and the successful prefix commits. A retried send persists its attempt, error and retry deadline, and never
+parks its row. Until its deadline, a retrying head stalls its lane, including other keys. `DeadLetter` parks
+the row at once, and `Discard` deletes it and continues with the next row. Preparation failures such as missing transports,
 unsupported ordering and malformed rows retain the poison budget. At `MaxDispatchAttempts`,
 the worker parks the original row and preserves its sequence. The parked row blocks later rows
 for that exact key. After committing a park, the worker scans again immediately for other ready keys.
@@ -521,8 +523,8 @@ during recovery.
 A fixed upper UUID boundary ensures failed, scheduled and previously claimed rows are revisited
 while new rows keep arriving. Ordered lanes and parked barriers stay untouched. The existing
 direct dispatcher performs native sends and fenced completion; there is no second sender.
-Native send failures use the durable backoff above and remain pending regardless of
-`MaxDispatchAttempts`; failed completion after a successful send does not consume attempts.
+Failed sends follow the [failure classifier](#failed-sends); retried ones use the durable backoff above and
+remain pending regardless of `MaxDispatchAttempts`. A failed completion after a successful send does not consume attempts.
 Expired claims and an unknown broker outcome can duplicate delivery, as with direct dispatch.
 
 Malformed headers or empty routing fields are copied **raw** to dead storage under a live claim,
@@ -534,19 +536,56 @@ limit records the outbox poison counter once.
 
 Unordered recovery records `relayer.outbox.dead_lettered` and decrements
 `relayer.outbox.pending` only after the fenced transaction commits a poison deletion.
-This includes invalid transport destinations and malformed-row quarantine. Retries, stale claims and
+This includes invalid transport destinations, malformed-row quarantine and sends that the classifier
+dead-letters. A discarded message only decrements `relayer.outbox.pending`. Retries, stale claims and
 rolled-back transitions do not change these counters. Maintenance also refreshes the
 [`relayer.outbox.dead.depth` and `relayer.outbox.parked.depth` gauges](../guides/telemetry.md#outbox-depth-gauges)
 for alerts that stay raised until dead or parked rows are handled.
 
-All native send exceptions are retried indefinitely, including a permanent broker rejection, because
-the store has no portable per-row permanent classification. After a batch fails, direct and recovery
+### Failed sends
+
+When a send fails after the native client's own retries, direct dispatch, recovery and ordered dispatch ask the
+registered `IFailureClassifier` what to do:
+
+| Action | Unordered message | Ordered message |
+| --- | --- | --- |
+| `Retry` | Stays pending with the durable backoff above | The same, and its lane waits |
+| `DeadLetter` | Moves to the `dead` table | Is parked and copied to the `dead` table. Later messages with its key wait until you [redrive or purge it](#inspect-redrive-and-purge-dead-rows) |
+| `Discard` | Is deleted without a dead copy or a `sent` record | The same, and the next message is sent |
+
+Register rules that tell permanent broker rejections from outages. For example, with Azure Service Bus:
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+
+services.AddSingleton<IFailureClassifier>(new FailureClassifierBuilder()
+    .On<Azure.Messaging.ServiceBus.ServiceBusException>(FailureAction.DeadLetter,
+        static (error, _) => !error.IsTransient)
+    .Build());
+```
+
+Failures that match no rule, and all failures without a registered classifier, use `DefaultFailureClassifier`: contract
+failures are dead-lettered and everything else is retried until it succeeds. A broker outage therefore recovers by
+itself, but a permanent rejection without a rule is retried forever and, for an ordered message, blocks its lane.
+
+The same registration also classifies handler failures of consumers that have no classifier of their own, so check that its
+rules suit failed sends too.
+
+The classifier is resolved in a new DI scope for each failure. It receives the message ID, stable type, headers and
+attempt, and the scope's `TenantContext` has the message's tenant. If the classifier throws, cannot be created or returns
+an undefined action, the worker logs an error and `DefaultFailureClassifier` decides on the original send failure. If the
+claim expires before the decision is stored, the message stays pending and can be sent again.
+
+The ordered worker calls the classifier while it holds the lane, and recovery while it holds its lease. Keep it fast.
+
+After a batch fails, direct and recovery
 dispatch try each unconfirmed row once with native `SendAsync` while its original claim remains live.
 Confirmed native successes (including SQS/SNS response entries) complete without being resent. Only
-failed single sends receive durable backoff; healthy neighbours complete independently. There are at
+failed single sends are classified; healthy neighbours complete independently. There are at
 most `BatchSize` single sends per failed batch. Cancellation stops isolation and no new send starts
 after known claim expiry. Uncertain acceptance can duplicate delivery, consistent with at-least-once semantics.
-Pending rows with persistent errors are not dead rows: fix the broker configuration, or repair their routing or payload
+Pending rows with persistent errors are not dead rows: add a classifier rule, fix the broker configuration, or repair their routing or payload
 with your own SQL. `MaxDispatchAttempts` governs explicit `RecordFailureAsync` calls and preparation failures,
 including prior diagnostic send attempts: a preparation error after a long outage may exhaust that
 budget immediately. Reset `attempts` when repairing such a row. Clearing `deliver_at` makes a repaired

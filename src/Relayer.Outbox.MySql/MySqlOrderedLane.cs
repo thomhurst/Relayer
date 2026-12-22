@@ -15,6 +15,8 @@ internal sealed class MySqlOrderedLane : IDisposable
     private readonly MySqlStoreParameters _complete;
     private readonly MySqlStoreParameters _fail;
     private readonly MySqlStoreParameters _retry;
+    private readonly MySqlStoreParameters _discard;
+    private readonly int _maxAttempts;
     private readonly bool _retainSent;
 
     internal MySqlOrderedLane(MySqlDataSource source, MySqlOutboxOptions options, TimeSpan duration, int maxAttempts)
@@ -42,12 +44,14 @@ internal sealed class MySqlOrderedLane : IDisposable
         _claim.Command.Parameters.AddWithValue("duration", (long)Math.Ceiling(duration.TotalMicroseconds));
         _retainSent = options.RetainSentMessages;
         _complete = new(MySqlSentHistory.Complete(options, Fenced) + (_retainSent ? "; SELECT ROW_COUNT();" : ""));
+        _discard = new($"DELETE FROM {table} WHERE {Fenced}");
         _retry = new(MySqlRetrySql.Update(table, Fenced, "UTC_TIMESTAMP(6)"));
         _fail = new($"""
             UPDATE {table} SET status = IF(attempts + 1 >= @maximum, 'parked', 'pending'), attempts = attempts + 1, last_error = @error, claim_token = NULL, claim_expires_at = NULL WHERE {Fenced};
             SELECT ROW_COUNT();
             {MySqlDeadSql.Copy(table, MySqlOutboxSchema.DeadTable(options), "status='parked'")};
             """);
+        _maxAttempts = maxAttempts;
         _fail.Command.Parameters.AddWithValue("maximum", maxAttempts);
     }
 
@@ -116,8 +120,10 @@ internal sealed class MySqlOrderedLane : IDisposable
     }
 
     internal ValueTask<bool> FailAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
-        string error, CancellationToken cancellationToken)
+        string error, CancellationToken cancellationToken, bool permanent = false)
     {
+        // A limit of one parks the row now, whatever its attempt count.
+        _fail.Command.Parameters["maximum"].Value = permanent ? 1 : _maxAttempts;
         return MutateAsync(connection, transaction, _fail, claim, error, cancellationToken, returnsCount: true);
     }
 
@@ -125,6 +131,13 @@ internal sealed class MySqlOrderedLane : IDisposable
         string error, CancellationToken cancellationToken)
     {
         return MutateAsync(connection, transaction, _retry, claim, error, cancellationToken);
+    }
+
+    // The broker did not accept the message, so sent history must not record it.
+    internal ValueTask<bool> DiscardAsync(MySqlConnection connection, MySqlTransaction transaction, OutboxClaim claim,
+        CancellationToken cancellationToken)
+    {
+        return MutateAsync(connection, transaction, _discard, claim, null, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -163,5 +176,6 @@ internal sealed class MySqlOrderedLane : IDisposable
         _complete.Command.Dispose();
         _fail.Command.Dispose();
         _retry.Command.Dispose();
+        _discard.Command.Dispose();
     }
 }

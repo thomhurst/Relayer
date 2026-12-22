@@ -1,0 +1,403 @@
+using System.Diagnostics.Metrics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using MySqlConnector;
+using Relayer.Pipeline;
+using Relayer.Tests;
+using Relayer.Transports;
+
+namespace Relayer.Outbox.MySql.Tests;
+
+public sealed class FailureClassificationTests
+{
+    private const byte Healthy = 1;
+    private const byte Rejected = 0;
+
+    [Test]
+    [MatrixDataSource]
+    public async Task Failed_send_follows_the_registered_classifier(
+        [Matrix("direct", "maintenance", "ordered")] string mode, [Matrix("Retry", "DeadLetter", "Discard", "none")] string decision)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        var ordered = mode == "ordered";
+        var id = Guid.CreateVersion7();
+        await Insert(data, id, Rejected, ordered);
+        await data.Execute("UPDATE relayer_outbox SET attempts = 3, message_type = 'orders;v=3'");
+        FailureAction? action = decision == "none" ? null : Enum.Parse<FailureAction>(decision);
+        var observed = new Observation();
+        var tenants = new TenantContextPool(1);
+        using var instrumentation = new RelayerInstrumentation();
+        long pending = 0, poison = 0;
+        using var listener = new MeterListener();
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            if (instrument == instrumentation.OutboxPending)
+            {
+                Interlocked.Add(ref pending, value);
+            }
+            else
+            {
+                Interlocked.Add(ref poison, value);
+            }
+        });
+        listener.EnableMeasurementEvents(instrumentation.OutboxPending);
+        listener.EnableMeasurementEvents(instrumentation.OutboxPoison);
+        instrumentation.AddOutboxPending(1);
+        var transport = new Transport();
+
+        await Dispatch(data, mode, transport, services =>
+        {
+            services.AddSingleton(instrumentation).AddScoped(_ => tenants.Rent());
+
+            if (action is { } result)
+            {
+                services.AddScoped<IFailureClassifier>(scope => new ObservingClassifier(observed, result, scope));
+            }
+        });
+
+        await Assert.That(transport.Singles).IsEqualTo(1);
+
+        if (action is not null)
+        {
+            await Assert.That(observed.Error).IsTypeOf<RejectedSendException>();
+            await Assert.That(observed.Id).IsEqualTo(id.ToString());
+            await Assert.That(observed.Type).IsEqualTo(new MessageType("orders", 3));
+            await Assert.That(observed.Attempt).IsEqualTo(4);
+            await Assert.That(observed.Header).IsEqualTo("");
+            await Assert.That(observed.Tenant).IsEqualTo("tenant-é");
+            await Assert.That(observed.ScopeMatches).IsTrue();
+            await Assert.That(observed.Disposed).IsTrue();
+        }
+
+        var retried = action is null or FailureAction.Retry;
+        var dead = action == FailureAction.DeadLetter;
+        // The attempt limit is one, so a retry that used it up would leave the pending state.
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(retried || (dead && ordered) ? 1L : 0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'pending' AND attempts = 4 AND claim_token IS NULL AND deliver_at > TIMESTAMPADD(SECOND, 1, UTC_TIMESTAMP(6))"))
+            .IsEqualTo(retried ? 1L : 0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'parked' AND attempts = 4 AND claim_token IS NULL"))
+            .IsEqualTo(dead && ordered ? 1L : 0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead WHERE attempts = 4 AND last_error LIKE '%RejectedSendException%'")).IsEqualTo(dead ? 1L : 0L);
+        // The broker did not accept a discarded message, so history must not report it as sent.
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_sent")).IsEqualTo(0L);
+        await Assert.That(pending).IsEqualTo(retried || (dead && ordered) ? 1L : 0L);
+        await Assert.That(poison).IsEqualTo(dead ? 1L : 0L);
+    }
+
+    [Test]
+    [Arguments("direct")]
+    [Arguments("maintenance")]
+    public async Task Failed_batch_dead_letters_only_the_rejected_message(string mode)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        var rejected = Guid.CreateVersion7();
+        await Insert(data, Guid.CreateVersion7(), Healthy);
+        await Insert(data, rejected, Rejected);
+        await Insert(data, Guid.CreateVersion7(), Healthy);
+        var transport = new Transport();
+        await Dispatch(data, mode, transport, services => services.AddSingleton(DeadLetterRejected()));
+        await Assert.That(transport.Batches).IsEqualTo(1);
+        await Assert.That(transport.Singles).IsEqualTo(3);
+        await Assert.That(transport.Sent).IsEqualTo(2);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead")).IsEqualTo(1L);
+        await Assert.That(await Scalar(data, $"SELECT COUNT(*) FROM relayer_dead WHERE id = UNHEX('{rejected:N}')")).IsEqualTo(1L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_sent")).IsEqualTo(2L);
+    }
+
+    [Test]
+    public async Task Discarded_ordered_message_lets_the_same_batch_continue()
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        await Insert(data, Guid.CreateVersion7(), Healthy, ordered: true);
+        await Insert(data, Guid.CreateVersion7(), Rejected, ordered: true);
+        await Insert(data, Guid.CreateVersion7(), Healthy, ordered: true);
+        var transport = new Transport();
+        await Dispatch(data, "ordered", transport, services =>
+                services.AddSingleton<IFailureClassifier>(
+                    new FailureClassifierBuilder().On<RejectedSendException>(FailureAction.Discard).Build()));
+        await Assert.That(transport.Sent).IsEqualTo(2);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead")).IsEqualTo(0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_sent")).IsEqualTo(2L);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Dead_lettered_ordered_message_blocks_its_key_until_it_is_redriven_or_purged(bool purge)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        await Insert(data, Guid.CreateVersion7(), Rejected, ordered: true);
+        await Insert(data, Guid.CreateVersion7(), Healthy, ordered: true);
+        var transport = new Transport();
+        await Dispatch(data, "ordered", transport, services => services.AddSingleton(DeadLetterRejected()));
+        await Assert.That(transport.Sent).IsEqualTo(0);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'parked'")).IsEqualTo(1L);
+
+        // The key stays blocked in a later pass.
+        await Dispatch(data, "ordered", transport, services => services.AddSingleton(DeadLetterRejected()));
+        await Assert.That(transport.Sent).IsEqualTo(0);
+
+        await using var provider = new ServiceCollection().AddRelayerMySqlDeadLetters("store", data.Source, data.Options).BuildServiceProvider();
+        var manager = provider.GetRequiredKeyedService<IDeadLetterManager>("store");
+        await Assert.That(purge ? await manager.PurgeAsync("store") : await manager.RedriveAsync("store")).IsEqualTo(1);
+        transport.Accepting = true;
+        await Dispatch(data, "ordered", transport, services => services.AddSingleton(DeadLetterRejected()));
+        await Assert.That(transport.Sent).IsEqualTo(purge ? 1 : 2);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(0L);
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public async Task Failing_classifier_is_logged_and_the_send_is_retried(
+        [Matrix("direct", "maintenance", "ordered")] string mode, [Matrix("classify", "create", "undefined")] string fault)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        var ordered = mode == "ordered";
+        var rejected = Guid.CreateVersion7();
+        // An ordered batch stops at its failed row, so its healthy row comes first.
+        await Insert(data, ordered ? Guid.CreateVersion7() : rejected, ordered ? Healthy : Rejected, ordered);
+        await Insert(data, ordered ? rejected : Guid.CreateVersion7(), ordered ? Rejected : Healthy, ordered);
+        var logs = new LogCapture();
+        var transport = new Transport();
+        await Dispatch(data, mode, transport, services =>
+                services.AddLogging(builder => builder.AddProvider(logs))
+                    .AddScoped<IFailureClassifier>(_ => fault == "create" ? throw new InvalidOperationException("classifier failed") : new CallbackClassifier(() => fault == "undefined" ? (FailureAction)42 : throw new InvalidOperationException("classifier failed"))));
+        await Assert.That(transport.Sent).IsEqualTo(1);
+        await Assert.That(logs.Take("ClassificationFailed").Select(static entry => (entry.Level, entry.Exception?.Message)))
+            .IsEquivalentTo([(LogLevel.Error, (string?)(fault == "undefined" ? "IFailureClassifier returned an undefined FailureAction." : "classifier failed"))]);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(1L);
+        await Assert.That(await Scalar(data, $"SELECT COUNT(*) FROM relayer_outbox WHERE id = UNHEX('{rejected:N}') AND status = 'pending' AND attempts = 1 AND deliver_at IS NOT NULL AND claim_token IS NULL AND last_error LIKE '%RejectedSendException%'"))
+            .IsEqualTo(1L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead")).IsEqualTo(0L);
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public async Task Claim_that_expires_while_classifying_leaves_the_message_for_recovery(
+        [Matrix("direct", "maintenance", "ordered")] string mode,
+        [Matrix(FailureAction.Retry, FailureAction.DeadLetter, FailureAction.Discard)] FailureAction action)
+    {
+        await using var data = new MySqlFixture();
+        await data.StartAsync();
+        var ordered = mode == "ordered";
+        await Insert(data, Guid.CreateVersion7(), Rejected, ordered);
+        var transport = new Transport();
+
+        async Task Run()
+        {
+            await Dispatch(data, mode, transport, services => services.AddSingleton<IFailureClassifier>(new CallbackClassifier(() =>
+            {
+                // The ordered worker's transaction holds the row, so its one-second claim has to run out on the server's clock.
+                using var expire = data.Source.CreateCommand(ordered ? "SELECT SLEEP(1.1)" : "UPDATE relayer_outbox SET claim_expires_at = TIMESTAMPADD(DAY, -1, UTC_TIMESTAMP(6))");
+                expire.ExecuteNonQuery();
+                return action;
+            })), TimeSpan.FromSeconds(1));
+        }
+
+        if (ordered)
+        {
+            await Assert.That(Run).Throws<InvalidOperationException>().WithMessageContaining("claim expired");
+        }
+        else
+        {
+            await Run();
+        }
+
+        await Assert.That(transport.Singles).IsEqualTo(1);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox WHERE status = 'pending' AND attempts = 0 AND deliver_at IS NULL AND last_error IS NULL")).IsEqualTo(1L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_dead")).IsEqualTo(0L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_sent")).IsEqualTo(0L);
+    }
+
+    private static IFailureClassifier DeadLetterRejected()
+    {
+        return new FailureClassifierBuilder().On<RejectedSendException>(FailureAction.DeadLetter).Build();
+    }
+
+    // Uses the public registrations, so the workers get their classifier the way an application's workers do.
+    private static async Task Dispatch(MySqlFixture data, string mode, Transport transport, Action<IServiceCollection> configure,
+        TimeSpan? lease = null)
+    {
+        var services = new ServiceCollection().AddLogging().AddSingleton<ITransport>(transport);
+        configure(services);
+        var store = new MySqlOutboxOptions { Lanes = 1, MaxDispatchAttempts = 1, RetainSentMessages = true };
+
+        if (mode == "ordered")
+        {
+            services.AddRelayerMySqlOrderedDispatch("store", data.Source, new MySqlOrderedDispatchOptions
+            {
+                Lanes = 1,
+                MaxDispatchAttempts = 1,
+                RetainSentMessages = true,
+                LeaseDuration = lease ?? new MySqlOrderedDispatchOptions().LeaseDuration,
+                PollInterval = TimeSpan.FromMilliseconds(100)
+            });
+        }
+        else if (mode == "maintenance")
+        {
+            services.AddRelayerMySqlMaintenance("store", data.Source, new MySqlMaintenanceOptions
+            {
+                MaxDispatchAttempts = 1,
+                RetainSentMessages = true,
+                RecoveryDelay = TimeSpan.Zero
+            });
+        }
+        else
+        {
+            services.AddRelayerMySqlDirectDispatch("store", data.Source, store);
+        }
+
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+        if (mode == "ordered")
+        {
+            // Another instance's lease must not hold back this pass.
+            await data.Execute("UPDATE relayer_leases SET expires_at = TIMESTAMPADD(SECOND, -1, UTC_TIMESTAMP(6))");
+            await provider.GetRequiredKeyedService<MySqlOrderedDispatcher>("store").DispatchLaneAsync(0, default);
+            return;
+        }
+
+        if (mode == "maintenance")
+        {
+            await provider.GetRequiredKeyedService<MySqlMaintenanceWorker>("store").SweepAsync();
+            return;
+        }
+
+        var rows = new OutboxRecord[8];
+        using var reader = new MySqlOutboxStore(data.Source, store);
+        var count = await reader.ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default);
+        var committed = new List<BufferedOutboxMessage>();
+
+        for (var i = 0; i < count; i++)
+        {
+            committed.Add(new());
+            committed[i].Copy(rows[i], 1);
+        }
+
+        var worker = provider.GetRequiredKeyedService<MySqlDirectDispatcher>("store");
+        worker.Committed(committed, count);
+        await worker.StartAsync(default);
+        // Stopping drains the queued commit.
+        await worker.StopAsync(default);
+    }
+
+    private static async Task Insert(MySqlFixture data, Guid id, byte body, bool ordered = false)
+    {
+        await data.Insert(id, DateTimeOffset.UtcNow.AddDays(-1), lane: ordered ? 0 : null);
+        await data.Execute($"UPDATE relayer_outbox SET body = X'{body:X2}'{(ordered ? "" : ", ordering_key = NULL")} WHERE id = UNHEX('{id:N}')");
+    }
+
+    private static async Task<long> Scalar(MySqlFixture data, string sql)
+    {
+        await using var command = data.Source.CreateCommand(sql);
+        return Convert.ToInt64(await command.ExecuteScalarAsync());
+    }
+
+    private sealed class RejectedSendException : Exception;
+
+    private sealed class Observation
+    {
+        internal Exception? Error;
+        internal string? Id;
+        internal MessageType Type;
+        internal int Attempt;
+        internal string? Header;
+        internal string? Tenant;
+        internal bool ScopeMatches;
+        internal bool Disposed;
+    }
+
+    private sealed class ObservingClassifier(Observation observed, FailureAction action, IServiceProvider services) : IFailureClassifier, IDisposable
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            observed.Error = exception;
+            observed.Id = context.MessageId;
+            observed.Type = context.MessageType;
+            observed.Attempt = context.Attempt;
+            observed.Header = context.Headers.TryGetValue("empty", out var header) ? header.ToString() : null;
+            observed.Tenant = context.Services.GetRequiredService<TenantContext>().Id.ToString();
+            observed.ScopeMatches = ReferenceEquals(context.Services, services);
+            return action;
+        }
+
+        public void Dispose()
+        {
+            observed.Disposed = true;
+        }
+    }
+
+    private sealed class CallbackClassifier(Func<FailureAction> classify) : IFailureClassifier
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            return classify();
+        }
+    }
+
+    // Rejects messages by their body. A batch with a rejected message fails without sending anything.
+    private sealed class Transport : ITransport
+    {
+        internal int Batches;
+        internal int Singles;
+        internal int Sent;
+        internal bool Accepting;
+
+        public string Name => "events";
+
+        public TransportCapabilities GetCapabilities(string endpoint)
+        {
+            return new()
+            {
+                OrderedByKey = true,
+                MaxBatchSize = 8
+            };
+        }
+
+        public ValueTask SendAsync(OutgoingMessage message, CancellationToken cancellationToken)
+        {
+            Singles++;
+
+            if (!Accepting && message.Body.Span[0] == Rejected)
+            {
+                throw new RejectedSendException();
+            }
+
+            Sent++;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask SendBatchAsync(ReadOnlyMemory<OutgoingMessage> messages, CancellationToken cancellationToken)
+        {
+            Batches++;
+            throw new RejectedSendException();
+        }
+
+        public ValueTask<TopologyReport> ApplyTopologyAsync(TopologyMode mode, CancellationToken cancellationToken)
+        {
+            return new(new TopologyReport([]));
+        }
+
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            return ValueTask.CompletedTask;
+        }
+    }
+}

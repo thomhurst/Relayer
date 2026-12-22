@@ -139,7 +139,8 @@ Native send failures use the registered `IFailureClassifier` after native client
 from one second to five minutes; retryable sends remain pending beyond `MaxDispatchAttempts`.
 `DeadLetter` immediately moves the fenced row to dead storage, while `Discard` completes it without
 a dead copy. See [failure classification and batch isolation](postgres-store.md#poison-rows-and-key-release)
-for default classification, native exception rules and partial batch handling. `last_error` stores the
+for default classification, native exception rules and partial batch handling. MySQL workers use the same
+classifier; see [failed sends on MySQL](mysql-store.md#failed-sends). `last_error` stores the
 exception type and message, followed by the innermost exception's type and message, for example
 `System.InvalidOperationException: send failed ---> System.TimeoutException: socket timed out`, truncated
 to 4,096 characters. Restrict database access as these messages can contain endpoint details.

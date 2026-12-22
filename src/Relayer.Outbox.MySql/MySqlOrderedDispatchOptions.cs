@@ -27,7 +27,7 @@ public sealed class MySqlOrderedDispatchOptions
         get; init;
     } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Preparation failures before parking a row; native send failures retry with durable backoff. Must match other dispatchers for this store.</summary>
+    /// <summary>Preparation failures before parking a row. Failed sends follow the registered IFailureClassifier and do not use this limit. Must match other dispatchers for this store.</summary>
     public int MaxDispatchAttempts
     {
         get; init;

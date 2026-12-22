@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Relayer.Transports;
 
@@ -10,6 +11,7 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
     private readonly MySqlConnector.MySqlDataSource _dataSource;
     private readonly MySqlOutboxOptions _storeOptions;
     private readonly MySqlDirectDispatchOptions _options;
+    private readonly OutboxDispatchFailures _failures;
     private readonly MySqlDatabaseTarget _target;
     private readonly string _prefix;
     private readonly int? _orderedLaneCount;
@@ -17,9 +19,11 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
 
     internal MySqlDirectDispatcher(MySqlConnector.MySqlDataSource dataSource, MySqlOutboxOptions storeOptions,
         MySqlDirectDispatchOptions options, IEnumerable<ITransport> transports, ILogger<MySqlDirectDispatcher> logger,
-        MySqlOutboxStore? store = null, RelayerInstrumentation? instrumentation = null, MySqlOrderedDispatcher? ordered = null)
+        MySqlOutboxStore? store = null, RelayerInstrumentation? instrumentation = null, MySqlOrderedDispatcher? ordered = null,
+        IServiceScopeFactory? scopes = null)
         : base(options.QueueCapacity, options.BatchSize, options.ClaimDuration, transports, logger, instrumentation)
     {
+        _failures = new(scopes, logger);
         _store = store ?? new(dataSource, storeOptions);
         _dataSource = dataSource;
         _storeOptions = storeOptions;
@@ -198,10 +202,36 @@ internal sealed class MySqlDirectDispatcher : OutboxDirectDispatchWorker<OutboxD
             _instrumentation?.Observer);
     }
 
-    protected override ValueTask<bool> RecordSendFailureAsync(OutboxDispatchBatch batch, int index, Exception error,
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    protected override async ValueTask<bool> RecordSendFailureAsync(OutboxDispatchBatch batch, int index, Exception error,
         CancellationToken cancellationToken, bool propagateDatabaseFailures, bool retryable = true)
     {
-        return _store.RecordRetryAsync(_claims[index], OutboxErrorText.Describe(error), DateTimeOffset.UtcNow, cancellationToken);
+        var claim = _claims[index];
+        var row = OutboxDispatchFailures.FindRow(batch.Rows, batch.Count, claim.MessageId);
+        var action = await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1,
+            row.TenantId, _messages[index], cancellationToken).ConfigureAwait(false);
+
+        if (action == FailureAction.Discard)
+        {
+            if (!await _store.DiscardAsync(claim, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            _instrumentation?.AddOutboxPending(-1);
+            _instrumentation?.ObserveOutboxSettled(claim.MessageId);
+            return true;
+        }
+
+        if (action == FailureAction.DeadLetter)
+        {
+            var outcome = await _store.QuarantineAsync(claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+            outcome.RecordTelemetry(_instrumentation, claim.MessageId);
+            return outcome.Accepted;
+        }
+
+        return await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
     }
 
     internal ValueTask DispatchRecoveredAsync(OutboxDispatchBatch batch, CancellationToken cancellationToken)

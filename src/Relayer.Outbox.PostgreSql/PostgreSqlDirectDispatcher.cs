@@ -617,22 +617,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
     protected override ValueTask<bool> RecordSendFailureAsync(OutboxDispatchBatch batch, int index, Exception error,
         CancellationToken cancellationToken, bool propagateDatabaseFailures, bool retryable = true)
     {
-        BufferedOutboxMessage? row = null;
-
-        for (var i = 0; i < batch.Count; i++)
-        {
-            if (batch.Rows[i].Id == _claims[index].MessageId)
-            {
-                row = batch.Rows[i];
-                break;
-            }
-        }
-
-        if (row is null)
-        {
-            throw new InvalidOperationException("The failed claim has no dispatch row.");
-        }
-
+        var row = OutboxDispatchFailures.FindRow(batch.Rows, batch.Count, _claims[index].MessageId);
         return RecordFailureAsync(_store, row, _messages[index], _claims[index], error, cancellationToken,
             propagateDatabaseFailures, _deferSettlement, retryable);
     }
