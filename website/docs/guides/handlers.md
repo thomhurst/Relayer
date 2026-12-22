@@ -58,7 +58,8 @@ Use `IBatchHandler<TMessage>` to handle several messages in one call. Among the 
 transports, [Kafka](../transports/kafka.md#batch-handlers),
 [Amazon SQS standard queues](../transports/amazon-sqs.md#batch-handlers),
 [NATS JetStream](../transports/nats.md#batch-handlers),
-[RabbitMQ queues](../transports/rabbitmq.md#batch-handlers) and the
+[RabbitMQ queues](../transports/rabbitmq.md#batch-handlers),
+[Google Pub/Sub](../transports/google-pubsub.md#batch-handlers) and the
 [in-memory transport](../transports/in-memory.md#batch-handlers) support it, so you can
 [test a batch handler](testing.md#test-a-batch-handler) without a broker. The others dispatch one
 message per handler call, including when the broker client fetches deliveries
@@ -99,7 +100,7 @@ complete all item work before returning from the handler.
 
 Configure the consumer with `.Batch(maxSize, maxWait)`. `TimeSpan.Zero` processes the
 messages that are ready without waiting for more. Kafka and Amazon SQS support only that value. NATS JetStream also
-supports waits of at least one second. RabbitMQ and the in-memory transport support any wait that is not negative.
+supports waits of at least one second. RabbitMQ, Google Pub/Sub and the in-memory transport support any wait that is not negative.
 The core composes generated batch dispatch in one fresh scope per batch attempt.
 Normally only failed items are retried; an exception from the handler fails every item in
 that invocation. Success waits for asynchronous scope disposal and durable work

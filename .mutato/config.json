@@ -54,6 +54,7 @@
     "RabbitMqConformanceTests",
     "RabbitMqDeadLetterTests",
     "GooglePubSubAllocationTests",
+    "GooglePubSubBatchHandlerTests",
     "GooglePubSubCircuitTests",
     "GooglePubSubConformanceTests",
     "GooglePubSubDeadLetterTests",

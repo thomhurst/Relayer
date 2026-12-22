@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading.Channels;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -15,17 +14,15 @@ namespace Relayer.RabbitMQ;
 internal delegate ValueTask RabbitMqBatchReceiveDelegate(ReadOnlyMemory<RabbitMqDelivery> deliveries,
     Memory<Disposition> dispositions, CancellationToken cancellationToken);
 
-internal delegate BatchReceiveExecutor<RabbitMqDelivery> RabbitMqBatchExecutorFactory(BatchReceiveDelegate<RabbitMqDelivery> singleReceive);
-
 // RabbitMQ.Client delivers one message for each callback and reuses its body afterwards. The callbacks of a batch consumer
 // copy the body and return, the core executor collects each batch, and one worker for each concurrent batch runs the handler.
 internal sealed partial class RabbitMqConsumer
 {
     private RabbitMqBatchReceiveDelegate? _receiveBatch;
-    private RabbitMqBatchExecutorFactory? _createBatchExecutor;
+    private Func<BatchReceiveDelegate<RabbitMqDelivery>, BatchReceiveExecutor<RabbitMqDelivery>>? _createBatchExecutor;
     private BatchReceiver? _batches;
 
-    internal void ConfigureBatch(RabbitMqBatchReceiveDelegate receive, RabbitMqBatchExecutorFactory createExecutor)
+    internal void ConfigureBatch(RabbitMqBatchReceiveDelegate receive, Func<BatchReceiveDelegate<RabbitMqDelivery>, BatchReceiveExecutor<RabbitMqDelivery>> createExecutor)
     {
         _receiveBatch = receive;
         _createBatchExecutor = createExecutor;
@@ -78,14 +75,8 @@ internal sealed partial class RabbitMqConsumer
         private readonly RabbitMqConsumer _owner;
         private readonly IChannel _channel;
         private readonly CancellationToken _abort;
-        private readonly CancellationTokenSource _stop = new();
-        private readonly Channel<RabbitMqDelivery> _received;
-        private readonly ChannelWait<RabbitMqDelivery> _wait;
-        private readonly BatchReceiveExecutor<RabbitMqDelivery> _executor;
-
-        // One worker collects at a time, so that each batch holds consecutive messages.
-        private readonly SemaphoreSlim _collecting = new(1, 1);
-        private int _collected;
+        // The prefetch count bounds its queue. After recovery, the dispatchers of both channels can write briefly.
+        private readonly BatchCollector<RabbitMqDelivery> _collector;
         private ulong _unhandledTag;
 
         // Delivery tags keep rising across recovery. The native client ignores settlement of tags from a lost channel.
@@ -98,14 +89,7 @@ internal sealed partial class RabbitMqConsumer
             _owner = owner;
             _channel = channel;
             _abort = owner._abort.Token;
-            // The prefetch count bounds this queue. After recovery, the dispatchers of both channels can write briefly.
-            _received = Channel.CreateUnbounded<RabbitMqDelivery>(new()
-            {
-                SingleReader = true,
-                AllowSynchronousContinuations = false,
-            });
-            _wait = new(_received.Reader, owner._clock);
-            _executor = owner._createBatchExecutor!(ReceiveAsync);
+            _collector = new(owner._clock, owner._createBatchExecutor!, Leave);
             var workers = new Task[owner.Declaration.Concurrency];
 
             for (var i = 0; i < workers.Length; i++)
@@ -124,7 +108,7 @@ internal sealed partial class RabbitMqConsumer
         private async Task CompleteAsync(Task[] workers)
         {
             await Task.WhenAll(workers).ConfigureAwait(false);
-            _wait.Dispose();
+            _collector.Dispose();
         }
 
         // The broker delivers everything before this subscription again.
@@ -141,7 +125,7 @@ internal sealed partial class RabbitMqConsumer
                 Endpoint = _owner._endpoint
             };
 
-            if (!_received.Writer.TryWrite(delivery))
+            if (!_collector.TryAdd(delivery))
             {
                 // The consumer is stopping.
                 Volatile.Write(ref _refusedTag, message.DeliveryTag);
@@ -153,20 +137,14 @@ internal sealed partial class RabbitMqConsumer
 
         internal void Stop()
         {
-            _stop.Cancel();
-            // Ends the wait of the collecting worker.
-            _received.Writer.TryComplete();
+            _collector.Stop();
         }
 
         // Call after the workers end and the subscription is cancelled. Every other message of the channel is settled then,
         // so one native request can return all of these.
         internal async ValueTask ReturnUnhandledAsync(CancellationToken token)
         {
-            while (_received.Reader.TryRead(out var delivery))
-            {
-                Leave(delivery);
-            }
-
+            await _collector.Returned.ConfigureAwait(false);
             var tag = Math.Max(_unhandledTag, Volatile.Read(ref _refusedTag));
 
             if (tag > Volatile.Read(ref _lostTag))
@@ -175,7 +153,7 @@ internal sealed partial class RabbitMqConsumer
             }
         }
 
-        private void Leave(in RabbitMqDelivery delivery)
+        private void Leave(RabbitMqDelivery delivery)
         {
             _unhandledTag = Math.Max(_unhandledTag, delivery.Message.DeliveryTag);
             ReleaseBody(delivery);
@@ -193,14 +171,14 @@ internal sealed partial class RabbitMqConsumer
         {
             // The activity that started the consumer is unrelated to the messages it will receive.
             Activity.Current = null;
-            var deliveries = new RabbitMqDelivery[_executor.MaximumSize];
+            var deliveries = new RabbitMqDelivery[_collector.MaximumSize];
             var dispositions = new Disposition[deliveries.Length];
 
-            while (!_stop.IsCancellationRequested)
+            while (!_collector.IsStopped)
             {
                 try
                 {
-                    var count = KeepCurrent(deliveries, await CollectAsync(deliveries).ConfigureAwait(false));
+                    var count = KeepCurrent(deliveries, await _collector.CollectAsync(deliveries).ConfigureAwait(false));
 
                     if (count != 0)
                     {
@@ -219,79 +197,6 @@ internal sealed partial class RabbitMqConsumer
                     }
                 }
             }
-        }
-
-        [RuntimeAsyncMethodGeneration(false)]
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<int> CollectAsync(RabbitMqDelivery[] deliveries)
-        {
-            // Needs no cancellation token: a stop ends the current collection, and each waiting worker then ends in turn.
-            await _collecting.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            _collected = 0;
-
-            try
-            {
-                return await _executor.ReceiveAsync(deliveries, _stop.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (_stop.IsCancellationRequested)
-            {
-                for (var i = 0; i < _collected; i++)
-                {
-                    Leave(deliveries[i]);
-                }
-
-                return 0;
-            }
-            finally
-            {
-                _collecting.Release();
-            }
-        }
-
-        private ValueTask<int> ReceiveAsync(Memory<RabbitMqDelivery> destination, TimeSpan maximumWait, CancellationToken stop)
-        {
-            if (_received.Reader.TryRead(out destination.Span[0]))
-            {
-                _collected++;
-                return new(1);
-            }
-
-            // Nothing has started the batch deadline yet, so an empty batch waits for its first message without polling.
-            if (_collected == 0)
-            {
-                maximumWait = Timeout.InfiniteTimeSpan;
-            }
-
-            return maximumWait == TimeSpan.Zero ? new(0) : WaitAsync(destination, maximumWait, stop);
-        }
-
-        [RuntimeAsyncMethodGeneration(false)]
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<int> WaitAsync(Memory<RabbitMqDelivery> destination, TimeSpan maximumWait, CancellationToken stop)
-        {
-            var clock = _owner._clock;
-            var started = clock.GetTimestamp();
-            var remaining = maximumWait;
-
-            do
-            {
-                if (maximumWait != Timeout.InfiniteTimeSpan)
-                {
-                    remaining = maximumWait - clock.GetElapsedTime(started);
-
-                    if (remaining <= TimeSpan.Zero)
-                    {
-                        return 0;
-                    }
-                }
-
-                await _wait.WaitAsync(remaining).ConfigureAwait(false);
-                stop.ThrowIfCancellationRequested();
-            }
-            while (!_received.Reader.TryRead(out destination.Span[0]));
-
-            _collected++;
-            return 1;
         }
 
         // Drops the messages that a lost channel delivered. They cannot be acknowledged, and the broker delivers them again.

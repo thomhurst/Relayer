@@ -72,13 +72,18 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
 
         if (ExecutionContext.IsFlowSuppressed())
         {
-            return _native.StartAsync(HandleAsync);
+            return StartNative(_native);
         }
 
         using (ExecutionContext.SuppressFlow())
         {
-            return _native.StartAsync(HandleAsync);
+            return StartNative(_native);
         }
+    }
+
+    private Task StartNative(SubscriberClient native)
+    {
+        return _receiveBatch is null ? native.StartAsync(HandleAsync) : StartBatches(native);
     }
 
     private Task<SubscriberClient.Reply> HandleAsync(PubsubMessage message, CancellationToken token)
@@ -226,18 +231,30 @@ internal sealed partial class GooglePubSubConsumer(Func<SubscriberClient> create
             using var pauseLimit = _circuit is null ? default : LimitPause(stopDeadline);
 
             // The SDK's StopAsync and DisposeAsync both return the subscriber's shutdown completion.
-            if (native is not null && stopDeadline is { } token)
+            if (native is not null)
             {
-                await native.StopAsync(s_drain, token).ConfigureAwait(false);
-            }
-            else if (native is not null)
-            {
-                await native.DisposeAsync().ConfigureAwait(false);
+                Task stopped;
+
+                try
+                {
+                    stopped = stopDeadline is { } token ? native.StopAsync(s_drain, token) : native.DisposeAsync().AsTask();
+                }
+                finally
+                {
+                    // Only after the client stops pulling, so that returned messages do not come back to this subscriber.
+                    _batches?.Stop();
+                }
+
+                await stopped.ConfigureAwait(false);
             }
 
             if (_circuit is not null)
             {
                 SignalCircuit();
+                await Completion.ConfigureAwait(false);
+            }
+            else if (_batches is not null)
+            {
                 await Completion.ConfigureAwait(false);
             }
         }

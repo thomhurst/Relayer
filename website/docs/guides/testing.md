@@ -54,7 +54,7 @@ For an implementation-type singleton such as `AddSingleton<ITransport, MyTranspo
 
 ## Test a batch handler
 
-The [in-memory transport](../transports/in-memory.md#batch-handlers) runs batch handlers through the same pipeline as Kafka, Amazon SQS, NATS JetStream and RabbitMQ. Declare the consumer with the same `Batch` call as production. This handler reports one bad message with `item.Fail`:
+The [in-memory transport](../transports/in-memory.md#batch-handlers) runs batch handlers through the same pipeline as Kafka, Amazon SQS, NATS JetStream, RabbitMQ and Google Pub/Sub. Declare the consumer with the same `Batch` call as production. This handler reports one bad message with `item.Fail`:
 
 ```csharp
 public sealed class AuditHandler(AuditStore store) : IBatchHandler<AuditEvent>

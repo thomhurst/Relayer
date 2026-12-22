@@ -281,7 +281,6 @@ public class GooglePubSubSendTests
     [Arguments("concurrency")]
     [Arguments("retry")]
     [Arguments("dead-letter")]
-    [Arguments("batch")]
     public async Task Unsupported_consumer_guarantees_fail_before_any_native_receive(string invalid)
     {
         var native = new GatedPublisher();
@@ -308,13 +307,10 @@ public class GooglePubSubSendTests
                 });
             }
 
-            if (invalid == "batch")
-            {
-                consumer.Batch(2, TimeSpan.FromSeconds(1));
-            }
+            consumer.Handler<PubSubHandler>();
         }));
 
-        if (invalid is "retry" or "batch")
+        if (invalid == "retry")
         {
             await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<NotSupportedException>();
         }

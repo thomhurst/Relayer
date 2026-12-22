@@ -39,7 +39,8 @@ public sealed class GooglePubSubTransportOptions
 /// <summary>Native streaming pull settings and the common durable failure policy.</summary>
 public sealed class GooglePubSubConsumerOptions
 {
-    /// <summary>Native streaming, flow control and acknowledgement settings. Maximum outstanding elements must equal Concurrency.</summary>
+    /// <summary>Native streaming, flow control and acknowledgement settings. Maximum outstanding elements must equal Concurrency,
+    /// or the batch size times Concurrency for a batch handler.</summary>
     public SubscriberClient.Settings Settings
     {
         get; set;
@@ -50,7 +51,8 @@ public sealed class GooglePubSubConsumerOptions
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
     /// <remarks>Opening stops the native subscriber, so the subscription keeps its messages. After the break, one message tests recovery.
-    /// Only failures classified as retryable count. Each returned message can use a delivery attempt of a native dead-letter policy.</remarks>
+    /// Only failures classified as retryable count. Each returned message can use a delivery attempt of a native dead-letter policy.
+    /// Startup rejects a circuit breaker on a consumer with a batch handler.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;
