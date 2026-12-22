@@ -401,7 +401,10 @@ public sealed class MessageLookupTests(SqlServerFixture fixture)
         {
             var race = new DeadlockRace(database, await database.Open(), await database.Open(), timeout);
             await race.CloseGateAsync();
-            race.Lookup = new SqlServerMessageLookup(database.ConnectionString, s_options).FindAsync(s_message, lookupCancellation).AsTask();
+            // When a pooled connection breaks while others are in use, SqlClient opens a spare in the background.
+            // That login can take the database just before the test drops it, so the lookup does not use the pool.
+            var connectionString = new SqlConnectionStringBuilder(database.ConnectionString) { Pooling = false }.ConnectionString;
+            race.Lookup = new SqlServerMessageLookup(connectionString, s_options).FindAsync(s_message, lookupCancellation).AsTask();
             await WaitUntilBlocked(database, race._gateConnection, timeout);
             return race;
         }
