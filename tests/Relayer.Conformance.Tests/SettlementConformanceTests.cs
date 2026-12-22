@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Relayer.Testing;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
@@ -35,6 +37,34 @@ public class SettlementConformanceTests
         await Assert.That(result.Skipped).IsFalse();
         await Assert.That(fixture.SettlementVerified).IsTrue();
         await Assert.That(fixture.SettledBodies).IsEquivalentTo(["{\"Value\":1}", "{\"Value\":2}"], CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task Early_scheduled_delivery_reports_the_due_and_received_times()
+    {
+        // The fixture delivers inside SendAsync, so the message arrives before its due time.
+        var fixture = new SettlementFixture(replayDuringDrain: false)
+        {
+            Capabilities = new()
+            {
+                MaxDeliveryDelay = TimeSpan.FromMinutes(1)
+            }
+        };
+        var suite = new TransportConformanceSuite<OutgoingMessage, TestBinding>((_, _) => new(fixture));
+
+        var error = await Assert.That(async () =>
+        {
+            await suite.RunAsync(TransportConformanceCase.Delay);
+        }).Throws<InvalidOperationException>();
+
+        var message = error!.InnerException!.Message;
+        var times = Regex.Match(message, @"Scheduled delivery ran before its due time\. Due: (\S+); received: (\S+); early by: (\S+)\.$");
+        await Assert.That(times.Success).IsTrue().Because(message);
+        var due = DateTimeOffset.Parse(times.Groups[1].Value, CultureInfo.InvariantCulture);
+        var received = DateTimeOffset.Parse(times.Groups[2].Value, CultureInfo.InvariantCulture);
+        await Assert.That(due).IsEqualTo(fixture.DeliverAt!.Value);
+        await Assert.That(received).IsLessThan(due);
+        await Assert.That(TimeSpan.Parse(times.Groups[3].Value, CultureInfo.InvariantCulture)).IsEqualTo(due - received);
     }
 
     private readonly struct TestBinding : IMessageBinding<OutgoingMessage>
@@ -77,6 +107,16 @@ public class SettlementConformanceTests
             get;
         } = [];
 
+        internal TransportCapabilities Capabilities
+        {
+            get; init;
+        } = new();
+
+        internal DateTimeOffset? DeliverAt
+        {
+            get; private set;
+        }
+
         internal bool SettlementVerified
         {
             get; private set;
@@ -104,6 +144,8 @@ public class SettlementConformanceTests
 
         public async ValueTask SendAsync(OutgoingMessage message, CancellationToken token)
         {
+            DeliverAt = message.DeliverAt;
+
             if (replayDuringDrain && _starts == 1)
             {
                 _replay = new(message.Destination, message.Body.ToArray(), message.Headers.ToArray());
@@ -161,7 +203,7 @@ public class SettlementConformanceTests
 
         public TransportCapabilities GetCapabilities(string endpoint)
         {
-            return new();
+            return Capabilities;
         }
 
         public ValueTask DisposeAsync()

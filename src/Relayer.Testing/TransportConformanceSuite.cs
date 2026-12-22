@@ -548,7 +548,11 @@ public sealed class TransportConformanceSuite<TIncoming, TBinding>
                 await Send(1, at: due).ConfigureAwait(false);
                 var delayed = await Next().ConfigureAwait(false);
                 CheckBody(delayed, 1);
-                Require(delayed.ReceivedAt >= due, "Scheduled delivery ran before its due time.");
+                if (delayed.ReceivedAt < due)
+                {
+                    Require(false, $"Scheduled delivery ran before its due time. Due: {due:O}; received: {delayed.ReceivedAt:O}; early by: {due - delayed.ReceivedAt}.");
+                }
+
                 break;
             case TransportConformanceCase.OrderingByKey:
                 for (var i = 0; i < 32; i++)

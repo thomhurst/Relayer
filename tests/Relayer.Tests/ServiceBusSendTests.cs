@@ -878,27 +878,66 @@ public class ServiceBusSendTests
     }
 
     [Test]
-    public async Task Invalid_ownership_undeclared_entities_and_consumers_fail_before_client_creation()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Configuration_requires_exactly_one_client_source(bool both)
+    {
+        var client = new NativeClient();
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.ServiceBus("bus", bus =>
+        {
+            bus.Options.Configure(options =>
+            {
+                if (both)
+                {
+                    options.Client = client;
+                    options.ConnectionString = "Endpoint=sb://test.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=test";
+                }
+
+                options.Queues.Add(new("orders"));
+            });
+            bus.Send<First>("orders");
+        }));
+        await using var provider = services.BuildServiceProvider();
+
+        await Assert.That(() => provider.GetServices<ITransport>().ToArray()).Throws<InvalidOperationException>()
+            .WithMessage("Service Bus transport 'bus': configure exactly one of Client or ConnectionString.");
+        await Assert.That(client.Senders.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Provision_with_a_caller_owned_client_requires_an_administration_client()
+    {
+        var client = new NativeClient();
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.ServiceBus("bus", bus =>
+        {
+            bus.TopologyMode = TopologyMode.Provision;
+            bus.Options.Configure(options =>
+            {
+                options.Client = client;
+                options.Queues.Add(new("orders"));
+            });
+            bus.Send<First>("orders");
+        }));
+        await using var provider = services.BuildServiceProvider();
+
+        await Assert.That(() => provider.GetServices<ITransport>().ToArray()).Throws<InvalidOperationException>()
+            .WithMessage("Service Bus transport 'bus': Provision requires AdministrationClient when using a caller-owned Client.");
+        await Assert.That(client.Senders.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Undeclared_entities_and_consumers_fail_before_client_creation()
     {
         var client = new NativeClient();
 
-        foreach (var invalid in new[] { "both", "neither", "entity", "consumer" })
+        foreach (var invalid in new[] { "entity", "consumer" })
         {
             var services = new ServiceCollection();
             services.AddRelayer(builder => builder.ServiceBus("bus", bus =>
             {
-                bus.Options.Configure(options =>
-                {
-                    if (invalid != "neither")
-                    {
-                        options.Client = client;
-                    }
-
-                    if (invalid == "both")
-                    {
-                        options.ConnectionString = "invalid";
-                    }
-                });
+                bus.Options.Configure(options => options.Client = client);
 
 #pragma warning disable RLY004 // Deliberately invalid consumer tests fail-fast adapter construction.
                 if (invalid == "consumer")

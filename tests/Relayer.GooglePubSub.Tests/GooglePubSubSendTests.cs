@@ -226,6 +226,32 @@ public class GooglePubSubSendTests
     }
 
     [Test]
+    public async Task Duplicate_subscription_declaration_identifies_the_transport_and_subscription()
+    {
+        await using var provider = Provider(new GatedPublisher(), transport => transport.Options.Configure(options =>
+        {
+            options.Subscriptions.Add(new()
+            {
+                Name = SourceSubscription,
+                Topic = Topic
+            });
+        }));
+
+        await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<InvalidOperationException>()
+            .WithMessage($"Pub/Sub transport 'test': duplicate subscription '{SourceSubscription}'.");
+    }
+
+    [Test]
+    public async Task Duplicate_topic_declaration_identifies_the_transport_and_topic()
+    {
+        await using var provider = Provider(new GatedPublisher(), transport =>
+            transport.Options.Configure(options => options.Topics.Add(TopicName.Parse(Topic))));
+
+        await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<InvalidOperationException>()
+            .WithMessage($"Pub/Sub transport 'test': duplicate topic '{Topic}'.");
+    }
+
+    [Test]
     [Arguments(false, true, true, false)]
     [Arguments(true, false, false, false)]
     [Arguments(true, true, false, false)]
