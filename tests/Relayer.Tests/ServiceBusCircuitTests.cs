@@ -232,6 +232,101 @@ public sealed class ServiceBusCircuitTests
     }
 
     [Test]
+    [Arguments("failure")]
+    [Arguments("retry")]
+    [Arguments("settlement")]
+    public async Task One_call_tests_recovery_and_stays_open_after_a_failed_test_until_receives_stop(string outcome)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = deadline.Token;
+        var clock = new ConsumerCircuitTests.Clock();
+        var client = new ServiceBusReceiveTests.NativeClient();
+        await using var provider = ServiceBusReceiveTests.Provider(client, consumer =>
+        {
+            consumer.Failures(FailureOptions.None);
+            consumer.Concurrency(4);
+            consumer.Options.ProcessorOptions.MaxConcurrentCalls = 4;
+            consumer.Options.CircuitBreaker = new()
+            {
+                MinimumThroughput = 1
+            };
+        }, time: clock);
+        var control = provider.GetRequiredService<ServiceBusReceiveTests.Control>();
+        control.Handle = (_, _, _) => ValueTask.FromException(new InvalidOperationException("offline"));
+        await ServiceBusReceiveTests.Start(provider, token);
+        var processor = client.Processors.Single();
+        await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("start");
+        await Assert.That(processor.MaxConcurrentCalls).IsEqualTo(4);
+        var callsAtStart = 0;
+        processor.StartWork = () =>
+        {
+            callsAtStart = processor.MaxConcurrentCalls;
+            return Task.CompletedTask;
+        };
+        await processor.Emit(ServiceBusReceiveTests.Args(new()));
+        await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("stop");
+        clock.Recovery.Fire();
+        await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("start");
+        await Assert.That(processor.MaxConcurrentCalls).IsEqualTo(1);
+
+        using var stopping = new ManualResetEventSlim();
+        processor.BeforeStop = () => stopping.Wait(token);
+        var receiver = new ServiceBusReceiveTests.NativeReceiver();
+
+        if (outcome == "retry")
+        {
+            control.Handle = (_, context, _) =>
+            {
+                context.Features.GetRequired<ISettlementFeature>().Retry(TimeSpan.Zero);
+                return ValueTask.CompletedTask;
+            };
+        }
+        else if (outcome == "settlement")
+        {
+            control.Handle = (_, _, _) => ValueTask.CompletedTask;
+            receiver.Failure = new InvalidOperationException("settlement unavailable");
+        }
+
+        var probe = processor.Emit(ServiceBusReceiveTests.Args(receiver));
+
+        try
+        {
+            // The handler and the settlement have finished, but the native receives are not cancelled yet.
+            await Assert.That(receiver.Operations.Single()).IsEqualTo(outcome == "settlement" ? "complete" : "abandon");
+            await Assert.That(probe.IsCompleted).IsFalse();
+        }
+        finally
+        {
+            stopping.Set();
+        }
+
+        if (outcome == "settlement")
+        {
+            await Assert.That(async () => await probe.WaitAsync(token)).Throws<InvalidOperationException>();
+        }
+        else
+        {
+            await probe.WaitAsync(token);
+        }
+
+        await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("stop");
+        clock.Recovery.Fire();
+        await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("start");
+        await Assert.That(callsAtStart).IsEqualTo(1);
+        control.Handle = (_, _, _) => ValueTask.CompletedTask;
+        await processor.Emit(ServiceBusReceiveTests.Args(new())).WaitAsync(token);
+
+        // The control task restores the limit after the callback returns, without a restart.
+        while (processor.MaxConcurrentCalls != 4)
+        {
+            await Task.Delay(1, token);
+        }
+
+        await Assert.That(processor.Lifecycle.Reader.TryRead(out _)).IsFalse();
+        await ServiceBusReceiveTests.Stop(provider, token);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Probe_must_complete_without_requesting_redelivery_to_restore_admission(bool retryProbe)

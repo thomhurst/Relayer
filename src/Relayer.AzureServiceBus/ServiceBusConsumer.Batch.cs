@@ -56,19 +56,6 @@ internal sealed partial class ServiceBusConsumer
         await batches.Completion.ConfigureAwait(false);
     }
 
-    // Receives one message while the circuit tests recovery, so that a failed test uses one delivery attempt of one message.
-    private void SetProbing(bool probing)
-    {
-        _probing = probing;
-        _batches!.SetProbing(probing);
-        var calls = probing ? 1 : checked(Declaration.BatchSize * Declaration.Concurrency);
-
-        if (_processor!.MaxConcurrentCalls != calls)
-        {
-            _processor.UpdateConcurrency(calls);
-        }
-    }
-
     // A message that returns while the processor still receives would come straight back and use another delivery attempt.
     // The circuit always stops the processor soon after it leaves the closed state with a message to return.
     private Task WaitForPauseAsync()
