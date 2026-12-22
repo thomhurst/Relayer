@@ -175,7 +175,7 @@ message at the head of a lane holds back the later messages in that lane.
 ## Atomic consumer inbox
 
 Register the scoped outbox above, deploy its schema, then register the SQL Server consumer boundary
-first in the single-message consume pipeline:
+first in the consume pipeline:
 
 ```csharp
 pipeline.SqlServer("orders-v1", connectionString, inbox: true);
@@ -218,7 +218,7 @@ rollback calls are rejected, while premature disposal rolls back and causes hand
 commands must use the borrowed connection, and must not issue SQL transaction-control commands or
 close its native connection. Nested boundaries and ambient transactions are unsupported. This integration
 supports ADO.NET/Dapper only. For EF Core, use the [EF Core consumer inbox](ef-core-inbox.md#sql-server). Saga
-persistence and batch consumers are not supported. There is no
+persistence is not supported. There is no
 provider retry strategy or automatic conflict replay: existing failure handling receives native failures.
 The connection string selects one fixed database per pipeline; outbox options select its deployed schema and prefix at composition.
 Changing schema or prefix requires rebuilding the pipeline; a mismatching scope fails before opening its transaction. Native AOT/trimming restrictions above apply to this boundary too.
@@ -226,6 +226,66 @@ Changing schema or prefix requires rebuilding the pipeline; a mismatching scope 
 Retain inbox keys for as long as messages can be redelivered. SQL Server maintenance can clean up inbox keys;
 deleting a key allows that identity to execute again. Outgoing messages still require the separately registered
 dispatcher and recovery described below.
+
+### Batch handlers
+
+The same boundary works on a consumer with a [batch handler](../guides/handlers.md#batch-handlers). One transaction then
+surrounds each handler call:
+
+```csharp
+kafka.Consume("orders", consumer =>
+{
+    consumer.Options.Group = "billing";
+    consumer.Batch(100, TimeSpan.Zero);
+    consumer.ConfigurePipeline(pipeline => pipeline.SqlServer("billing", connectionString, inbox: true));
+    consumer.Handler<CreateInvoices>();
+});
+
+public sealed class CreateInvoices(SqlServerOutbox outbox, ISender sender) : IBatchHandler<OrderPlaced>
+{
+    public async ValueTask<BatchResult> HandleAsync(Batch<OrderPlaced> batch, CancellationToken cancellationToken)
+    {
+        var transaction = outbox.CurrentTransaction!;
+        var invoices = batch.Items.Select(item => new { item.Message.OrderId });
+        await transaction.Connection!.ExecuteAsync(new CommandDefinition(
+            "INSERT INTO invoices (order_id) VALUES (@OrderId)", invoices, transaction,
+            cancellationToken: cancellationToken));
+
+        foreach (var item in batch)
+        {
+            await sender.SendAsync(new InvoiceCreated(item.Message.OrderId), cancellationToken: cancellationToken);
+        }
+
+        return BatchResult.Success;
+    }
+}
+```
+
+Dapper runs this insert once for each invoice. For large batches, use one set-based statement.
+
+- **Duplicates.** Relayer records all message IDs in one round trip. The handler gets only the messages that were not
+  handled before, so its batch can be smaller than the received one. A message that appears twice in a batch reaches the
+  handler once. If nothing is left, the handler does not run.
+- **Failures.** One transaction cannot keep the work of some messages and discard the rest. When you call `item.Fail`, or
+  request a retry or dead-letter for one message, the whole batch rolls back. A requested outcome still applies to its own
+  message. Every other message follows the [failure policy](../guides/failure-handling.md), including those that your
+  handler finished. Configure in-process retries, so that a batch gets another chance after one bad message. When the
+  retries are used up, the policy moves on all messages of the batch, for example to the dead-letter queue. Use smaller
+  batches, or a single-message handler, when single messages fail often.
+- **Unreadable messages.** A message that cannot be deserialized, or has no UUIDv7 ID, fails alone before the handler
+  runs. The rest of the batch continues.
+- **Overlapping batches.** If another instance is handling some of the same messages, the batch waits for that transaction.
+  Relayer records IDs in a fixed order, so that overlapping batches do not deadlock on them. Your own statements can still
+  deadlock. SQL Server then ends one transaction, and that batch follows the failure policy.
+- **Different messages.** Batches without a common message do not wait for each other in the inbox. Keep batches below
+  5,000 messages: from about that size, SQL Server can
+  [lock the whole table](https://learn.microsoft.com/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide#lock-escalation)
+  instead of single rows.
+- **Circuit breaker.** On a transport whose batch handlers support a [circuit breaker](../guides/failure-handling.md), it
+  counts every message that rolled back as a failure, so one bad message can count for its whole batch. If the circuit
+  opens, those messages return to the queue, stream or subscription without a dead-letter copy. Messages that were already handled still complete.
+  A Kafka circuit breaker holds the rolled-back messages instead, and tries them again after the break.
+- **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Commit-triggered unordered dispatch
 

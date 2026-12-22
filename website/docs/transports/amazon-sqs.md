@@ -122,7 +122,7 @@ Startup rejects combinations that batches do not support:
 
 - FIFO queues, which receive one message at a time so that SQS keeps the order of each message group
 - a size above 10, a wait other than `TimeSpan.Zero`, or a different `MaxNumberOfMessages` in `ConfigureReceive`
-- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
+- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers) and [SQL Server](../reference/sqlserver-store.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

@@ -81,7 +81,7 @@ internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string con
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask InvokeAsync(MessageContext context, ConsumeDelegate next)
     {
-        var id = inbox ? ParseMessageId(context.MessageId) : default;
+        var id = inbox ? InboxBatch.ParseMessageId(context.MessageId) : default;
         var cancellation = context.CancellationToken;
         var outbox = context.Services.GetRequiredService<PostgreSqlOutbox>();
         await using var transaction = (PostgreSqlOutboxTransaction)await outbox.BeginTransactionAsync(dataSource, isolationLevel, cancellation).ConfigureAwait(false);
@@ -191,16 +191,6 @@ internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string con
         }
 
         return current;
-    }
-
-    internal static Guid ParseMessageId(string messageId)
-    {
-        if (!Guid.TryParse(messageId, out var id) || id == Guid.Empty || id.Version != 7)
-        {
-            throw new MessageEnvelopeException("Inbox processing requires the original non-empty UUIDv7 message ID.");
-        }
-
-        return id;
     }
 
     private static void RequestCompletion(MessageContext context)

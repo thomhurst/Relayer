@@ -219,12 +219,10 @@ public sealed class CreateInvoices(PostgreSqlOutbox outbox, ISender sender) : IB
 - **Overlapping batches.** If another instance is handling some of the same messages, the batch waits for that transaction.
   Relayer records IDs in a fixed order, so overlapping batches do not deadlock on them. Your own statements can still
   deadlock. PostgreSQL then ends one transaction, and that batch follows the failure policy.
-- **Circuit breaker.** On [Service Bus](../guides/failure-handling.md#service-bus), [Amazon SQS](../guides/failure-handling.md#amazon-sqs),
-  [RabbitMQ](../guides/failure-handling.md#rabbitmq), [Google Pub/Sub](../guides/failure-handling.md#google-pubsub) and [NATS JetStream](../guides/failure-handling.md#nats-jetstream),
-  a circuit breaker counts every message that rolled back as a failure, so one bad message can count for its whole batch.
-  If the circuit opens, those messages return to the queue, subscription or stream without a dead-letter copy. Messages that were already handled still complete.
-  A [Kafka](../guides/failure-handling.md#consumer-circuit-breaking) circuit breaker counts in the same way, but holds those
-  messages and tries them again after the break.
+- **Circuit breaker.** On a transport whose batch handlers support a [circuit breaker](../guides/failure-handling.md), it
+  counts every message that rolled back as a failure, so one bad message can count for its whole batch. If the circuit
+  opens, those messages return to the queue, stream or subscription without a dead-letter copy. Messages that were already handled still complete.
+  A Kafka circuit breaker holds the rolled-back messages instead, and tries them again after the break.
 - **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Durability and recovery

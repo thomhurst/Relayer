@@ -269,7 +269,7 @@ A batch consumer can use a [circuit breaker](#consumer-failure-circuit), which c
 Startup rejects combinations that batches do not support:
 
 - a `PrefetchCount` that is too small, or a `ConsumerDispatchConcurrency` other than 1
-- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
+- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers) and [SQL Server](../reference/sqlserver-store.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer
