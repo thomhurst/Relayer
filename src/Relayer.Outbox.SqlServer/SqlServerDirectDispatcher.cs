@@ -229,7 +229,6 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         }
     }
 
-    // The base worker ignores the result; a stale claim is recovered after expiry either way.
     protected override async ValueTask<bool> RecordSendFailureAsync(OutboxDispatchBatch batch, int index, Exception error,
         CancellationToken cancellationToken, bool propagateDatabaseFailures, bool retryable = true)
     {
@@ -240,7 +239,8 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
 
         if (action == FailureAction.Retry)
         {
-            return await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+            await _store.RecordRetryAsync(claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false);
+            return false;
         }
 
         if (action == FailureAction.Discard)
@@ -255,7 +255,7 @@ internal sealed class SqlServerDirectDispatcher : OutboxDirectDispatchWorker<Out
         }
 
         await RecordFailureAsync(claim, OutboxErrorText.Describe(error), cancellationToken, permanent: action == FailureAction.DeadLetter).ConfigureAwait(false);
-        return true;
+        return false;
     }
 
     // An exhausted row moves to dead storage. Recovery records it once its transaction commits.

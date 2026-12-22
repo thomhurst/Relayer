@@ -692,7 +692,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
             }
         }
 
-        return true;
+        return false;
     }
 
     // Recovery owns a separate dispatcher instance, so these buffers never overlap the commit queue.

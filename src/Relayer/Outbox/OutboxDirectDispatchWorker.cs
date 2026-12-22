@@ -78,6 +78,7 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
 
     protected abstract ValueTask<long> CompleteAsync(int offset, int count, CancellationToken cancellationToken);
 
+    // Returns true only when the row was discarded, so nothing in the database keeps the error.
     protected abstract ValueTask<bool> RecordSendFailureAsync(TBatch batch, int index, Exception error,
         CancellationToken cancellationToken, bool propagateDatabaseFailures, bool retryable = true);
 
@@ -534,7 +535,11 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                                     continue;
                                 }
 
-                                await RecordSendFailureAsync(batch, i, singleError, cancellationToken, propagateDatabaseFailures).ConfigureAwait(false);
+                                // Only the batch error is logged so far. Other outcomes keep this error in the row, so an outage does not log every message.
+                                if (await RecordSendFailureAsync(batch, i, singleError, cancellationToken, propagateDatabaseFailures).ConfigureAwait(false))
+                                {
+                                    OutboxDirectDispatchLog.Discarded(_logger, _claims[i].MessageId, singleError);
+                                }
                             }
                             else
                             {
@@ -651,4 +656,7 @@ internal static partial class OutboxDirectDispatchLog
 
     [LoggerMessage(5, LogLevel.Warning, "Direct outbox claims expired before sending {Count} rows. Rows remain pending for recovery. Increase ClaimDuration if database latency exceeds the lease.")]
     internal static partial void ClaimExpired(ILogger logger, int count);
+
+    [LoggerMessage(6, LogLevel.Error, "Outbox message {MessageId} was discarded by the failure classifier. Its batch failed, and then its own send failed.")]
+    internal static partial void Discarded(ILogger logger, Guid messageId, Exception exception);
 }

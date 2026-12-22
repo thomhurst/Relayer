@@ -433,6 +433,10 @@ registered `IFailureClassifier` what to do:
 The delay starts at one second and doubles up to five minutes. Retried sends never use up `MaxDispatchAttempts`, also after a
 worker is replaced.
 
+When a batch of unordered messages fails, the worker logs the batch error and sends each message again on its own.
+If such a single send also fails and the classifier returns `Discard`, the worker logs that error with the message ID,
+because no row keeps it. For `Retry` and `DeadLetter` the row keeps the error, so an outage does not add a log entry per message.
+
 Register rules that tell permanent broker rejections from outages. For example, with Azure Service Bus:
 
 ```csharp

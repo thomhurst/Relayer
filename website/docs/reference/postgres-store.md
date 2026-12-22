@@ -140,6 +140,10 @@ in that scope. Local-handler failures retain the consume pipeline's classificati
 The ordered worker logs the error of every failed native send, whichever action the classifier returns.
 For a discarded message, that log entry is the only record of the failure.
 
+When a batch of unordered messages fails, the worker logs the batch error and sends each message again on its own.
+If such a single send also fails and the classifier returns `Discard`, the worker logs that error with the message ID,
+because no row keeps it. For `Retry` and `DeadLetter` the row keeps the error, so an outage does not add a log entry per message.
+
 If the classifier throws, cannot be created or returns an undefined `FailureAction`, the worker logs an
 error and `DefaultFailureClassifier` decides on the original send failure instead. The row still records
 the attempt, the send error and the next retry time, and messages already sent in the same ordered batch
