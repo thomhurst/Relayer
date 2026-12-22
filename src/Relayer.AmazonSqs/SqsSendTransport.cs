@@ -632,9 +632,11 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
         }
         catch
         {
+            var rollback = StopAsync(cancellationToken);
+
             try
             {
-                await StopAsync(cancellationToken).ConfigureAwait(false);
+                await rollback.ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -644,7 +646,8 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
             {
                 if (_logger is { } logger)
                 {
-                    StartupRollbackFailed(logger, error, Name);
+                    // Awaiting the task rethrows only the first consumer's error.
+                    StartupRollbackFailed(logger, rollback.Exception ?? error, Name);
                 }
             }
 
@@ -655,9 +658,9 @@ internal sealed partial class SqsSendTransport : ITransport, ITransportSendTraci
     [LoggerMessage(Level = LogLevel.Error, Message = "SQS transport {Transport} failed to stop consumers after a startup failure.")]
     private static partial void StartupRollbackFailed(ILogger logger, Exception exception, string transport);
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
     {
-        await Task.WhenAll(Consumers.Select(consumer => consumer.StopAsync(cancellationToken))).ConfigureAwait(false);
+        return Task.WhenAll(Consumers.Select(consumer => consumer.StopAsync(cancellationToken)));
     }
 
     public async ValueTask DisposeAsync()

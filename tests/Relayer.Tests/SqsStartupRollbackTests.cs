@@ -3,6 +3,7 @@ using Amazon.SQS;
 using Amazon.SQS.Model;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Relayer.AmazonSqs;
 using Relayer.Transports;
 
@@ -142,8 +143,9 @@ public sealed class SqsStartupRollbackTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var entered = new ManualResetEventSlim();
         var probe = new RollbackProbe(entered);
+        using var logs = new LogCapture();
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(logging => logging.AddProvider(logs));
         services.AddSingleton(probe);
         services.AddRelayer(relayer =>
         {
@@ -210,6 +212,7 @@ public sealed class SqsStartupRollbackTests
             await Assert.That(async () => await start.WaitAsync(deadline.Token))
                 .Throws<InvalidOperationException>().WithMessageContaining("MaxNumberOfMessages");
             await Assert.That(probe.Cancelled.Task.IsCompletedSuccessfully).IsTrue();
+            await Assert.That(logs.Take("StartupRollbackFailed")).IsEmpty();
         }
         finally
         {

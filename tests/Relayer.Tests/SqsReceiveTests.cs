@@ -239,20 +239,22 @@ public sealed class SqsReceiveTests
     }
 
     [Test]
-    public async Task Failed_startup_logs_a_consumer_that_cannot_stop_and_keeps_the_startup_error()
+    public async Task Failed_startup_logs_every_consumer_that_cannot_stop_and_keeps_the_startup_error()
     {
         using var client = new ReceiveClient();
         using var logs = new LogCapture();
         using var logging = LoggerFactory.Create(builder => builder.AddProvider(logs));
         var failure = new InvalidOperationException("clock failed");
+        var secondFailure = new InvalidOperationException("second clock failed");
         var startupFailure = new InvalidOperationException("receive configuration failed");
         var invalid = new ConsumerDefinition<AmazonSqsConsumerOptions>("invalid", new()
         {
             ConfigureReceive = _ => throw startupFailure
         }, [], 1, 1, default);
         var transport = new SqsSendTransport("sqs-main", client, false, new(), logging: logging);
-        // The first worker stops with an error at once, so stopping its consumer fails.
+        // The first two workers stop with an error at once, so stopping their consumers fails.
         transport.Consumers.Add(new(Declaration(), client, "url", static (_, _) => default, new FailingClock(failure)));
+        transport.Consumers.Add(new(Declaration(), client, "url", static (_, _) => default, new FailingClock(secondFailure)));
         transport.Consumers.Add(new(invalid, client, "url", static (_, _) => default));
 
         try
@@ -261,7 +263,8 @@ public sealed class SqsReceiveTests
             await Assert.That(error).IsSameReferenceAs(startupFailure);
             var entry = logs.Take("StartupRollbackFailed").Single();
             await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
-            await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+            var errors = await Assert.That(entry.Exception).IsTypeOf<AggregateException>();
+            await Assert.That(errors!.InnerExceptions).IsEquivalentTo(new Exception[] { failure, secondFailure });
             await Assert.That(entry.Message).Contains("sqs-main");
         }
         finally
