@@ -213,7 +213,7 @@ handlers run on the runtime's native batches (D99); native fetch batching is not
 standard queues, a batch handler receives the messages of one native receive (D113). On NATS
 JetStream, a batch handler receives the messages of one native fetch, with a native maximum wait (D116). The in-memory
 transport accumulates batches with the core receive executor, so batch handlers can be tested without a broker. RabbitMQ
-queue consumers use the same executor, because the client delivers single messages (D117). Other transports validate concurrency and batching against
+queue consumers (D117) and Google Pub/Sub consumers (D120) use the same executor, because their clients deliver single messages. Other transports validate concurrency and batching against
 their own native execution support. See [configuration](../website/docs/guides/configuration.md)
 for core declarations and [Kafka](../website/docs/transports/kafka.md) for adapter configuration.
 

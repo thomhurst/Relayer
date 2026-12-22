@@ -69,7 +69,7 @@ public sealed class NatsBatchHandlerTests
         await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).IsEquivalentTo(new[] { 5 });
         await fixture.WaitForAcknowledgedAsync(token);
         await host.StopAsync(token);
-        await Assert.That((await fixture.ConsumerAsync(token)).NumWaiting).IsEqualTo(0);
+        await fixture.WaitForNoPullsAsync(token);
     }
 
     [Test]
@@ -282,7 +282,7 @@ public sealed class NatsBatchHandlerTests
         }
 
         await host.StopAsync(token).WaitAsync(s_second * 15, token);
-        await Assert.That((await fixture.ConsumerAsync(token)).NumWaiting).IsEqualTo(0);
+        await fixture.WaitForNoPullsAsync(token);
     }
 
     [Test]
@@ -300,9 +300,8 @@ public sealed class NatsBatchHandlerTests
         await host.StopAsync(token);
 
         // A fetch that the stop interrupted would leave its messages to AckWait.
-        var info = await fixture.ConsumerAsync(token);
-        await Assert.That(info.NumAckPending).IsEqualTo(0);
-        await Assert.That(info.NumWaiting).IsEqualTo(0);
+        await Assert.That((await fixture.ConsumerAsync(token)).NumAckPending).IsEqualTo(0);
+        await fixture.WaitForNoPullsAsync(token);
     }
 
     [Test]
@@ -705,6 +704,19 @@ public sealed class NatsBatchHandlerTests
         internal async Task<ConsumerInfo> ConsumerAsync(CancellationToken token)
         {
             return (await _jetStream!.GetConsumerAsync(Stream, "worker", token)).Info;
+        }
+
+        // The server handles a closed connection after the client has stopped, so it can still count that client's pull for a moment.
+        // The limit is shorter than an idle pull's own expiry, so a pull that nothing cancelled fails the test.
+        internal async Task WaitForNoPullsAsync(CancellationToken token)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(s_second * 10);
+
+            while ((await ConsumerAsync(limit.Token)).NumWaiting != 0)
+            {
+                await Task.Delay(10, limit.Token);
+            }
         }
 
         internal async Task WaitForAcknowledgedAsync(CancellationToken token)

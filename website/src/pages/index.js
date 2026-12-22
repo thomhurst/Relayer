@@ -309,6 +309,7 @@ const status = [
   ['Amazon SQS batch handlers', 'Implemented; standard queues, up to 10 messages', true],
   ['NATS JetStream batch handlers', 'Implemented; native fetches with an optional maximum wait', true],
   ['RabbitMQ queue batch handlers', 'Implemented; per-message retries, dead-letter copies and acknowledgements', true],
+  ['Google Pub/Sub batch handlers', 'Implemented; per-message retries, dead-letter copies and acknowledgements', true],
   ['Kafka topic topology via native admin APIs', 'Implemented; validation and create-only provisioning', true],
   ['Kafka to database through the EF Core inbox/outbox', 'Implemented; crash-tested replay', true],
   ['Kafka-to-Kafka exactly-once via native transactions', 'Implemented; handler sends and dead-letter copies commit with offsets', true],

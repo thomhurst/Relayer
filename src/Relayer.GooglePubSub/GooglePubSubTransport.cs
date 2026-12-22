@@ -5,6 +5,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 using Google.Cloud.PubSub.V1;
 using Google.Protobuf;
+using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.GooglePubSub;
@@ -32,7 +33,7 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
 
     internal IEnumerable<string> DeclaredSubscriptions => _subscriptions.Keys;
 
-    internal GooglePubSubTransport(string name, GooglePubSubTransportOptions options, TransportDefinition definition, MessageTracing tracing)
+    internal GooglePubSubTransport(string name, GooglePubSubTransportOptions options, TransportDefinition definition, HandlerRegistry handlers, MessageTracing tracing)
     {
         Name = name;
         _tracing = tracing;
@@ -115,12 +116,11 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             consumer.Options.CircuitBreaker?.Validate();
             var subscription = GetSubscription(consumer.Source);
 
-            if (consumer.BatchSize != 1)
+            if (consumer.SelectBatchHandler(handlers, "Pub/Sub", "Batch(maxSize, maxWait)", "a separate subscription") is not null)
             {
-                throw new NotSupportedException($"Pub/Sub consumer '{consumer.Source}': native streaming callbacks deliver individual messages. Use single-message handlers.");
+                ValidateBatch(consumer);
             }
-
-            if (consumer.Concurrency < 1 || consumer.Options.Settings.FlowControlSettings?.MaxOutstandingElementCount != consumer.Concurrency)
+            else if (consumer.Concurrency < 1 || consumer.Options.Settings.FlowControlSettings?.MaxOutstandingElementCount != consumer.Concurrency)
             {
                 throw new InvalidOperationException($"Pub/Sub consumer '{consumer.Source}': set native Settings.FlowControlSettings.MaxOutstandingElementCount equal to Concurrency({consumer.Concurrency}). Native flow control owns the concurrency bound.");
             }
@@ -150,6 +150,27 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
             {
                 throw new InvalidOperationException($"Pub/Sub consumer '{consumer.Source}': set PublisherSettings.EnableMessageOrdering = true so dead-letter copies can preserve incoming ordering keys.");
             }
+        }
+    }
+
+    private static void ValidateBatch(ConsumerDefinition<GooglePubSubConsumerOptions> consumer)
+    {
+        if (consumer.Options.CircuitBreaker is not null)
+        {
+            throw new NotSupportedException($"Pub/Sub consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
+        }
+
+        var required = (long)consumer.BatchSize * consumer.Concurrency;
+
+        // Pooled state for every message is allocated at startup.
+        if (required > int.MaxValue)
+        {
+            throw new InvalidOperationException($"Pub/Sub consumer '{consumer.Source}': lower the batch size or Concurrency until their product is at most {int.MaxValue}.");
+        }
+
+        if (consumer.Options.Settings.FlowControlSettings?.MaxOutstandingElementCount != required)
+        {
+            throw new InvalidOperationException($"Pub/Sub consumer '{consumer.Source}': set native Settings.FlowControlSettings.MaxOutstandingElementCount to {required}, the batch size {consumer.BatchSize} times Concurrency({consumer.Concurrency}). The native client holds no more messages than that, so a smaller value could never fill the batches.");
         }
     }
 
