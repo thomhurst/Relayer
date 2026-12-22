@@ -16,6 +16,36 @@ namespace Relayer.Tests;
 public class RabbitMqTopologyTests
 {
     [Test]
+    public async Task Startup_rejects_default_exchange_aliases()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        await using var broker = await Broker.StartAsync(token);
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddScoped<IOutboxEnlistment>(_ => new FanOutSenderTests.RecordingOutbox { IsActive = true });
+        builder.Services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.RabbitMQ("rabbit", rabbit =>
+            {
+                rabbit.TopologyMode = TopologyMode.Provision;
+                rabbit.Options.Configure(options =>
+                {
+                    options.ConnectionFactory = broker.Factory();
+                    options.Queues.Add(new("orders"));
+                });
+                rabbit.Send<OrderPlaced>("orders");
+                rabbit.Send<OrderPlaced>(":orders");
+            });
+        });
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+
+        await Assert.That(async () => await host.StartAsync(token)).Throws<OptionsValidationException>()
+            .WithMessageContaining("':orders' is declared more than once");
+    }
+
+    [Test]
     public async Task Hosted_provision_preserves_native_routing_dlx_credentials_and_connection_ownership()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
