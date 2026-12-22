@@ -1,5 +1,7 @@
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Relayer.Tests;
 using Relayer.Transports;
 using Transport = Relayer.TestFixtures.OutboxDirectDispatchContractTests.RecordingTransport;
 
@@ -36,6 +38,38 @@ public class DispatchClockTests(SqlServerFixture database)
 
         await Assert.That(transport.Received.Count).IsEqualTo(2);
         await Assert.That(await CountAsync(data, "1 = 1")).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Claims_that_expire_before_the_send_are_logged_and_stay_pending()
+    {
+        var data = new StoreData(database);
+        await data.Create();
+        var now = await DatabaseTimeAsync();
+        var first = await InsertAsync(data, now, now.AddMinutes(-1));
+        var second = await InsertAsync(data, now, now.AddMinutes(-1));
+        var transport = new Transport();
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        var claimDuration = TimeSpan.FromMinutes(1);
+        // Each read moves the clock by a whole claim, which models a slow claim response without sleeping.
+        using var worker = new SqlServerDirectDispatcher(ConnectionString, data.Options,
+            new()
+            {
+                ClaimDuration = claimDuration
+            },
+            [transport], loggers.CreateLogger<SqlServerDirectDispatcher>(),
+            timeProvider: new Clock(now) { AdvanceOnRead = claimDuration });
+
+        await DispatchAsync(worker, first, second);
+
+        await Assert.That(transport.Calls.Count).IsEqualTo(0);
+        await Assert.That(await CountAsync(data, "status = 'pending' AND attempts = 0 AND last_error IS NULL AND claim_token IS NOT NULL"))
+            .IsEqualTo(2L);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var entry = await logs.NextAsync("ClaimExpired", timeout.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Warning);
+        await Assert.That(entry.Message).StartsWith("Direct outbox claims expired before sending 2 rows.");
     }
 
     [Test]
@@ -137,6 +171,20 @@ public class DispatchClockTests(SqlServerFixture database)
 
     private sealed class Clock(DateTimeOffset now) : TimeProvider
     {
+        private long _timestamp;
+
+        internal TimeSpan AdvanceOnRead
+        {
+            get; init;
+        }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp()
+        {
+            return Interlocked.Add(ref _timestamp, AdvanceOnRead.Ticks);
+        }
+
         public override DateTimeOffset GetUtcNow()
         {
             return now;
