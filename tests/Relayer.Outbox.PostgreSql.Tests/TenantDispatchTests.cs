@@ -4,11 +4,13 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
 using Relayer.Outbox.EntityFrameworkCore;
+using Relayer.Tests;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -174,14 +176,59 @@ public class TenantDispatchTests
         var healthy = fixture.Entries[0];
         fixture.Catalog.Entries = [new("offline", unavailable, new()), new("invalid", pooled, new()), healthy];
         var transport = new Transport();
-        using var worker = Worker(fixture.Catalog, transport, connections: 1);
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = Worker(fixture.Catalog, transport, connections: 1, loggers);
         await Insert(healthy, 1, null);
         await worker.PassAsync(default);
         await Assert.That(transport.Sent.Count).IsEqualTo(1);
+
+        var failures = logs.Take("Failed");
+        var invalid = await Assert.That(failures.Where(entry => entry.Message.Contains(" for invalid;"))).HasSingleItem();
+        await Assert.That(invalid!.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(invalid.Exception).IsTypeOf<InvalidOperationException>();
+
+        // Each operation of the turn that needs the unreachable server reports its own failure.
+        var offline = failures.Where(entry => entry.Message.Contains(" for offline;")).ToArray();
+        await Assert.That(offline).IsNotEmpty();
+        await Assert.That(offline.All(entry => entry is { Level: LogLevel.Error, Exception: NpgsqlException })).IsTrue();
+        await Assert.That(failures.Count).IsEqualTo(offline.Length + 1);
         fixture.Catalog.Entries = [healthy];
         await worker.PassAsync(default);
         await fixture.WaitForNoConnections();
         await worker.ReleaseAllAsync();
+    }
+
+    [Test]
+    public async Task Hosted_worker_logs_a_catalog_error_and_sends_after_the_catalog_recovers()
+    {
+        await using var fixture = new Stores();
+        await fixture.Start(1);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new Transport((_, _) =>
+        {
+            sent.TrySetResult();
+            return ValueTask.CompletedTask;
+        });
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = Worker(fixture.Catalog, transport, logs: loggers);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await worker.StartAsync(timeout.Token);
+
+        var error = new IOException("The tenant list is unavailable.");
+        fixture.Catalog.Error = error;
+        var entry = await logs.NextAsync("Failed", timeout.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Message).Contains(" for catalog;");
+        await Assert.That(entry.Exception).IsSameReferenceAs(error);
+
+        // Every pass fails until the catalog recovers, so only a later pass can send this message.
+        await Insert(fixture.Entries[0], 1, null);
+        await Assert.That(sent.Task.IsCompleted).IsFalse();
+        fixture.Catalog.Error = null;
+        await sent.Task.WaitAsync(timeout.Token);
+        await worker.StopAsync(timeout.Token);
     }
 
     [Test]
@@ -839,7 +886,7 @@ public class TenantDispatchTests
         }
     }
 
-    private static PostgreSqlTenantDispatcher Worker(Catalog catalog, Transport transport, int connections = 2)
+    private static PostgreSqlTenantDispatcher Worker(Catalog catalog, Transport transport, int connections = 2, ILoggerFactory? logs = null)
     {
         return new(catalog, new()
         {
@@ -847,7 +894,7 @@ public class TenantDispatchTests
             RecoveryDelay = TimeSpan.Zero,
             InboxRetention = TimeSpan.FromHours(1),
             PollInterval = TimeSpan.FromMilliseconds(10)
-        }, [transport], NullLoggerFactory.Instance);
+        }, [transport], logs ?? NullLoggerFactory.Instance);
     }
 
     private static Guid Id(int n)
@@ -893,9 +940,14 @@ public class TenantDispatchTests
             get; set;
         } = [];
 
+        internal Exception? Error
+        {
+            get; set;
+        }
+
         public IReadOnlyList<PostgreSqlTenantStore> GetTenants()
         {
-            return Entries;
+            return Error is { } error ? throw error : Entries;
         }
     }
 
