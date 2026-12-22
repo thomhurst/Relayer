@@ -551,12 +551,16 @@ public sealed partial class ConsumePipeline
                 {
                     try
                     {
-                        if (_startedAt != 0)
+                        // A delivery that the circuit rejects was not processed.
+                        if (_admitted || _owner._failures is null || _owner.Circuit is null)
                         {
-                            _owner.Telemetry!.RecordDuration(Stopwatch.GetElapsedTime(_startedAt), _failure is not null);
-                        }
+                            if (_startedAt != 0)
+                            {
+                                _owner.Telemetry!.RecordDuration(Stopwatch.GetElapsedTime(_startedAt), _failure is not null);
+                            }
 
-                        _owner.Telemetry?.RecordCriticalTime(_context);
+                            _owner.Telemetry?.RecordCriticalTime(_context);
+                        }
                     }
                     finally
                     {

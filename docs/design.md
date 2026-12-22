@@ -625,7 +625,7 @@ Instruments from the semantic conventions, with the conventions' recommended his
 | Instrument | Type | Unit | Measures |
 |---|---|---|---|
 | `messaging.client.operation.duration` | Histogram | `s` | Each native send, create and settle operation, through native completion. A logical batch span can cover several native sends. |
-| `messaging.process.duration` | Histogram | `s` | Each process operation, including settlement. |
+| `messaging.process.duration` | Histogram | `s` | Each process operation, including settlement. A delivery that an open circuit rejects is not processed and records nothing. |
 | `messaging.client.sent.messages` | Counter | `{message}` | Messages that Relayer attempted to send to the broker. An outbox enqueue is not counted; its dispatch is. |
 | `messaging.client.consumed.messages` | Counter | `{message}` | Messages delivered to the pipeline, counted once per delivery. |
 
@@ -633,7 +633,7 @@ These instruments carry `messaging.system` and `messaging.operation.name`, plus 
 
 Relayer-specific instruments, for which the conventions define nothing:
 
-- `relayer.critical_time` (histogram, `s`): processing end minus `ce_time`.
+- `relayer.critical_time` (histogram, `s`): processing end minus `ce_time`. A delivery that an open circuit rejects records nothing.
 - `relayer.retries` (counter, `{retry}`)
 - `relayer.dead_lettered` (counter, `{message}`)
 - `relayer.outbox.pending` (up-down counter, `{message}`): instance-observed durable row-count deltas, aggregated across stores and transports without endpoint dimensions. Commit adds rows; successful fenced deletion subtracts rows, including an unordered poison move to dead storage. A row parked on an ordered lane is not subtracted. PostgreSQL, SQL Server and MySQL redrive adds restored unordered rows back, and purge subtracts deleted parked rows. `RelayerHarness` observes the same deltas, plus rows that park or are redriven from a park, to count committed rows as outstanding work. This is not a database snapshot and can be negative when recovering another instance's rows.
