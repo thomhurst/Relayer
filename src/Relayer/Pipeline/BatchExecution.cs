@@ -79,6 +79,8 @@ internal sealed class BatchExecution
         cancellationToken.ThrowIfCancellationRequested();
         var state = Rent();
         var begun = 0;
+        var telemetry = owner.Telemetry;
+        var startedAt = 0L;
         Activity? activity = null;
         var unrecovered = false;
         var pendingFailure = false;
@@ -104,7 +106,9 @@ internal sealed class BatchExecution
 
             if (admitted)
             {
+                startedAt = telemetry is { DurationEnabled: true } ? Stopwatch.GetTimestamp() : 0;
                 activity = StartActivity(contexts, state);
+                telemetry?.RecordConsumed(contexts.Length);
             }
             else
             {
@@ -188,6 +192,11 @@ internal sealed class BatchExecution
                     if (sender is not null)
                     {
                         sender.AttemptBuffer = buffer;
+                    }
+
+                    if (retry != 0)
+                    {
+                        telemetry?.RecordRetry(count);
                     }
 
                     await _dispatch.InvokeAsync(state.Active.AsMemory(0, count), state.Errors.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
@@ -405,20 +414,33 @@ internal sealed class BatchExecution
         }
         finally
         {
+            var batchFailed = unrecovered || pendingFailure;
+
             try
             {
-                if (outcomesPending)
+                try
                 {
-                    // The batch did not reach a decision, so the broker redelivers every message.
-                    RecordCircuitOutcomes(owner, circuit!, probe, contexts, contexts.Length);
-                }
+                    if (outcomesPending)
+                    {
+                        // The batch did not reach a decision, so the broker redelivers every message.
+                        RecordCircuitOutcomes(owner, circuit!, probe, contexts, contexts.Length);
+                    }
 
-                if (unrecovered || pendingFailure)
+                    // Recorded before the span ends, so that exemplars can refer to it.
+                    if (startedAt != 0)
+                    {
+                        telemetry!.RecordDuration(Stopwatch.GetElapsedTime(startedAt), batchFailed);
+                    }
+                }
+                finally
                 {
-                    MessageOperationTracing.Fail(activity, "_OTHER");
-                }
+                    if (batchFailed)
+                    {
+                        MessageOperationTracing.Fail(activity, "_OTHER");
+                    }
 
-                activity?.Dispose();
+                    activity?.Dispose();
+                }
             }
             finally
             {

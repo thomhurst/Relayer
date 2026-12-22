@@ -59,6 +59,19 @@ NativeHeaderWriter.SetHeader(nativeMessage, names.CorrelationId, correlationId);
 
 Scope identities are captured in a read-only snapshot only when a generated failure log is emitted. Successful deliveries do not format identities or read optional correlation headers merely because Error logging is enabled. Typed deliveries reuse the precomputed wire type string; native malformed fields remain available without envelope parsing. A provider can retain the scope snapshot for asynchronous export after the context is cleared or reused. Snapshot, scope-push and enumeration allocations occur only on the failure path. Exceptions from logging providers are contained so they cannot replace the delivery error or bypass durable failure handling.
 
+## Batch metrics
+
+A consumer with a [batch handler](handlers.md#batch-handlers) records the same instruments, with the same tags, as a single-message consumer. The counters still count messages, so throughput and retry charts keep their meaning when you move a consumer to batches. The duration describes a whole batch.
+
+| Metric | Recorded | Value |
+|---|---|---|
+| `messaging.client.consumed.messages` | Once per batch, when processing starts | The number of messages in the batch |
+| `messaging.process.duration` | Once per batch, when its `process` span ends | Seconds for the whole batch, including retries and settlement. It has `error.type` when a message stays failed or the batch fails |
+| `relayer.retries` | Once per immediate retry | The number of messages that are retried |
+| `relayer.dead_lettered` | Once per dead-lettered message | 1 |
+
+Batch consumers do not record `relayer.critical_time`, because it needs a header read for every message. A batch that an open circuit breaker returns without processing has no `process` span and adds nothing to these metrics.
+
 ## Signal ownership
 
 Count each operation once. For example, one handler delivery can involve two attempts, three outgoing records in one request and one acknowledgement. The delivery counter increases by one, retries by one, sent messages by three and the send histogram gets one observation. A client retry inside that request adds no Relayer send. A broker redelivery starts another delivery.
@@ -83,7 +96,7 @@ Relayer owns these boundaries across adapters where implemented. Use the `Relaye
 | `create`, `send` | Preserve one creation context per message. Outbox enqueue creates it. Dispatch links to it. A logical batch send can link multiple contexts and span several calls. |
 | `messaging.client.sent.messages` | Count messages attempted at native send, including failed calls. Enqueueing an outbox row contributes zero. |
 | `messaging.client.operation.duration` | Seconds per timed native operation through success or failure, including SDK retries. Count separate calls after splitting. |
-| `process`, `messaging.client.consumed.messages`, `messaging.process.duration` | Single-message pipeline counts one delivery and measures seconds through immediate retries and inline settlement. Batch processing uses one linked span. Batch consumers do not record the per-message metrics, but they count dead-lettered messages. |
+| `process`, `messaging.client.consumed.messages`, `messaging.process.duration` | Single-message pipeline counts one delivery and measures seconds through immediate retries and inline settlement. Batch processing uses one linked span and records the [batch metrics](#batch-metrics). |
 | `settle` | One span per instrumented disposition or shared commit. Skip automatic settlement after manual success. Keep amortized work outside individual process durations. A span alone does not imply a duration metric. |
 | `relayer.*` | Application retries, durable dead-letter outcomes, critical time, inbox, circuit and outbox state belong to the component performing the work. SDK retries and queue depth cannot measure these. |
 
@@ -275,7 +288,7 @@ With no listener, the integration does not read tracing headers, partition IDs o
 
 For single-message consumers, `ReceivePipeline.ProcessBatchAsync` invokes each delivery separately and creates one process span per delivery. A consumer composed with `BuildBatch` instead creates one process span per batch, using the same `.Tracing(tracing, endpoint)` configuration. The batch span has one creation link per message, `messaging.batch.message_count`, and only ambient parenting, even for a one-message batch. It omits per-message and partition attributes. Immediate retries stay inside that span, and a fully recovered batch clears earlier error status. A cancellation while failed items remain retains failure status.
 
-`BuildBatch` also supports `.Settle(callback)`: after all durable batch work and scope disposal succeed, it invokes the callback for each context inside the batch process span. Failure dispositions are already applied to native features. Use the same native wrappers and honor `SettledByHandler`; successful manual settlement takes precedence over an earlier failure disposition in the returned decisions. A settlement error propagates without retrying batch handling. `.Telemetry(process)` on a batch consumer counts dead-lettered messages in `relayer.dead_lettered`: a copy after its send succeeds, and a native dead-letter after its settlement callback succeeds. It does not record the per-message process metrics; record batch metrics around the call. The existing `BuildBatch(..., activitySource)` entry point remains available for custom source composition; do not combine it with `.Tracing`, which supplies the shared source and complete endpoint metadata.
+`BuildBatch` also supports `.Settle(callback)`: after all durable batch work and scope disposal succeed, it invokes the callback for each context inside the batch process span. Failure dispositions are already applied to native features. Use the same native wrappers and honor `SettledByHandler`; successful manual settlement takes precedence over an earlier failure disposition in the returned decisions. A settlement error propagates without retrying batch handling. `.Telemetry(process)` on a batch consumer records the [batch metrics](#batch-metrics). The existing `BuildBatch(..., activitySource)` entry point remains available for custom source composition; do not combine it with `.Tracing`, which supplies the shared source and complete endpoint metadata.
 
 Hosted in-memory consumers configure delivery tracing automatically. Their native `Complete`, `Redeliver` and `DeadLetter` methods emit settlement spans, including manual calls. Core completion runs after durable processing and scope disposal, and skips a successfully settled delivery. For standalone `InMemoryTransport` instances, pass `tracing:` to the constructor and configure `.Tracing` on the composed consumer. In-memory native methods already trace settlement; do not additionally wrap them with `WrapSettlement`.
 

@@ -1112,6 +1112,11 @@ public class TelemetryTests
             _listener.Start();
         }
 
+        internal double Total(string name)
+        {
+            return Values.Where(value => value.Name == name).Sum(static value => value.Number);
+        }
+
         private void Add(Instrument instrument, double value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
         {
             Values.Enqueue(new(instrument.Name, value, tags.ToArray().ToDictionary()));

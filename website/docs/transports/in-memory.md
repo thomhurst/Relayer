@@ -119,4 +119,4 @@ Messages in a batch count towards `Capacity` until they settle. Startup fails in
 
 Stopping keeps a partial batch for the next start. If the handler call cannot finish, for example because a settlement fails, items that already settled stay settled and the others are retained.
 
-Batch consumers emit one process span per batch and count dead letters in `relayer.dead_lettered`. They do not record the single-message process metrics.
+Each batch has one `process` span. The [batch metrics](../guides/telemetry.md#batch-metrics) count its messages and record one processing duration.

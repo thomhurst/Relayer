@@ -127,7 +127,7 @@ Startup rejects combinations that batches do not support:
 - raw message mappings
 - other handlers on the same consumer
 
-Each batch has one `process` span, which contains one `delete` span with `messaging.batch.message_count`. Dead-lettered messages are counted; the per-message process metrics are not recorded.
+Each batch has one `process` span, which contains one `delete` span with `messaging.batch.message_count`. The [batch metrics](../guides/telemetry.md#batch-metrics) count its messages and record one processing duration.
 
 ### Consumer failure circuit
 

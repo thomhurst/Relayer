@@ -124,6 +124,20 @@ foreach ($mode in @($false, $true)) {
     Assert-Equal @(Get-CheckDenial @(Select-CurrentCheck @($green + $receiptFailure + $originalRetry)) -ForAutoMerge:$mode).Count 0 "A successful PR-associated retry replaces the failed execution (auto=$mode)"
 }
 
+# GitHub reports UNKNOWN until it has calculated mergeability (#2322).
+foreach ($case in @(
+    @{ States = @('UNKNOWN', 'UNKNOWN', 'MERGEABLE'); Result = 'MERGEABLE'; Reads = 3 },
+    @{ States = @('UNKNOWN') * 5; Result = 'UNKNOWN'; Reads = 4 },
+    @{ States = @('CONFLICTING', 'MERGEABLE'); Result = 'CONFLICTING'; Reads = 1 }
+)) {
+    $script:reads = 0
+    $settled = Get-SettledPullRequest -Attempts 4 -DelaySeconds 0 -Fetch {
+        [pscustomobject]@{ mergeable = $case.States[$script:reads++] }
+    }
+    Assert-Equal $settled.mergeable $case.Result "Mergeability settles from $($case.States -join ', ')"
+    Assert-Equal $script:reads $case.Reads "Reads for $($case.States -join ', ')"
+}
+
 # Workflow contracts the auto-merge gate relies on.
 $ci = Get-Content -Raw (Join-Path $workflows 'ci.yml')
 Assert-Equal ([regex]::Match($ci, '(?m)^name:\s*(.+)$').Groups[1].Value.Trim()) 'CI' 'ci.yml is the awaited CI workflow'

@@ -48,7 +48,10 @@ public sealed class SqsBatchHandlerFlociTests
         await Assert.That(batches.Length).IsEqualTo(2);
         await Assert.That((await test.ReceiveAsync(test.Dead)).Select(message => message.MessageAttributes["ce_id"].StringValue))
             .IsEquivalentTo(["event-5", "event-6", "event-8"]);
-        await Assert.That(metrics.Values.Where(value => value.Name == "relayer.dead_lettered").Sum(value => value.Number)).IsEqualTo(3);
+        await Assert.That(metrics.Total("relayer.dead_lettered")).IsEqualTo(3);
+        await Assert.That(metrics.Total("messaging.client.consumed.messages")).IsEqualTo(10);
+        await Assert.That(metrics.Total("relayer.retries")).IsEqualTo(2);
+        await Assert.That(metrics.Values.Count(static value => value.Name == "messaging.process.duration")).IsEqualTo(1);
         await Assert.That(test.Client.DeleteRequests).IsEqualTo(1);
         var process = spans.Single(span => span.DisplayName == "process " + test.Source);
         var delete = spans.Single(span => span.DisplayName == "delete " + test.Source);

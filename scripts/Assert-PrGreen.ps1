@@ -4,7 +4,7 @@
 #
 # Exits 0 ONLY when PR #<N> is provably safe to merge:
 #   - state OPEN and not a draft
-#   - mergeable == MERGEABLE
+#   - mergeable == MERGEABLE (read again for up to 30 seconds while GitHub reports UNKNOWN)
 #   - mergeStateStatus == CLEAN, or UNSTABLE explained by advisory Performance checks
 #   - every non-advisory current status check is terminal AND passing (CheckRun: status=COMPLETED and
 #     conclusion in SUCCESS/SKIPPED/NEUTRAL; StatusContext: state=SUCCESS).
@@ -68,13 +68,15 @@ catch { Deny $_.Exception.Message }
 if ($null -ne $pinnedExit) { exit $pinnedExit }
 
 # Re-fetch fresh — survey output goes stale within seconds.
-$raw = gh pr view $Pr @repoArgs --json number,state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,latestReviews,commits 2>$null
-if ($LASTEXITCODE -ne 0) { Deny "gh pr view failed (exit $LASTEXITCODE)" }
 try {
-    $view = $raw | ConvertFrom-Json
+    $view = Get-SettledPullRequest -Fetch {
+        $raw = gh pr view $Pr @repoArgs --json number,state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,latestReviews,commits 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "gh pr view failed (exit $LASTEXITCODE)" }
+        $raw | ConvertFrom-Json
+    }
 }
 catch {
-    Deny "could not parse PR state: $($_.Exception.Message)"
+    Deny "could not read PR state: $($_.Exception.Message)"
 }
 
 if ($view.state -ne 'OPEN') { Deny "state=$($view.state) (need OPEN)" }

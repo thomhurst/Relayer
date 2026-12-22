@@ -10,6 +10,23 @@ $AutoMergeAwaitedWorkflows = @('CI')
 $PassingConclusions = @('SUCCESS', 'SKIPPED', 'NEUTRAL')
 $PendingStates = @('EXPECTED', 'REQUESTED', 'WAITING', 'QUEUED', 'PENDING', 'IN_PROGRESS')
 
+# GitHub calculates mergeability in the background and reports UNKNOWN until it finishes, for
+# example right after `gh pr ready`. Reads again while it does, for at most 30 seconds, and
+# returns the last view, so the caller still denies a value that stays UNKNOWN.
+function Get-SettledPullRequest {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Fetch,
+        [int]$Attempts = 7,
+        [int]$DelaySeconds = 5
+    )
+
+    for ($attempt = 1; ; $attempt++) {
+        $view = & $Fetch
+        if ($view.mergeable -cne 'UNKNOWN' -or $attempt -ge $Attempts) { return $view }
+        Start-Sleep -Seconds $DelaySeconds
+    }
+}
+
 function Test-IsCheckRun($Check) {
     ([string]$Check.__typename -eq 'CheckRun') -or ($null -ne $Check.status)
 }

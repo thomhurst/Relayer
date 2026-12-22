@@ -206,7 +206,7 @@ public class BatchPipelineTests
 
             if (native.Message.Id == "0")
             {
-                countedBeforeSettlement = metrics.Values.Count;
+                countedBeforeSettlement = metrics.Values.Count(static value => value.Name is "relayer.dead_lettered" or "messaging.process.duration");
             }
 
             if (failSettlement && native.Message.Id == "2")
@@ -234,14 +234,14 @@ public class BatchPipelineTests
         }
 
         await Assert.That(countedBeforeSettlement).IsEqualTo(0);
-        await Assert.That(metrics.Values.All(static value => value.Name == "relayer.dead_lettered")).IsTrue();
-        await Assert.That(metrics.Values.Sum(static value => value.Number)).IsEqualTo(failSettlement ? 1 : 2);
+        await Assert.That(metrics.Total("relayer.dead_lettered")).IsEqualTo(failSettlement ? 1 : 2);
+        await Assert.That(metrics.Values.Count(static value => value.Name == "messaging.process.duration")).IsEqualTo(1);
     }
 
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task Dead_letter_copies_are_counted_once_without_the_per_message_metrics(bool settle)
+    public async Task Dead_letter_copies_are_counted_once(bool settle)
     {
         await using var provider = Provider();
         provider.GetRequiredService<Transport>().NativeDeadLetter = false;
@@ -264,9 +264,104 @@ public class BatchPipelineTests
         await receive.ProcessBatchAsync(Input(3), new Disposition[3]);
 
         await Assert.That(provider.GetRequiredService<Transport>().Sends).IsEqualTo(1);
-        await Assert.That(metrics.Values.Count).IsEqualTo(1);
-        await Assert.That(metrics.Values.Single().Name).IsEqualTo("relayer.dead_lettered");
-        await Assert.That(metrics.Values.Single().Number).IsEqualTo(1);
+        await Assert.That(metrics.Values.Count(static value => value.Name == "relayer.dead_lettered")).IsEqualTo(1);
+        await Assert.That(metrics.Total("relayer.dead_lettered")).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments("success", 0, false)]
+    [Arguments("recovers", 2, false)]
+    [Arguments("stays failed", 2, true)]
+    [Arguments("unreadable", 0, true)]
+    [Arguments("cancelled", 0, false)]
+    [Arguments("settlement fails", 0, true)]
+    public async Task Batch_metrics_are_recorded_once_per_batch_or_retry(string outcome, int retried, bool failed)
+    {
+        await using var provider = Provider();
+        using var cancellation = new CancellationTokenSource();
+        var attempts = 0;
+        provider.GetRequiredService<Control>().Invoke = (batch, token) =>
+        {
+            attempts++;
+
+            if (outcome == "cancelled")
+            {
+                cancellation.Cancel();
+                return ValueTask.FromCanceled<BatchResult>(token);
+            }
+
+            if (outcome == "stays failed" || (outcome == "recovers" && attempts == 1))
+            {
+                // The first attempt holds three messages and its retry the two that failed.
+                batch.Items[^1].Fail(new InvalidOperationException("failed"));
+                batch.Items[^2].Fail(new InvalidOperationException("failed"));
+            }
+
+            return new(BatchResult.Success);
+        };
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        var receive = CountedPipeline(provider, instrumentation, new()
+        {
+            RetryDelays = [TimeSpan.Zero]
+        }, builder => builder.Settle(_ => outcome == "settlement fails" ? ValueTask.FromException(new ApplicationException("settlement")) : default));
+        var input = Input(3);
+
+        if (outcome == "unreadable")
+        {
+            input[1] = input[1] with
+            {
+                Value = 0
+            };
+        }
+
+        async Task Process()
+        {
+            await receive.ProcessBatchAsync(input, new Disposition[3], cancellation.Token);
+        }
+
+        switch (outcome)
+        {
+            case "cancelled":
+                await Assert.That(Process).Throws<OperationCanceledException>();
+                break;
+            case "settlement fails":
+                await Assert.That(Process).Throws<ApplicationException>();
+                break;
+            default:
+                await Process();
+                break;
+        }
+
+        // The dimensions of a single-message consumer that has the same endpoint options.
+        var tags = new Dictionary<string, object?>
+        {
+            ["messaging.system"] = "test",
+            ["messaging.operation.name"] = "process",
+            ["messaging.destination.name"] = "source",
+            ["messaging.consumer.group.name"] = "consumer"
+        };
+        var consumed = metrics.Values.Single(static value => value.Name == "messaging.client.consumed.messages");
+        await Assert.That(consumed.Number).IsEqualTo(3);
+        await Assert.That(consumed.Tags).IsEquivalentTo(tags);
+        var retries = metrics.Values.Where(static value => value.Name == "relayer.retries").ToArray();
+        await Assert.That(retries.Length).IsEqualTo(retried == 0 ? 0 : 1);
+
+        if (retried != 0)
+        {
+            await Assert.That(retries[0].Number).IsEqualTo(retried);
+            await Assert.That(retries[0].Tags).IsEquivalentTo(tags);
+        }
+
+        if (failed)
+        {
+            tags["error.type"] = "_OTHER";
+        }
+
+        var duration = metrics.Values.Single(static value => value.Name == "messaging.process.duration");
+        await Assert.That(duration.Number).IsGreaterThan(0);
+        await Assert.That(duration.Tags).IsEquivalentTo(tags);
+        await Assert.That(metrics.Values.Any(static value => value.Name == "relayer.critical_time")).IsFalse();
     }
 
     private static ReceivePipeline<Incoming, Binding> CountedPipeline(ServiceProvider provider, RelayerInstrumentation instrumentation,
@@ -277,7 +372,9 @@ public class BatchPipelineTests
             provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures);
         builder.Telemetry(instrumentation.CreateEndpoint(new()
         {
-            System = "test"
+            System = "test",
+            Destination = "source",
+            ConsumerGroup = "consumer"
         }));
         configure(builder);
         var consumer = builder.BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
@@ -1058,7 +1155,9 @@ public class BatchPipelineTests
             throw new Exception("failed");
         };
         using var circuit = Circuit(1);
-        var pipeline = Pipeline(provider, circuit, []);
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        var pipeline = Pipeline(provider, circuit, [], instrumentation: instrumentation);
         var output = Sentinels(3);
 
         for (var batch = 0; batch < 2; batch++)
@@ -1068,6 +1167,10 @@ public class BatchPipelineTests
         }
 
         await Assert.That(calls).IsEqualTo(1);
+
+        // Only the first batch was processed.
+        await Assert.That(metrics.Values.Single(static value => value.Name == "messaging.client.consumed.messages").Number).IsEqualTo(3);
+        await Assert.That(metrics.Values.Count(static value => value.Name == "messaging.process.duration")).IsEqualTo(1);
     }
 
     [Test]
@@ -1144,15 +1247,24 @@ public class BatchPipelineTests
     }
 
     private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, ConsumerCircuit circuit, List<bool> changes,
-        IFailureClassifier? classifier = null)
+        IFailureClassifier? classifier = null, RelayerInstrumentation? instrumentation = null)
     {
         var failures = new FailurePipeline(provider, "test", "source", "batch", new()
         {
             RetryDelays = []
         });
-        var consumer = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-                provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures, classifier)
-            .BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
+        var builder = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures, classifier);
+
+        if (instrumentation is not null)
+        {
+            builder.Telemetry(instrumentation.CreateEndpoint(new()
+            {
+                System = "test"
+            }));
+        }
+
+        var consumer = builder.BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
         consumer.Circuit = circuit;
         consumer.CircuitChanged = changes.Add;
         consumer.CircuitCountsRetryFailuresOnly = true;

@@ -120,7 +120,7 @@ Startup rejects combinations that batches do not support:
 
 If the server stops answering for the consumer, for example because the consumer was deleted, Relayer retries with a growing delay. After `Settings.MaxConsecutive503Errors` attempts (default 10) the consumer fails, as a single-message consumer does.
 
-Each batch has one `process` span, which contains one `ack` span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded. The [liveness check](#health) measures the time of a whole batch.
+Each batch has one `process` span, which contains one `ack` span for each message. The [batch metrics](../guides/telemetry.md#batch-metrics) count its messages and record one processing duration. The [liveness check](#health) measures the time of a whole batch.
 
 ### Consumer failure circuit
 

@@ -273,7 +273,7 @@ Startup rejects combinations that batches do not support:
 - raw message mappings
 - other handlers on the same consumer
 
-Each body is copied into pooled memory, because the native client reuses its own buffer when the callback returns. It is valid until the handler returns. Each batch has one `process` span, which contains one `ack` span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded.
+Each body is copied into pooled memory, because the native client reuses its own buffer when the callback returns. It is valid until the handler returns. Each batch has one `process` span, which contains one `ack` span for each message. The [batch metrics](../guides/telemetry.md#batch-metrics) count its messages and record one processing duration.
 
 ### Consumer failure circuit
 

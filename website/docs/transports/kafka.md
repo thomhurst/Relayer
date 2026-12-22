@@ -194,7 +194,7 @@ Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once)
 - other handlers on the same consumer
 - durable `RedeliveryDelays`, as for every Kafka consumer
 
-Each batch has one `process` span. Dead-lettered records are counted; the per-message process metrics are not recorded.
+Each batch has one `process` span. The [batch metrics](../guides/telemetry.md#batch-metrics) count its records and record one processing duration.
 
 ### Start consumers later
 

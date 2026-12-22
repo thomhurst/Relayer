@@ -73,6 +73,9 @@ public class ServiceBusBatchHandlerTests
         await Assert.That(await fixture.NextAsync()).IsEquivalentTo(new[] { 1, 3 }, CollectionOrdering.Matching);
         await fixture.AssertSettledAsync(messages, "complete", "dead_letter", "complete");
         await Assert.That(metrics.Values.Count(static value => value.Name == "relayer.dead_lettered")).IsEqualTo(1);
+        await Assert.That(metrics.Total("messaging.client.consumed.messages")).IsEqualTo(3);
+        await Assert.That(metrics.Total("relayer.retries")).IsEqualTo(0);
+        await Assert.That(metrics.Values.Count(static value => value.Name == "messaging.process.duration")).IsEqualTo(1);
     }
 
     [Test]
