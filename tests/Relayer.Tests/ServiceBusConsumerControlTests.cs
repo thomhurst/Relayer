@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
 
@@ -112,9 +113,11 @@ public sealed class ServiceBusConsumerControlTests
     [Test]
     public async Task Failed_start_stops_siblings_and_preserves_the_start_error_when_rollback_fails()
     {
+        using var logs = new LogCapture();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var client = new ServiceBusReceiveTests.NativeClient();
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(logging => logging.AddProvider(logs));
         services.AddSingleton(Channel.CreateUnbounded<int>());
         services.AddRelayer(builder =>
         {
@@ -141,7 +144,8 @@ public sealed class ServiceBusConsumerControlTests
         var second = client.Processors.Single(processor => processor.Source == "second");
         var third = client.Processors.Single(processor => processor.Source == "third");
         var startError = new InvalidOperationException("Third processor failed to start.");
-        first.Drain = Task.FromException(new InvalidOperationException("First processor failed to stop."));
+        var stopError = new InvalidOperationException("First processor failed to stop.");
+        first.Drain = Task.FromException(stopError);
         third.StartWork = () => Task.FromException(startError);
 
         try
@@ -154,6 +158,10 @@ public sealed class ServiceBusConsumerControlTests
             first.Drain = Task.CompletedTask;
         }
 
+        var entry = await logs.NextAsync("StartupRollbackFailed", deadline.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(((AggregateException)entry.Exception!).InnerExceptions.Single()).IsSameReferenceAs(stopError);
+        await Assert.That(entry.Message).IsEqualTo("Service Bus transport 'bus' could not stop all processors after startup failed.");
         await Assert.That(first.Starts).IsEqualTo(1);
         await Assert.That(first.Stops).IsEqualTo(1);
         await Assert.That(second.Starts).IsEqualTo(1);

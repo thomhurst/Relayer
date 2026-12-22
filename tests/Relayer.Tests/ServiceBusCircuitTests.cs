@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Relayer.AzureServiceBus;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
@@ -13,6 +14,7 @@ public sealed class ServiceBusCircuitTests
     [Test]
     public async Task Recovery_start_failure_remains_visible_to_health_and_shutdown()
     {
+        using var logs = new LogCapture();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = deadline.Token;
         var clock = new ConsumerCircuitTests.Clock();
@@ -25,7 +27,7 @@ public sealed class ServiceBusCircuitTests
                 {
                     MinimumThroughput = 1
                 };
-            }, health: true, time: clock);
+            }, health: true, time: clock, logs: logs);
 
         try
         {
@@ -36,11 +38,16 @@ public sealed class ServiceBusCircuitTests
                 ValueTask.FromException(new InvalidOperationException("offline"));
             await processor.Emit(ServiceBusReceiveTests.Args(new()));
             await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("stop");
-            processor.StartWork = () => Task.FromException(new InvalidOperationException("restart failed"));
+            var restartError = new InvalidOperationException("restart failed");
+            processor.StartWork = () => Task.FromException(restartError);
             clock.Recovery.Fire();
             await Assert.That(await processor.Lifecycle.Reader.ReadAsync(token)).IsEqualTo("start");
             // Await the faulted control task deterministically before checking its retained health failure.
             await Assert.That(async () => await ServiceBusReceiveTests.Stop(provider, token)).Throws<InvalidOperationException>();
+            var entry = await logs.NextAsync("CircuitControlFailed", token);
+            await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(entry.Exception).IsSameReferenceAs(restartError);
+            await Assert.That(entry.Message).IsEqualTo("Service Bus circuit control failed for orders.");
             var health = provider.GetRequiredKeyedService<Relayer.HealthChecks.IConsumerHealthProvider>("bus");
             var declaration = provider.GetRequiredService<RelayerConfiguration>().Transports.Single().Consumers.Single();
             await Assert.That(async () => await health.GetStateAsync(declaration, token)).Throws<InvalidOperationException>();
