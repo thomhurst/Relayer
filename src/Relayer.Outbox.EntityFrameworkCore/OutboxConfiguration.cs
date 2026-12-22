@@ -96,10 +96,10 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
     internal abstract bool HasTransactionEnded(DbTransaction transaction);
 
     // Runs after the handler, before the consumer commits. A provider whose commit can succeed without keeping the work
-    // makes it fail here.
-    internal virtual Task PrepareConsumerCommitAsync(DbTransaction transaction, CancellationToken cancellationToken)
+    // makes it fail here. When hasMessages is true, the commit first inserts outgoing messages in this transaction.
+    internal virtual ValueTask PrepareConsumerCommitAsync(DbTransaction transaction, bool hasMessages, CancellationToken cancellationToken)
     {
-        return Task.CompletedTask;
+        return ValueTask.CompletedTask;
     }
 
     internal abstract void Committed(List<BufferedOutboxMessage> rows, int count);

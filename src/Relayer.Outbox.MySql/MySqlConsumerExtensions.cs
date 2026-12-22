@@ -39,6 +39,7 @@ internal sealed class MySqlConsumer(MySqlDataSource dataSource, string consumer,
     IsolationLevel isolationLevel, RelayerInstrumentation instrumentation) : IConsumeTransactionMiddleware, IConsumeInbox, IConsumeBatchTransaction
 {
     private readonly SlotPool<MySqlInboxBatch>? _batches = inbox ? new() : null;
+    private readonly MySqlTransactionCheck _check = new();
 
     public bool Inbox => inbox;
 
@@ -55,7 +56,7 @@ internal sealed class MySqlConsumer(MySqlDataSource dataSource, string consumer,
         if (inbox && !await outbox.TryInsertInboxAsync(transaction, identity, id, cancellation).ConfigureAwait(false))
         {
             RequestCompletion(context);
-            await transaction.CommitConsumerAsync(cancellation).ConfigureAwait(false);
+            await transaction.CommitConsumerAsync(null, cancellation).ConfigureAwait(false);
             instrumentation.RecordInboxDuplicate(consumer);
             return;
         }
@@ -71,7 +72,7 @@ internal sealed class MySqlConsumer(MySqlDataSource dataSource, string consumer,
         }
 
         RequestCompletion(context);
-        await transaction.CommitConsumerAsync(cancellation).ConfigureAwait(false);
+        await transaction.CommitConsumerAsync(_check, cancellation).ConfigureAwait(false);
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -112,7 +113,7 @@ internal sealed class MySqlConsumer(MySqlDataSource dataSource, string consumer,
 
             EnsureOwned(outbox, transaction);
             cancellation.ThrowIfCancellationRequested();
-            await transaction.CommitConsumerAsync(cancellation).ConfigureAwait(false);
+            await transaction.CommitConsumerAsync(_check, cancellation).ConfigureAwait(false);
 
             if (repeats != 0)
             {

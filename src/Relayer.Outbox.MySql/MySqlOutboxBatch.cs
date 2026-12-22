@@ -8,13 +8,7 @@ namespace Relayer.Outbox.MySql;
 // Reuse native batching and parameter storage; MySqlConnector owns packet sizing and execution.
 internal sealed class MySqlOutboxBatch(string insertSql) : IOutboxBatch
 {
-    private const string Savepoint = "relayer_commit";
-
-    // InnoDB ends the complete transaction on a deadlock, and a caller can swallow that error. Later statements then
-    // commit on their own, so the rows would be stored without the business work. Outside a transaction MySQL ignores
-    // SAVEPOINT and rejects RELEASE, which stops the batch before its first insert. Both travel with the inserts.
-    private const string RequireTransactionSql = $"SAVEPOINT {Savepoint}; RELEASE SAVEPOINT {Savepoint}";
-
+    // Travels with the inserts and stops the batch before the first one when MySQL has already ended the transaction.
     private MySqlBatchCommand? _requireTransaction;
     private readonly MySqlBatch _batch = new();
     private readonly List<Row> _rows = [];
@@ -63,7 +57,7 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IOutboxBatch
 
         if (_count == 0)
         {
-            _batch.BatchCommands.Add(_requireTransaction ??= new(RequireTransactionSql));
+            _batch.BatchCommands.Add(_requireTransaction ??= new(MySqlTransactionCheck.Sql));
         }
 
         var row = _rows[_count++];
@@ -77,9 +71,9 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IOutboxBatch
         {
             _batch.ExecuteNonQuery();
         }
-        catch (MySqlException error) when (IsTransactionEnded(error))
+        catch (MySqlException error) when (MySqlTransactionCheck.IsTransactionEnded(error))
         {
-            throw TransactionEnded(error);
+            throw MySqlTransactionCheck.TransactionEnded(error);
         }
         finally
         {
@@ -95,26 +89,14 @@ internal sealed class MySqlOutboxBatch(string insertSql) : IOutboxBatch
         {
             await _batch.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (MySqlException error) when (IsTransactionEnded(error))
+        catch (MySqlException error) when (MySqlTransactionCheck.IsTransactionEnded(error))
         {
-            throw TransactionEnded(error);
+            throw MySqlTransactionCheck.TransactionEnded(error);
         }
         finally
         {
             Clear();
         }
-    }
-
-    // A trigger on the outbox table can raise the same error code for its own missing routine.
-    private static bool IsTransactionEnded(MySqlException error)
-    {
-        return error.ErrorCode == MySqlErrorCode.StoredProcedureDoesNotExist && error.Message.Contains(Savepoint, StringComparison.Ordinal);
-    }
-
-    private static InvalidOperationException TransactionEnded(MySqlException error)
-    {
-        return new("MySQL ended the transaction before Relayer stored its messages. A deadlock discards all work in the transaction, " +
-            "and DDL commits it implicitly. Let database errors leave the unit of work, then roll back and retry the complete unit.", error);
     }
 
     private void Clear()

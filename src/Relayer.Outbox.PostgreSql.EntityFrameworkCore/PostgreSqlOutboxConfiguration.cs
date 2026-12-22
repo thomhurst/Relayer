@@ -216,9 +216,9 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         return _inbox.InsertBatchAsync((PostgreSqlInboxBatch)batch, (NpgsqlTransaction)transaction, cancellationToken);
     }
 
-    internal override Task PrepareConsumerCommitAsync(DbTransaction transaction, CancellationToken cancellationToken)
+    internal override ValueTask PrepareConsumerCommitAsync(DbTransaction transaction, bool hasMessages, CancellationToken cancellationToken)
     {
-        return PostgreSqlInbox.RejectAbortedCommitAsync((NpgsqlTransaction)transaction, cancellationToken);
+        return new(PostgreSqlInbox.RejectAbortedCommitAsync((NpgsqlTransaction)transaction, cancellationToken));
     }
 
     [RuntimeAsyncMethodGeneration(false)]

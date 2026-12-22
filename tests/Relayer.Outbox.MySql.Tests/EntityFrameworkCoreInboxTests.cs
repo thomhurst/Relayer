@@ -147,12 +147,13 @@ public class EntityFrameworkCoreInboxTests : InboxContractTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task Swallowed_deadlock_fails_a_delivery_that_sends_messages(bool nativeRetries)
+    [MatrixDataSource]
+    public async Task Swallowed_deadlock_fails_the_delivery([Matrix(false, true)] bool nativeRetries,
+        [Matrix(false, true)] bool outbox, [Matrix(false, true)] bool send)
     {
         await using var database = await StartAsync();
-        await using var consumer = new Consumer(database, retries: nativeRetries);
+        await using var consumer = new Consumer(database, outbox: outbox, inbox: !outbox, retries: nativeRetries);
+        consumer.Control.Send = send;
         consumer.AfterSave = context => new(Deadlock.EndTransactionAsync(database.Source,
             sql => context.Services.GetRequiredService<OrdersContext>().Database.ExecuteSqlRawAsync(sql)));
         var id = Guid.CreateVersion7();
@@ -162,7 +163,23 @@ public class EntityFrameworkCoreInboxTests : InboxContractTests
         await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(0, 0, 0));
         consumer.AfterSave = null;
         await consumer.DeliverAsync(id);
-        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, 1));
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, outbox && send ? 1 : 0));
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task Delivery_checks_its_transaction_once_and_a_duplicate_does_not(bool outbox, bool send)
+    {
+        await using var database = await StartAsync();
+        await using var consumer = new Consumer(database, outbox: outbox, inbox: !outbox);
+        consumer.Control.Send = send;
+        var id = Guid.CreateVersion7();
+        await consumer.DeliverAsync(id);
+        await consumer.DeliverAsync(id);
+        await Assert.That(await Deadlock.CountChecksAsync(database.Source)).IsEqualTo(1);
+        await Assert.That(await database.ReadStateAsync()).IsEqualTo(new DurableState(1, 1, send ? 1 : 0));
     }
 
     [Test]
@@ -576,6 +593,7 @@ public class EntityFrameworkCoreInboxTests : InboxContractTests
     {
         public int Invocations;
         public bool Outbox;
+        public bool Send = true;
         public Func<MessageContext, ValueTask>? BeforeSave;
         public Func<MessageContext, ValueTask>? AfterSave;
         public Func<OrdersContext, ValueTask>? OnDispose;
@@ -594,7 +612,7 @@ public class EntityFrameworkCoreInboxTests : InboxContractTests
 
             db.Add(new Order());
 
-            if (control.Outbox)
+            if (control.Outbox && control.Send)
             {
                 await sender.SendAsync(new Probe(call), cancellationToken);
             }

@@ -24,4 +24,12 @@ internal static class Deadlock
         await waiting;
         await larger.RollbackAsync();
     }
+
+    /// <summary>Counts the statements in the test's database that checked for a live transaction before a commit.</summary>
+    internal static async Task<long> CountChecksAsync(MySqlDataSource source)
+    {
+        await using var command = source.CreateCommand("SELECT CAST(COALESCE(SUM(COUNT_STAR), 0) AS SIGNED) FROM performance_schema.events_statements_summary_by_digest " +
+            "WHERE SCHEMA_NAME = DATABASE() AND DIGEST_TEXT LIKE 'RELEASE SAVEPOINT%relayer_commit%'");
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
 }

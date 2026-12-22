@@ -93,7 +93,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
                     operation.CommitVerification = verification;
                 }
 
-                await settings.Configuration.PrepareConsumerCommitAsync(transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
+                await PrepareCommitAsync(context.Services, settings, transaction, cancellation).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellation).ConfigureAwait(false);
             }
         }
@@ -120,6 +120,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
             var cancellation = attempt.CancellationToken;
             var db = attempt.Services.GetRequiredService<TContext>();
             RequireNoTransaction(db);
+            var settings = Resolve(db);
             // Disposal rolls back on every path that does not commit, before failure handling runs.
             var transaction = await db.Database.BeginTransactionAsync(_isolationLevel, cancellation).ConfigureAwait(false);
             await using var ownership = transaction.ConfigureAwait(false);
@@ -127,7 +128,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
 
             if (records is not null)
             {
-                await InboxConfiguration(attempt.Services, db, Resolve(db))
+                await InboxConfiguration(attempt.Services, db, settings)
                     .InsertInboxBatchAsync(records, transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
                 (var handled, repeats) = records.ExcludeDuplicates(attempt);
 
@@ -145,7 +146,7 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
 
             RequireOwned(db, transaction);
             cancellation.ThrowIfCancellationRequested();
-            await configuration.PrepareConsumerCommitAsync(transaction.GetDbTransaction(), cancellation).ConfigureAwait(false);
+            await PrepareCommitAsync(attempt.Services, settings, transaction, cancellation).ConfigureAwait(false);
             await transaction.CommitAsync(cancellation).ConfigureAwait(false);
 
             if (repeats != 0)
@@ -184,6 +185,14 @@ internal sealed class EntityFrameworkCoreConsumer<TContext>(string consumer, boo
     private static OutboxConfiguration InboxConfiguration(IServiceProvider services, TContext db, EntityFrameworkCoreConsumerSettings settings)
     {
         return settings.Outbox ? services.GetRequiredService<EntityFrameworkCoreOutbox>().Get(db, settings.Configuration).Configuration : settings.Configuration;
+    }
+
+    private static ValueTask PrepareCommitAsync(IServiceProvider services, EntityFrameworkCoreConsumerSettings settings,
+        IDbContextTransaction transaction, CancellationToken cancellationToken)
+    {
+        var native = transaction.GetDbTransaction();
+        var hasMessages = settings.Outbox && services.GetRequiredService<EntityFrameworkCoreOutbox>().HasMessages(native);
+        return settings.Configuration.PrepareConsumerCommitAsync(native, hasMessages, cancellationToken);
     }
 
     private static void RequestCompletion(MessageContext context)

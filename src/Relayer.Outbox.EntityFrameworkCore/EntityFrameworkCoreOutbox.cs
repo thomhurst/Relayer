@@ -150,6 +150,20 @@ internal sealed class EntityFrameworkCoreOutbox(bool supportsScheduling = false,
         }
     }
 
+    /// <summary>Whether the commit of this transaction inserts outgoing messages.</summary>
+    internal bool HasMessages(DbTransaction transaction)
+    {
+        foreach (var state in _contexts)
+        {
+            if (state.Count != 0 && ReferenceEquals(state.Transaction, transaction))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal void ObserveCommit(DbTransaction transaction)
     {
         if (instrumentation?.Observer is null)

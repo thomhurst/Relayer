@@ -36,9 +36,6 @@ public abstract class BatchInboxContractTests
         /// <summary>Makes the database end the handler's transaction with an error that the handler catches.</summary>
         public abstract Task EndTransactionAsync(DbTransaction transaction);
 
-        /// <summary>Whether a commit fails after the database ended the transaction, even without outgoing messages.</summary>
-        public virtual bool DetectsEndedTransactionWithoutSends => true;
-
         public abstract string StockTable
         {
             get;
@@ -143,7 +140,7 @@ public abstract class BatchInboxContractTests
             await database.RejectOutboxRowsAsync(true);
         }
 
-        consumer.Control.Send = failure != "swallowed" || !database.DetectsEndedTransactionWithoutSends;
+        consumer.Control.Send = failure != "swallowed";
         consumer.Control.AfterSave = async (batch, services) =>
         {
             switch (failure)
