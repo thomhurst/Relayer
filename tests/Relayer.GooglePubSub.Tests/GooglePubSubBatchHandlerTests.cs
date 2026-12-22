@@ -124,10 +124,11 @@ public sealed class GooglePubSubBatchHandlerTests
     public async Task Failed_dead_letter_copy_returns_the_batch_and_keeps_the_consumer_running()
     {
         await using var app = await BatchApp.CreateAsync(consumer => consumer.Batch(2, s_untilFull), outstanding: 2);
-        var poison = true;
+        var calls = 0;
         app.Control.Handle = (batch, _) =>
         {
-            if (Volatile.Read(ref poison))
+            // Decided here, because the test sees a batch before this code runs.
+            if (Interlocked.Increment(ref calls) == 1)
             {
                 batch.Items[0].Fail(new InvalidOperationException("poison"));
             }
@@ -139,7 +140,6 @@ public sealed class GooglePubSubBatchHandlerTests
         await app.StartAsync();
 
         await Assert.That(await app.NextAsync()).IsEquivalentTo(new[] { 1, 2 });
-        Volatile.Write(ref poison, false);
         await PubSubCircuitApp.WaitAsync(() => app.Calls.Acknowledged == 2, app.Token);
 
         await app.Host.StopAsync(app.Token);
