@@ -622,8 +622,9 @@ shares, and each worker stops renewing lanes outside its share. A new owner wait
 owner's lease to expire. A lane transaction locks its ownership row across sequential native sends,
 preventing another connected worker from stealing
 an in-flight lane even after expiry. Hard send deadlines use half the lease duration; admission stops after
-one quarter. Cancellation and shutdown roll back uncertain batches and release membership/leases when possible;
-otherwise they expire. A disconnected or cancellation-insensitive native send may still complete, so delivery
+one quarter. A normal shutdown cancels the send in progress, commits the messages that the broker already accepted,
+leaves the interrupted message ready for the next worker, and releases membership/leases when possible;
+otherwise they expire. A crash, an expired deadline or a failed commit rolls back the batch. A disconnected or cancellation-insensitive native send may still complete, so delivery
 remains at least once. Up to `BatchSize` accepted sends can replay after a rollback.
 
 Lanes read by database `seq`, including scheduled and claimed heads. Future or live-claimed heads block

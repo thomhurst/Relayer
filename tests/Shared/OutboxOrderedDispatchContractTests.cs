@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using Microsoft.Extensions.DependencyInjection;
+using Relayer.Pipeline;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -23,7 +25,7 @@ public abstract class OutboxOrderedDispatchContractTests
     protected abstract class OrderedFixture : IAsyncDisposable
     {
         public abstract OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null);
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null);
 
         public abstract Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©");
 
@@ -35,12 +37,18 @@ public abstract class OutboxOrderedDispatchContractTests
 
         public abstract Task<Row[]> ReadRows();
 
+        public abstract Task<long> CountLeases();
+
         public abstract ValueTask DisposeAsync();
     }
 
     protected abstract class OrderedWorker : IDisposable
     {
         public abstract ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default);
+
+        public abstract Task StartAsync(CancellationToken cancellationToken);
+
+        public abstract Task StopAsync(CancellationToken cancellationToken);
 
         public abstract void Dispose();
     }
@@ -232,6 +240,116 @@ public abstract class OutboxOrderedDispatchContractTests
         await Assert.That(string.IsNullOrEmpty(rows[0].Error)).IsFalse();
         await Assert.That(rows[0].HasClaimToken || rows[0].HasClaimExpiry).IsFalse();
         await Assert.That(rows[1]).IsEqualTo(new Row(Id(2), 0, null, false, false));
+    }
+
+    public enum StoppedSend
+    {
+        Cancelled,
+        Accepted,
+        Classifying
+    }
+
+    [Test]
+    [Arguments(StoppedSend.Cancelled)]
+    [Arguments(StoppedSend.Accepted)]
+    [Arguments(StoppedSend.Classifying)]
+    public async Task Stop_during_a_batch_records_the_accepted_messages_and_a_restart_sends_only_the_rest(StoppedSend second)
+    {
+        await using var fixture = await CreateFixtureAsync();
+
+        for (var index = 1; index <= 3; index++)
+        {
+            await fixture.Insert(Id(index), 0);
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var services = new ServiceCollection()
+            .AddSingleton<IFailureClassifier>(new StoppingClassifier(() =>
+            {
+                entered.TrySetResult();
+                stopping.Task.WaitAsync(timeout.Token).GetAwaiter().GetResult();
+            })).BuildServiceProvider();
+        var sends = 0;
+        var transport = new RecordingTransport(async (_, token) =>
+        {
+            if (++sends != 2)
+            {
+                return;
+            }
+
+            token.Register(() => stopping.TrySetResult());
+
+            if (second == StoppedSend.Classifying)
+            {
+                throw new IOException("broker offline");
+            }
+
+            entered.TrySetResult();
+            await stopping.Task;
+            // The native operation is still unwinding; stop must join it.
+            await release.Task;
+
+            if (second == StoppedSend.Cancelled)
+            {
+                throw new OperationCanceledException(token);
+            }
+        });
+
+        using (var worker = fixture.Worker(transport, scopes: second == StoppedSend.Classifying
+            ? services.GetRequiredService<IServiceScopeFactory>() : null))
+        {
+            await worker.StartAsync(timeout.Token);
+            await entered.Task.WaitAsync(timeout.Token);
+            var stop = worker.StopAsync(timeout.Token);
+
+            if (second != StoppedSend.Classifying)
+            {
+                await stopping.Task.WaitAsync(timeout.Token);
+                await Assert.That(stop.IsCompleted).IsFalse();
+            }
+
+            release.SetResult();
+            await stop.WaitAsync(timeout.Token);
+        }
+
+        var accepted = second == StoppedSend.Accepted ? 2 : 1;
+        await Assert.That(sends).IsEqualTo(2);
+        await Assert.That(transport.Ids).IsEquivalentTo(Enumerable.Range(1, accepted).Select(Id), CollectionOrdering.Matching);
+        await Assert.That(await fixture.ReadRows()).IsEquivalentTo(
+            Enumerable.Range(accepted + 1, 3 - accepted).Select(static index => new Row(Id(index), 0, null, false, false)), CollectionOrdering.Matching);
+        await Assert.That(await fixture.CountLeases()).IsEqualTo(0L);
+
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remaining = 3 - accepted;
+        var next = new RecordingTransport((_, _) =>
+        {
+            if (--remaining == 0)
+            {
+                drained.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
+        });
+        using var restarted = fixture.Worker(next);
+        await restarted.StartAsync(timeout.Token);
+        await drained.Task.WaitAsync(timeout.Token);
+        await restarted.StopAsync(timeout.Token);
+        await Assert.That(next.Ids).IsEquivalentTo(Enumerable.Range(accepted + 1, 3 - accepted).Select(Id), CollectionOrdering.Matching);
+        await Assert.That(await fixture.ReadRows()).IsEmpty();
+    }
+
+    // Holds the decision until the stop arrives, then observes the cancellation.
+    private sealed class StoppingClassifier(Action waitForStop) : IFailureClassifier
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            waitForStop();
+            context.CancellationToken.ThrowIfCancellationRequested();
+            return FailureAction.Retry;
+        }
     }
 
     private static Guid Id(int number)

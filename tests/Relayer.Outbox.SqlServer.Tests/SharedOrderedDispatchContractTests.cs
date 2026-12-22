@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Data;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Relayer.TestFixtures;
 using Relayer.Transports;
@@ -37,15 +38,15 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null)
         {
             return new WorkerAdapter(
                         new(database.ConnectionString, new()
                         {
                             Lanes = 1,
                             TablePrefix = _data.Options.TablePrefix,
-                            RetrySendFailure = static error => error is IOException
-                        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance, clock, instrumentation));
+                            RetrySendFailure = scopes is null ? static error => error is IOException : null
+                        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance, clock, instrumentation, scopes: scopes));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -131,6 +132,14 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
             return rows.ToArray();
         }
 
+        public override async Task<long> CountLeases()
+        {
+            await using var connection = new SqlConnection(database.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand($"SELECT COUNT_BIG(*) FROM [{_data.Options.TablePrefix}leases]", connection);
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+
         public override ValueTask DisposeAsync()
         {
             return ValueTask.CompletedTask;
@@ -142,6 +151,16 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
         public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default)
         {
             return worker.DispatchLaneAsync(lane, cancellationToken);
+        }
+
+        public override Task StartAsync(CancellationToken cancellationToken)
+        {
+            return worker.StartAsync(cancellationToken);
+        }
+
+        public override Task StopAsync(CancellationToken cancellationToken)
+        {
+            return worker.StopAsync(cancellationToken);
         }
 
         public override void Dispose()

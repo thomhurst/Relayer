@@ -1,4 +1,5 @@
 using System.Buffers;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
@@ -39,13 +40,13 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null)
         {
             return new WorkerAdapter(
                         new(_source!, new()
                         {
                             Lanes = 1
-                        }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock, instrumentation));
+                        }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock, instrumentation, scopes: scopes));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -110,6 +111,12 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             return rows.ToArray();
         }
 
+        public override async Task<long> CountLeases()
+        {
+            await using var command = _source!.CreateCommand("SELECT COUNT(*) FROM relayer_leases");
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+
         public override async ValueTask DisposeAsync()
         {
             if (_source is not null)
@@ -126,6 +133,16 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
         public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default)
         {
             return worker.DispatchLaneAsync(lane, cancellationToken);
+        }
+
+        public override Task StartAsync(CancellationToken cancellationToken)
+        {
+            return worker.StartAsync(cancellationToken);
+        }
+
+        public override Task StopAsync(CancellationToken cancellationToken)
+        {
+            return worker.StopAsync(cancellationToken);
         }
 
         public override void Dispose()

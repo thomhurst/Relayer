@@ -103,6 +103,12 @@ fenced row outcomes finish. A competing owner cannot take over while that transa
 even after lease expiry. The worker sets a deadline of half the lease duration for acquiring, reading,
 sending and committing each batch. It stops admitting rows after one quarter of the lease duration, reserving the remaining deadline for the final admitted send and commit. Slow healthy batches therefore commit a confirmed prefix instead of repeatedly replaying it. A single send must still fit the configured hard deadline. It awaits cancellation completion before freeing borrowed payloads.
 
+When the host stops during a batch, the worker cancels the send in progress and waits for it to end. It then
+commits the messages that the broker already accepted, so they are not sent again after a restart. If the broker
+did not confirm the interrupted message, that message stays pending without a counted attempt, and the next
+worker can send it at once. No later message of the batch is sent. The batch deadline still applies: if it
+expires before the commit, the batch rolls back. PostgreSQL, SQL Server and MySQL behave the same way.
+
 System cancellation timers round fractional half-lease durations up to the next whole millisecond.
 For example, a lease of 1,001.8 ms programs a 501 ms timer. This applies to lane batches, including
 PostgreSQL tenant dispatch, and to lease release during ordered-worker shutdown.
@@ -118,7 +124,7 @@ scheduled again in the broker. Successful rows are deleted with their claim toke
 and the dispatch error and stop the batch. Preparation failures, including missing adapters, missing ordering keys
 and unsupported native ordering, use the same durable failure path. Completed rows before the failure commit,
 so a bad row does not repeatedly replay a successful prefix. Database or completion uncertainty rolls back the batch, retaining
-rows for retry. Up to `BatchSize` accepted sends can replay when their batch does not commit. Unordered rows are untouched.
+rows for retry. Up to `BatchSize` accepted sends can replay when their batch does not commit, for example after a crash. Unordered rows are untouched.
 The single dispatch loop reuses mutation commands and typed parameters across rows and batches. Each
 successful row still uses one conditional claim UPDATE and one fenced DELETE around its native send.
 

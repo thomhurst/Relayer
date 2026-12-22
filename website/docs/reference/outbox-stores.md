@@ -203,9 +203,10 @@ The fixture supplies the real ordered worker, native row seeding, routing change
 changes and durable row snapshots in ascending UUID order. Seed each row with its original ID in a `ce_id`
 header, body bytes `7, 8, 9`, the requested ordering key, transport `events`, destination `orders`, and a due
 delivery time. Configure a single lane with room for at least three rows per batch. One dispatch call returns
-the number of successfully sent and durably completed rows. Nine inherited cases check failed-head retry,
+the number of successfully sent and durably completed rows. Thirteen inherited cases check failed-head retry,
 original identity and payload preservation, successful-prefix durability after preparation failures,
-scheduled/live-claimed/parked heads, unrelated-key progress and unsupported native ordering. Change durable
+scheduled/live-claimed/parked heads, unrelated-key progress and unsupported native ordering. Three of them stop the hosted
+worker during the second send of a batch, count the remaining lease rows, and restart it. Change durable
 eligibility directly; do not wait for a schedule or claim to expire. Invoke the existing worker rather than
 reimplementing dispatch in the adapter.
 

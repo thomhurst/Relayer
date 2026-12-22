@@ -258,6 +258,7 @@ Ordered batches stop admitting messages after half the remaining turn budget (or
 admission budget, whichever is shorter), reserving time for the final admitted send and database commit.
 This lets completed sends drain a lane when a turn is shorter than a full batch. A send that itself
 exceeds the deadline can still roll back the batch and be retried under at-least-once delivery.
+A normal shutdown instead [commits the messages already accepted](ordered-dispatch.md#ownership-and-order).
 
 Tenant turns resume with the next dispatch phase after a timeout, so a busy direct queue cannot
 starve recovery, ordered delivery or cleanup. Ordered passes likewise resume at the next lane;

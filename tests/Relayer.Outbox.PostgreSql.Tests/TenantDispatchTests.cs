@@ -10,6 +10,7 @@ using Npgsql;
 using NpgsqlTypes;
 using Relayer.Outbox.EntityFrameworkCore;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
 
@@ -368,6 +369,69 @@ public class TenantDispatchTests
         await Assert.That(await Count(fixture.Entries[0], "outbox")).IsEqualTo(1L);
         await fixture.WaitForNoConnections();
         await worker.ReleaseAllAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Ordered_batch_keeps_accepted_messages_on_a_stop_but_not_after_the_turn_deadline(bool turnDeadline)
+    {
+        await using var fixture = new Stores();
+        var turn = TimeSpan.FromMinutes(3);
+        await fixture.Start(1, lanes: 1);
+        var store = fixture.Entries[0];
+
+        for (var number = 1; number <= 3; number++)
+        {
+            await Insert(store, number, 0);
+        }
+
+        using var stop = new CancellationTokenSource();
+        CancellationTokenSource? deadline = null;
+        var sends = 0;
+        var transport = new Transport((_, token) =>
+        {
+            if (++sends == 2)
+            {
+                (turnDeadline ? deadline! : stop).Cancel();
+                token.ThrowIfCancellationRequested();
+            }
+
+            return ValueTask.CompletedTask;
+        });
+        using var worker = new PostgreSqlTenantDispatcher(fixture.Catalog,
+            new()
+            {
+                TurnTimeout = turn,
+                RecoveryDelay = TimeSpan.Zero
+            },
+            [transport], NullLoggerFactory.Instance)
+        {
+            CancelAfter = (source, delay) =>
+            {
+                if (delay == turn)
+                {
+                    deadline = source;
+                }
+            }
+        };
+
+        try
+        {
+            await worker.PassAsync(stop.Token);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+
+        await Assert.That(sends).IsEqualTo(2);
+        await Assert.That(await Count(store, "outbox")).IsEqualTo(turnDeadline ? 3L : 2L);
+        await worker.PassAsync(default);
+        var expected = turnDeadline ? new[] { Id(1), Id(1), Id(2), Id(3) } : [Id(1), Id(2), Id(3)];
+        await Assert.That(transport.Sent.Select(static sent => sent.Id)).IsEquivalentTo(expected, CollectionOrdering.Matching);
+        await Assert.That(await Count(store, "outbox")).IsEqualTo(0L);
+        await worker.ReleaseAllAsync();
+        await Assert.That(await Count(store, "leases")).IsEqualTo(0L);
     }
 
     [Test]

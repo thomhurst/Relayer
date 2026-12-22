@@ -823,6 +823,11 @@ A cancellation deadline of half the lease duration covers the entire batch. Roun
 intervals up to whole milliseconds when programming .NET batch and worker shutdown release timers.
 Admission stops after one quarter of the lease duration to reserve time for the final send and commit;
 healthy slow batches commit their prefix.
+A normal stop commits the prefix too. It cancels the native send but not the database work, which keeps the
+batch deadline. The worker waits for the send to end, clears the claim of a message that the broker did not
+confirm, admits no later row, and commits. The interrupted message counts no attempt. If the deadline expires
+first, or a claim cannot be cleared, the batch rolls back. An at-least-once local delivery commits its claim
+before the handler runs, so a stop that cancels the handler leaves that claim to expire.
 A single native operation must still fit the hard deadline. A connected transaction is never
 forcibly revoked. Reads use the pending lane/ID index and never skip a scheduled or live-claimed head.
 An indexed anti-join excludes later rows of parked keys while allowing other keys to continue.
@@ -849,7 +854,7 @@ batching outcomes would require a separate protocol change; command reuse remove
 allocations without weakening that boundary. Native execution, materialization and I/O costs remain
 outside the managed command-binding benchmark.
 
-**Consequences.** Database failure or uncertain completion rolls back the batch, so accepted sends can replay.
+**Consequences.** A crash, database failure or uncertain completion rolls back the batch, so accepted sends can replay.
 Ordering follows the database-assigned insert sequence among visible rows (D50), not concurrent writers' commit order. When a database connection
 fails while a native request is in flight, that request can arrive late: neither cancellation nor the lease can
 retract it. Native ordering semantics and the at-least-once contract remain unchanged. Strict fencing of native

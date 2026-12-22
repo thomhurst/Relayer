@@ -439,9 +439,10 @@ Use the manager instead of your own SQL to make a parked row pending again. If y
 dead copy, redrive fails for that row while it is pending. If the row parks again, its copy is replaced
 with the latest contents, error, attempt count and failure time.
 
-Completion requires the same token and an unexpired claim. Cancellation, connection loss or
+Completion requires the same token and an unexpired claim. An expired deadline, connection loss or
 uncertain completion rolls back the batch; broker sends can be duplicated. Delivery remains
-at least once. Shutdown releases this member's leases after outstanding sends finish; crashes
+at least once. A normal shutdown cancels the send in progress, commits the messages that the broker
+already accepted and leaves the interrupted message ready for the next worker. Shutdown releases this member's leases after outstanding sends finish; crashes
 leave leases to expire. Ordered rows are polled after restart. Register the separate maintenance
 worker below for unordered recovery and retention. This registration also enables ordered
 [scheduled sends](#scheduled-sends).

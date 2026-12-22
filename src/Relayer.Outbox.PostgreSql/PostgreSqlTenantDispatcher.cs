@@ -231,9 +231,10 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                     return;
                 }
 
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                using var turn = new CancellationTokenSource();
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, turn.Token);
                 var turnStarted = Stopwatch.GetTimestamp();
-                OrderedLaneWorker.ScheduleTimeout(deadline, _turnTimerDelay, CancelAfter);
+                OrderedLaneWorker.ScheduleTimeout(turn, _turnTimerDelay, CancelAfter);
 
                 try
                 {
@@ -258,7 +259,7 @@ internal sealed partial class PostgreSqlTenantDispatcher : BackgroundService
                                     await store.Maintenance.SweepAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token).ConfigureAwait(false);
                                     break;
                                 case 2:
-                                    await store.Ordered.DispatchPassAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token, CancelAfter).ConfigureAwait(false);
+                                    await store.Ordered.DispatchPassAsync(_options.TurnTimeout - Stopwatch.GetElapsedTime(turnStarted), deadline.Token, CancelAfter, turn.Token).ConfigureAwait(false);
                                     break;
                                 case 3 when DateTimeOffset.UtcNow >= store.NextCleanup:
                                     await store.Maintenance.CleanupAsync(deadline.Token).ConfigureAwait(false);

@@ -124,9 +124,9 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
         return _coordinator.RebalanceAsync(token);
     }
 
-    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, int slot, CancellationToken token)
+    ValueTask<int> IOrderedLaneWorker.DispatchLaneAsync(int lane, int slot, OrderedBatchCancellation cancellation)
     {
-        return DispatchLaneAsync(lane, token);
+        return DispatchLaneAsync(lane, cancellation);
     }
 
     ValueTask IOrderedLaneWorker.ReleaseAsync(CancellationToken token)
@@ -172,15 +172,15 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
     // One connection and lease-row transaction lock per batch. Never run concurrent sends within a lane.
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken)
+    internal async ValueTask<int> DispatchLaneAsync(int lane, OrderedBatchCancellation cancellation)
     {
         var started = _timeProvider.GetTimestamp();
         // Reserve half the hard deadline for the final admitted send and its database commit.
         var admissionBudget = _options.LeaseDuration / 4;
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenConnectionAsync(cancellation.Send).ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellation.Send).ConfigureAwait(false);
 
-        if (!await _coordinator.AcquireAsync(connection, transaction, lane, cancellationToken).ConfigureAwait(false))
+        if (!await _coordinator.AcquireAsync(connection, transaction, lane, cancellation.Send).ConfigureAwait(false))
         {
             return 0;
         }
@@ -191,11 +191,16 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
 
         try
         {
-            count = await _lane.ReadAsync(connection, transaction, lane, _rows, cancellationToken).ConfigureAwait(false);
+            count = await _lane.ReadAsync(connection, transaction, lane, _rows, cancellation.Send).ConfigureAwait(false);
 
             for (var index = 0; index < count; index++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                cancellation.Batch.ThrowIfCancellationRequested();
+
+                if (cancellation.StopRequested)
+                {
+                    break;
+                }
 
                 if (_timeProvider.GetElapsedTime(started) >= admissionBudget)
                 {
@@ -205,7 +210,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
                 var row = _rows[index];
                 var claim = new OutboxClaim(row.Id, Guid.NewGuid());
 
-                if (!await _lane.ClaimAsync(connection, transaction, claim, cancellationToken).ConfigureAwait(false))
+                if (!await _lane.ClaimAsync(connection, transaction, claim, cancellation.Batch).ConfigureAwait(false))
                 {
                     break;
                 }
@@ -217,19 +222,29 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
                     var prepared = Prepare(row, _transports, _capabilities);
                     preparedForSend = true;
                     _instrumentation?.RecordOutboxDispatchLag(_timeProvider.GetUtcNow() - row.CreatedAt);
-                    await prepared.Transport.SendAsync(prepared.Message, cancellationToken).ConfigureAwait(false);
+                    await prepared.Transport.SendAsync(prepared.Message, cancellation.Send).ConfigureAwait(false);
                 }
-                catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception error) when (!cancellation.Send.IsCancellationRequested)
                 {
                     DispatchFailed(_logger, error);
                     // Null counts the failure against the attempt limit.
-                    FailureAction? action = preparedForSend
-                        ? await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1, row.TenantId, row.Message, cancellationToken).ConfigureAwait(false)
-                        : null;
+                    FailureAction? action;
+
+                    try
+                    {
+                        action = preparedForSend
+                            ? await _failures.ClassifyAsync(error, row.Id, row.MessageType, row.Attempts + 1, row.TenantId, row.Message, cancellation.Send).ConfigureAwait(false)
+                            : null;
+                    }
+                    catch (OperationCanceledException) when (cancellation.StopRequested)
+                    {
+                        await _lane.ReleaseClaimAsync(connection, transaction, claim, cancellation.Batch).ConfigureAwait(false);
+                        break;
+                    }
 
                     if (action == FailureAction.Discard)
                     {
-                        if (!await _lane.DiscardAsync(connection, transaction, claim, cancellationToken).ConfigureAwait(false))
+                        if (!await _lane.DiscardAsync(connection, transaction, claim, cancellation.Batch).ConfigureAwait(false))
                         {
                             throw new InvalidOperationException("Ordered outbox claim expired while discarding a failed send.", error);
                         }
@@ -240,8 +255,8 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
 
                     var permanent = action == FailureAction.DeadLetter;
                     var recorded = action == FailureAction.Retry
-                        ? await _lane.RetryAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken).ConfigureAwait(false)
-                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellationToken, permanent).ConfigureAwait(false);
+                        ? await _lane.RetryAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellation.Batch).ConfigureAwait(false)
+                        : await _lane.FailAsync(connection, transaction, claim, OutboxErrorText.Describe(error), cancellation.Batch, permanent).ConfigureAwait(false);
 
                     if (!recorded)
                     {
@@ -255,8 +270,15 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
 
                     break;
                 }
+                catch (Exception) when (cancellation.StopRequested)
+                {
+                    // The broker did not confirm this message. Leave it ready for the next worker and commit the ones before it.
+                    await _lane.ReleaseClaimAsync(connection, transaction, claim, cancellation.Batch).ConfigureAwait(false);
+                    break;
+                }
+
                 // Do not advance to another row after an uncertain completion. Rollback safely permits duplicates.
-                if (!await _lane.CompleteAsync(connection, transaction, claim, cancellationToken).ConfigureAwait(false))
+                if (!await _lane.CompleteAsync(connection, transaction, claim, cancellation.Batch).ConfigureAwait(false))
                 {
                     throw new InvalidOperationException("Ordered outbox claim expired after native send. The batch remains available for recovery.");
                 }
@@ -264,7 +286,7 @@ internal sealed partial class SqlServerOrderedDispatcher : BackgroundService, IO
                 sent++;
             }
 
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellation.Batch).ConfigureAwait(false);
             _instrumentation?.AddOutboxPending(-sent);
             _instrumentation?.ObserveOutboxSettlements(_rows, 0, sent);
 
