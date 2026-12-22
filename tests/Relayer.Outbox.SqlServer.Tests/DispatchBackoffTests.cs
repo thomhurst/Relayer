@@ -1,7 +1,9 @@
 using System.Diagnostics.Metrics;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Relayer.Tests;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -96,10 +98,12 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
         await data.Create();
         await data.Insert(Guid.CreateVersion7(), DateTimeOffset.UtcNow.AddDays(-1), mode == "ordered" ? 0 : null, orderedHeaders: true);
         var transport = new Transport();
-        using var ordered = Ordered(data, transport);
-        await Dispatch(mode, data, transport, ordered);
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var ordered = Ordered(data, transport, loggers);
+        await Dispatch(mode, data, transport, ordered, loggers);
         await Assert.That((await Read(data)).Error).IsEqualTo("System.IO.IOException: broker offline");
-        await Dispatch(mode, data, transport, ordered);
+        await Dispatch(mode, data, transport, ordered, loggers);
 
         if (mode == "ordered")
         {
@@ -110,6 +114,12 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
             await Assert.That(await Count(data.Table)).IsEqualTo(0L);
             await Assert.That(await Count(SqlServerOutboxSchema.DeadTable(data.Options))).IsEqualTo(1L);
         }
+
+        (LogLevel, string?)[] expected = throwing
+            ? [(LogLevel.Error, "predicate failed"), (LogLevel.Error, "predicate failed")]
+            : [];
+        await Assert.That(logs.Take("PredicateFailed").Select(static entry => (entry.Level, entry.Exception?.Message)))
+            .IsEquivalentTo(expected);
     }
 
     [Test]
@@ -270,7 +280,7 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
 
     private string ConnectionString => new SqlConnectionStringBuilder(database.ConnectionString) { InitialCatalog = "master" }.ConnectionString;
 
-    private SqlServerOrderedDispatcher Ordered(StoreData data, Transport transport)
+    private SqlServerOrderedDispatcher Ordered(StoreData data, Transport transport, ILoggerFactory? loggers = null)
     {
         return new(ConnectionString,
                 new()
@@ -280,10 +290,11 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
                     MaxDispatchAttempts = 2,
                     RetrySendFailure = data.Options.RetrySendFailure
                 },
-                [transport], NullLogger<SqlServerOrderedDispatcher>.Instance);
+                [transport], (loggers ?? NullLoggerFactory.Instance).CreateLogger<SqlServerOrderedDispatcher>());
     }
 
-    private async Task Dispatch(string mode, StoreData data, Transport transport, SqlServerOrderedDispatcher ordered)
+    private async Task Dispatch(string mode, StoreData data, Transport transport, SqlServerOrderedDispatcher ordered,
+        ILoggerFactory? loggers = null)
     {
         if (mode == "ordered")
         {
@@ -301,7 +312,8 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
                     MaxDispatchAttempts = 2,
                     RetrySendFailure = data.Options.RetrySendFailure
                 },
-                [transport], NullLogger<SqlServerMaintenanceWorker>.Instance);
+                [transport], NullLogger<SqlServerMaintenanceWorker>.Instance,
+                (loggers ?? NullLoggerFactory.Instance).CreateLogger<SqlServerDirectDispatcher>());
 
             try
             {
@@ -315,7 +327,8 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
             return;
         }
         // Use the actual commit-notification queue and drain it before inspecting durable state.
-        await using var services = new ServiceCollection().AddLogging().AddSingleton<ITransport>(transport)
+        await using var services = new ServiceCollection().AddLogging()
+            .AddSingleton(loggers ?? NullLoggerFactory.Instance).AddSingleton<ITransport>(transport)
             .AddRelayerSqlServerDirectDispatch("retry", ConnectionString, data.Options).BuildServiceProvider();
         var direct = services.GetRequiredKeyedService<SqlServerDirectDispatcher>("retry");
         var records = new OutboxRecord[1];

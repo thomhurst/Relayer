@@ -7,7 +7,9 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Relayer.HealthChecks;
+using Relayer.Tests;
 using Relayer.Transports;
+using TUnit.Assertions.Enums;
 
 namespace Relayer.Kafka.Tests;
 
@@ -287,11 +289,115 @@ public class KafkaHealthTests
         }
     }
 
+    [Test]
+    [ClassDataSource<KafkaHeaderSnapshotBroker>(Shared = SharedType.PerTestSession)]
+    public async Task Failed_receiver_disposal_after_failed_composition_is_logged_and_keeps_the_startup_error(KafkaHeaderSnapshotBroker broker)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        await broker.Started.WaitAsync(token);
+        var topic = TestContext.Current!.Isolation.GetIsolatedName("cleanup-failure").ToLowerInvariant();
+        var startupError = new InvalidOperationException("Composition failed on the last consumer.");
+        using var logs = new FirstDisposalFailure();
+        var builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders().AddProvider(logs);
+        builder.Services.AddSingleton(new KafkaHealthControl());
+        builder.Services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.UseJsonSerializer(KafkaReceiveJson.Default);
+            relayer.Kafka("events", kafka =>
+            {
+                kafka.TopologyMode = TopologyMode.None;
+                kafka.Options.Configure(options => options.BootstrapServers.Add(broker.Bootstrap));
+                kafka.Consume(topic, consumer =>
+                {
+                    consumer.Options.Group = topic + ".one";
+                    consumer.Handler<KafkaHealthHandler>();
+                });
+                kafka.Consume(topic, consumer =>
+                {
+                    consumer.Options.Group = topic + ".two";
+                    consumer.Handler<KafkaHealthHandler>();
+                });
+                kafka.Consume(topic, consumer =>
+                {
+                    consumer.Options.Group = topic + ".three";
+                    consumer.Handler<KafkaHealthHandler>();
+                    consumer.ConfigurePipeline(_ => throw startupError);
+                });
+            });
+        });
+        using var host = builder.Build();
+
+        var thrown = await Assert.That(() => host.StartAsync(token)).Throws<InvalidOperationException>();
+        await Assert.That(thrown).IsSameReferenceAs(startupError);
+
+        // Dekaf logs LogConsumerDisposed once for each disposed consumer.
+        var entries = logs.Entries.Take("LogConsumerDisposed", "LogCompositionCleanupFailed");
+        await Assert.That(entries.Select(static entry => entry.Event!)).IsEquivalentTo(
+            ["LogConsumerDisposed", "LogCompositionCleanupFailed", "LogConsumerDisposed", "LogConsumerDisposed"],
+            CollectionOrdering.Matching);
+        var failure = entries[1];
+        await Assert.That(failure.Level).IsEqualTo(LogLevel.Warning);
+        await Assert.That(failure.Message).Contains($"for {topic} in group {topic}.one after");
+        // The logger factory wraps an exception that a provider throws.
+        await Assert.That(failure.Exception?.InnerException).IsSameReferenceAs(logs.Error);
+    }
+
     private static async Task WaitForIdleAsync(IConsumerHealthProvider adapter, IConsumerDefinition consumer, CancellationToken token)
     {
         while ((await adapter.GetStateAsync(consumer, token)) is not { IsIdle: true })
         {
             await Task.Delay(10, token);
+        }
+    }
+
+    // Dekaf writes its last disposal log after it has released the consumer. A provider that throws there
+    // makes the native disposal fail without a test hook and without leaking the consumer.
+    private sealed class FirstDisposalFailure : ILoggerProvider, ILogger
+    {
+        private int _failed;
+
+        internal LogCapture Entries
+        {
+            get;
+        } = new();
+
+        internal IOException Error
+        {
+            get;
+        } = new("disposal failed");
+
+        public ILogger CreateLogger(string categoryName)
+        {
+            return this;
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+        {
+            return null;
+        }
+
+        public bool IsEnabled(LogLevel logLevel)
+        {
+            return true;
+        }
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Log(logLevel, eventId, state, exception, formatter);
+
+            if (eventId.Name == "LogConsumerDisposed" && Interlocked.Exchange(ref _failed, 1) == 0)
+            {
+                throw Error;
+            }
+        }
+
+        public void Dispose()
+        {
+            Entries.Dispose();
         }
     }
 
