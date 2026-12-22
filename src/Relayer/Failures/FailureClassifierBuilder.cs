@@ -11,7 +11,8 @@ public sealed class FailureClassifierBuilder
     /// <summary>Adds a rule for an exception type and its derived types.</summary>
     /// <remarks>
     /// The first matching rule whose optional predicate returns true wins, including for permanent contract failures.
-    /// Predicates must support concurrent calls. A predicate exception propagates without a settlement decision.
+    /// Predicates must support concurrent calls. A predicate exception propagates from <see cref="IFailureClassifier.Classify"/>.
+    /// A consumer logs it and lets <see cref="DefaultFailureClassifier"/> decide on the original error.
     /// </remarks>
     public FailureClassifierBuilder On<TException>(FailureAction action,
         Func<TException, MessageContext, bool>? predicate = null) where TException : Exception

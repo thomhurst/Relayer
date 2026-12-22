@@ -126,7 +126,7 @@ public sealed class ConsumePipelineBuilder
             checked(consumer.BatchSize * consumer.Concurrency), _failures, _telemetry, _settlement, _tracing,
             validateSettlementRequest: _validateSettlementRequest)
         {
-            BatchExecution = new BatchExecution(_scopes, batch, identity, consumer, _failure, _classifier, _failures, activitySource, _tracing,
+            BatchExecution = new BatchExecution(_scopes, batch, identity, consumer, _failure, _failures, activitySource, _tracing,
                 additional.Count == 0 ? null : additional.ToFrozenSet(), _batchItemSettled, transaction)
         };
     }

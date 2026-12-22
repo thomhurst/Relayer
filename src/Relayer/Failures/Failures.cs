@@ -19,6 +19,10 @@ public enum FailureAction
 public interface IFailureClassifier
 {
     /// <summary>Classifies <paramref name="exception"/> raised while handling the message in <paramref name="context"/>.</summary>
+    /// <remarks>
+    /// When this throws or returns an undefined action, a consumer logs the error and lets <see cref="Relayer.Pipeline.DefaultFailureClassifier"/>
+    /// decide on <paramref name="exception"/>. Cancellation of the delivery still propagates.
+    /// </remarks>
     FailureAction Classify(Exception exception, MessageContext context);
 }
 

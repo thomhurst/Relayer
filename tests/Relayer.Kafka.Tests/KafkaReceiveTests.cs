@@ -15,6 +15,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Relayer.Testing;
+using Relayer.Tests;
 using Relayer.Transports;
 
 namespace Relayer.Kafka.Tests;
@@ -351,6 +352,45 @@ public class KafkaReceiveTests
         await using var admin = new AdminClientBuilder().WithBootstrapServers(fixture.Bootstrap).Build();
         var latest = await admin.ListOffsetsAsync([new() { TopicPartition = deadLetter, Spec = OffsetSpec.Latest }], cancellationToken: token);
         await Assert.That(latest[deadLetter].Offset).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Failing_classifier_dead_letters_the_record_and_the_consumer_handles_the_next_one()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        await Broker.Started.WaitAsync(token);
+        await using var fixture = await KafkaFixture.CreateAsync(tracing, Broker.Bootstrap, Topic(), token);
+        var control = new KafkaReceiveControl();
+        using var logs = new LogCapture();
+        var classifier = new FailureClassifierBuilder()
+            .On<InvalidOperationException>(FailureAction.Discard, static (_, _) => throw new FormatException("classifier failed")).Build();
+        using var host = BuildHost(fixture.Bootstrap, fixture.Destination, control, raw: consumer => consumer.Classify(classifier), logs: logs);
+        await host.StartAsync(token);
+        await fixture.Transport.StartAsync(token);
+        var receiver = host.Services.GetRequiredKeyedService<KafkaProducerTransport>("events").Consumers[0];
+        await fixture.Transport.SendAsync(Message(fixture.Destination, 2), token);
+        await fixture.Transport.SendAsync(Message(fixture.Destination, 3), token);
+        await Assert.That(await control.ReadHandledAsync(receiver.Completion, token)).IsEqualTo(3);
+        await host.StopAsync(token);
+
+        // The first attempt and its one in-process retry each fail and are classified.
+        await Assert.That(logs.Take("ClassificationFailed").Select(static entry => entry.Exception!.Message))
+            .IsEquivalentTo(["classifier failed", "classifier failed"]);
+        await using var dead = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
+            .WithAutoOffsetReset(AutoOffsetReset.Earliest).WithOffsetCommitMode(OffsetCommitMode.Manual).Build();
+        dead.Assign(new TopicPartition(fixture.Destination + ".dead-letter", 0));
+        await dead.InitializeAsync(token);
+        var copy = (await dead.ConsumeOneAsync(TimeSpan.FromSeconds(30), token))!.Value;
+        await Assert.That(Encoding.UTF8.GetString(copy.Value)).IsEqualTo("{\"Number\":2}");
+        var history = copy.Headers.First(header => header.Key == FailureHeaders.History).GetValueAsString();
+        await Assert.That(history).Contains("poison record");
+        await Assert.That(history).DoesNotContain("classifier failed");
+        await using var offsets = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
+            .WithGroupId(fixture.Destination).WithOffsetCommitMode(OffsetCommitMode.Manual).WithAutoOffsetStore(false).Build();
+        await offsets.InitializeAsync(token);
+        await Assert.That(await offsets.GetCommittedOffsetAsync(new(fixture.Destination, 0), token)).IsEqualTo(2L);
     }
 
     [Test]
@@ -766,7 +806,8 @@ public class KafkaReceiveTests
 
     private static IHost BuildHost(string bootstrap, string destination, KafkaReceiveControl control, bool missingDeadLetter = false,
         bool healthySibling = false, CircuitClock? circuitClock = null, bool circuitRetry = false, int concurrency = 1,
-        bool unacknowledgedProducer = false, bool configureProducer = true, bool observe = false, Action<IConsumerBuilder>? raw = null)
+        bool unacknowledgedProducer = false, bool configureProducer = true, bool observe = false, Action<IConsumerBuilder>? raw = null,
+        LogCapture? logs = null)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
@@ -775,6 +816,12 @@ public class KafkaReceiveTests
             options.SingleLine = true;
             options.TimestampFormat = "HH:mm:ss.fff ";
         });
+
+        if (logs is not null)
+        {
+            builder.Logging.AddProvider(logs);
+        }
+
         builder.Services.Configure<HostOptions>(options => options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore);
         builder.Services.AddSingleton(control);
 

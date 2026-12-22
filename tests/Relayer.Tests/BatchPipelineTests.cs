@@ -440,12 +440,89 @@ public class BatchPipelineTests
         }
     }
 
+    [Test]
+    [Arguments(false, 0)]
+    [Arguments(false, 2)]
+    [Arguments(true, 0)]
+    [Arguments(true, 2)]
+    public async Task Failing_classifier_is_logged_and_the_default_policy_handles_each_original_error(bool undefined, int retries)
+    {
+        await using var provider = Provider();
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = static (batch, _) => new(Fail(batch.Items.Single(static item => item.Context.MessageId == "1"), new ApplicationException("item failed")));
+        var input = Input(3);
+        // Fails before the handler, so it is classified on its own path.
+        input[2] = input[2] with
+        {
+            Type = "unknown;v=1"
+        };
+        var logger = new TelemetryTests.Logger();
+        using var instrumentation = new RelayerInstrumentation(new TelemetryTests.LoggerFactory(logger));
+        var classifier = new FailureClassifierTests.Faulty(undefined);
+        var receive = CountedPipeline(provider, instrumentation, new()
+        {
+            RetryDelays = new TimeSpan[retries]
+        }, static _ =>
+        {
+        }, classifier);
+        var output = new Disposition[3];
+        await receive.ProcessBatchAsync(input, output);
+
+        await Assert.That(control.Scopes.Count).IsEqualTo(retries + 1);
+        await Assert.That(output[0].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(output[1].Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(output[1].DeadLetter.Description).Contains("item failed");
+        await Assert.That(output[2].Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(output[2].DeadLetter.Description).Contains("unknown");
+        var classification = logger.Entries.Where(static entry => entry.Id.Id == 3).ToArray();
+        await Assert.That(classification.All(entry => entry.Exception!.Message == classifier.Message)).IsTrue();
+        await Assert.That(classification.Select(static entry => (string)entry.Scope["MessageId"]!))
+            .IsEquivalentTo(["2", .. Enumerable.Repeat("1", retries + 1)]);
+        await Assert.That(logger.Entries.Count(static entry => entry.Id.Id == 1)).IsEqualTo(classification.Length);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task Cancellation_while_classifying_a_batch_propagates_without_a_decision(bool delivery, bool beforeHandler)
+    {
+        await using var provider = Provider();
+        provider.GetRequiredService<Control>().Invoke = static (batch, _) => new(Fail(batch.Items[0], new ApplicationException("item failed")));
+        using var cancellation = new CancellationTokenSource();
+        var logger = new TelemetryTests.Logger();
+        using var instrumentation = new RelayerInstrumentation(new TelemetryTests.LoggerFactory(logger));
+        var consumer = CountedConsumer(provider, instrumentation, new()
+        {
+            RetryDelays = new TimeSpan[2]
+        }, static _ =>
+        {
+        }, new FailureClassifierTests.Cancelling(cancellation));
+        var message = new ConsumeMessage
+        {
+            MessageId = "id",
+            MessageType = new(beforeHandler ? "unknown" : "batch.payload", 1),
+            Body = new(new byte[] { 1 })
+        };
+        using var context = consumer.RentContext(message, delivery ? cancellation.Token : default);
+        await Assert.That(async () => await consumer.ProcessBatchAsync(new[] { context }, delivery ? default : cancellation.Token))
+            .Throws<OperationCanceledException>();
+        await Assert.That(logger.Entries.Select(static entry => entry.Id.Id)).IsEquivalentTo([1]);
+    }
+
     private static ReceivePipeline<Incoming, Binding> CountedPipeline(ServiceProvider provider, RelayerInstrumentation instrumentation,
-        FailureOptions options, Action<ConsumePipelineBuilder> configure)
+        FailureOptions options, Action<ConsumePipelineBuilder> configure, IFailureClassifier? classifier = null)
+    {
+        return new(CountedConsumer(provider, instrumentation, options, configure, classifier), new HeaderNames(), 8);
+    }
+
+    private static ConsumePipeline CountedConsumer(ServiceProvider provider, RelayerInstrumentation instrumentation,
+        FailureOptions options, Action<ConsumePipelineBuilder> configure, IFailureClassifier? classifier = null)
     {
         var failures = new FailurePipeline(provider, "test", "source", "consumer", options, static _ => new("source", new byte[] { 1 }));
         var builder = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures);
+            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures, classifier);
         builder.Telemetry(instrumentation.CreateEndpoint(new()
         {
             System = "test",
@@ -453,8 +530,7 @@ public class BatchPipelineTests
             ConsumerGroup = "consumer"
         }));
         configure(builder);
-        var consumer = builder.BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
-        return new(consumer, new HeaderNames(), 8);
+        return builder.BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
     }
 
     [Test]

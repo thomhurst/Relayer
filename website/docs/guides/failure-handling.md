@@ -71,6 +71,8 @@ var classifier = new FailureClassifierBuilder()
 
 Rules match the declared exception type and its derived types, in registration order. The first matching rule whose predicate returns true wins. Unmatched failures fall back to `DefaultFailureClassifier`, or to a custom `IFailureClassifier` passed to `Build`. Predicates must be thread-safe.
 
+If a predicate or a custom `IFailureClassifier` throws, or returns an undefined `FailureAction`, the consumer logs that error and `DefaultFailureClassifier` decides on the handler's original error. Your configured retries, redelivery and dead-lettering then apply, and the dead-letter metadata describes the handler's error. The log entry has [event ID 3](telemetry.md). Cancellation of the delivery is not a classifier failure and still propagates. Calling `Classify` directly, for example in a unit test, still throws.
+
 If a custom rule retries `MessageEnvelopeException`, an in-process retry checks the missing required header or invalid failure counter again before invoking a handler. An unchanged malformed delivery follows the configured failure policy after the in-process retries are exhausted.
 
 ## Retries, redelivery and dead-letters

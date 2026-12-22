@@ -9,6 +9,9 @@ internal static partial class ConsumeLog
     [LoggerMessage(1, LogLevel.Error, "Message processing failed. TraceId={TraceId} SpanId={SpanId}.")]
     internal static partial void Failed(ILogger logger, Exception exception, string? traceId, string? spanId);
 
+    [LoggerMessage(3, LogLevel.Error, "The failure classifier failed. The default classifier decides on the original error. TraceId={TraceId} SpanId={SpanId}.")]
+    internal static partial void ClassificationFailed(ILogger logger, Exception exception, string? traceId, string? spanId);
+
     // Snapshot only for an emitted failure. Providers can retain it after the context returns to its pool.
     internal static IReadOnlyList<KeyValuePair<string, object?>> CreateScope(DefaultMessageContext context)
     {

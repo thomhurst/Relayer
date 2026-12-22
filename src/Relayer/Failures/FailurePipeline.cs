@@ -372,11 +372,6 @@ public sealed class FailurePipeline
     {
         context.CancellationToken.ThrowIfCancellationRequested();
 
-        if (!Enum.IsDefined(action))
-        {
-            throw new InvalidOperationException("IFailureClassifier returned an undefined FailureAction.");
-        }
-
         if (action == FailureAction.Discard)
         {
             context.FailureDisposition = Disposition.Complete;

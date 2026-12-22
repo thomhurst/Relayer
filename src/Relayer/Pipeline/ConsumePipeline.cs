@@ -76,6 +76,7 @@ public sealed partial class ConsumePipeline
     private readonly FrozenDictionary<MessageType, ConsumeDelegate> _dispatch;
     private readonly ConsumeFailureDelegate _failure;
     private readonly IFailureClassifier _classifier;
+    private readonly DefaultFailureClassifier _fallbackClassifier = new();
     private readonly FailurePipeline? _failures;
     private readonly ConsumeDelegate? _pipeline;
     private readonly bool _hasTombstoneHandlers;
@@ -365,6 +366,32 @@ public sealed partial class ConsumePipeline
 
     internal ConsumeDelegate? Settlement => _settlement;
 
+    // The classifier is application code. Its own error must not replace the handler's error or leave the message without a decision.
+    internal FailureAction Classify(DefaultMessageContext context, Exception error, CancellationToken batchCancellation = default)
+    {
+        try
+        {
+            var action = _classifier.Classify(error, context);
+
+            if (Enum.IsDefined(action))
+            {
+                return action;
+            }
+
+            Log(context, new InvalidOperationException("IFailureClassifier returned an undefined FailureAction."), classification: true);
+        }
+        catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested || batchCancellation.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception classificationError)
+        {
+            Log(context, classificationError, classification: true);
+        }
+
+        return _fallbackClassifier.Classify(error, context);
+    }
+
     internal void LogFailure(DefaultMessageContext context, Exception error)
     {
         if (ReferenceEquals(context.LoggedSettlementError, error))
@@ -380,6 +407,11 @@ public sealed partial class ConsumePipeline
             return;
         }
 
+        Log(context, error, classification: false);
+    }
+
+    private void Log(DefaultMessageContext context, Exception error, bool classification)
+    {
         try
         {
             if (_logger?.IsEnabled(LogLevel.Error) != true)
@@ -389,7 +421,17 @@ public sealed partial class ConsumePipeline
 
             using var scope = _logger.BeginScope(ConsumeLog.CreateScope(context));
             var activity = Activity.Current;
-            ConsumeLog.Failed(_logger, error, activity?.TraceId.ToString(), activity?.SpanId.ToString());
+            var traceId = activity?.TraceId.ToString();
+            var spanId = activity?.SpanId.ToString();
+
+            if (classification)
+            {
+                ConsumeLog.ClassificationFailed(_logger, error, traceId, spanId);
+            }
+            else
+            {
+                ConsumeLog.Failed(_logger, error, traceId, spanId);
+            }
         }
         catch (Exception)
         {
