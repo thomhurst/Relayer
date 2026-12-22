@@ -14,7 +14,7 @@ Relayer is in early development. The [proposed 1.0 compatibility checklist](cont
 
 - [Aspire integration](guides/aspire.md): explicit Kafka and Service Bus connection wiring, existing health probes and OpenTelemetry dashboard export, with a runnable AppHost sample. Outbox resources use the existing store adapters.
 
-- [Kafka, Service Bus, Amazon SQS, RabbitMQ, Google Pub/Sub and NATS JetStream consumer failure circuits](guides/failure-handling.md#consumer-circuit-breaking): Kafka held records with native backpressure, Service Bus processor stop/drain/restart, paused SQS polling (also for batch handlers), RabbitMQ consumer cancel/resume (also for batch handlers), Pub/Sub subscriber stop/restart (also for batch handlers) and paused NATS pulls, retained failures, one half-open probe and endpoint state metrics.
+- [Kafka, Service Bus, Amazon SQS, RabbitMQ, Google Pub/Sub and NATS JetStream consumer failure circuits](guides/failure-handling.md#consumer-circuit-breaking): Kafka held records with native backpressure, Service Bus processor stop/drain/restart, paused SQS polling (also for batch handlers), RabbitMQ consumer cancel/resume (also for batch handlers), Pub/Sub subscriber stop/restart (also for batch handlers) and paused NATS pulls (also for batch handlers), retained failures, one half-open probe and endpoint state metrics.
 
 - [PostgreSQL CDC dispatch](reference/postgres-cdc.md): native logical replication wakes unordered recovery; persistent slots and startup catch-up retain at-least-once delivery. Maintenance handles retries and schedules. SQL Server CDC remains planned.
 

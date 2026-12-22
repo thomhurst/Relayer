@@ -316,7 +316,7 @@ public sealed class NatsBatchHandlerTests
         await using var native = await fixture.ProvisionAsync(token);
         var consumer = await new NatsJSContext(native).GetConsumerAsync(fixture.Stream, "worker", token);
         using var pull = new CancellationTokenSource();
-        using var receiver = new NatsBatchReceiver(consumer, fixture.Requests(5, TimeSpan.FromSeconds(25)), pull.Token);
+        using var receiver = new NatsBatchReceiver(consumer, fixture.Requests(5, TimeSpan.FromSeconds(25)), pull.Token, pull.Token);
         var receiving = receiver.ReceiveAsync().AsTask();
         await fixture.PublishAsync(1, 2, token);
 
@@ -449,7 +449,6 @@ public sealed class NatsBatchHandlerTests
     [Arguments("heartbeat", "IdleHeartbeat to at most half")]
     [Arguments("idle-expires", "Expires to at least 1 second")]
     [Arguments("idle-heartbeat", "IdleHeartbeat to at most half")]
-    [Arguments("circuit", "remove CircuitBreaker")]
     [Arguments("single-handler", "Batch requires exactly one IBatchHandler<TMessage>")]
     [Arguments("no-batch", "Add Batch(maxSize, maxWait)")]
     public async Task Unsupported_declarations_fail_at_startup_and_name_the_fix(string scenario, string fix)
@@ -478,7 +477,6 @@ public sealed class NatsBatchHandlerTests
                     "idle-heartbeat" => settings with { Expires = s_second * 4, IdleHeartbeat = s_second * 3 },
                     _ => settings
                 };
-                consumer.Options.CircuitBreaker = scenario == "circuit" ? new() : null;
             });
 
         await Assert.That(async () => await host.StartAsync()).Throws<Exception>().WithMessageContaining(fix);

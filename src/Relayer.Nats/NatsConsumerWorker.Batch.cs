@@ -38,6 +38,12 @@ internal sealed partial class NatsConsumerWorker
             return default;
         }
 
+        // Only an open circuit selects Redeliver, as for single messages.
+        if (feature.Disposition.Kind == DispositionKind.Redeliver && _circuit is not null)
+        {
+            return ReturnBatchItemAsync(feature.Message, context.CancellationToken);
+        }
+
         if (feature.Disposition.Kind != DispositionKind.Complete)
         {
             throw new NotSupportedException(UnsupportedSettlement);
@@ -79,6 +85,32 @@ internal sealed partial class NatsConsumerWorker
         }
     }
 
+    // Returns a message of a failed or rejected batch while the circuit is not closed.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ReturnBatchItemAsync(NatsDelivery delivery, CancellationToken token)
+    {
+        // The server offers a returned message to any open request, and a fetch that is being cancelled would discard it
+        // until AckWait. So wait until the fetches of this consumer that the pause cancelled have ended. After a short break,
+        // the circuit can open again during that wait and cancel newer fetches.
+        while (Volatile.Read(ref _circuitFetchesEnded) is { IsCompleted: false } ended)
+        {
+            await ended.WaitAsync(token).ConfigureAwait(false);
+        }
+
+        using var activity = _nak!.Start();
+
+        try
+        {
+            await delivery.Message.NakAsync(s_confirmed, token).ConfigureAwait(false);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            MessageOperationTracing.Fail(activity, "_OTHER");
+            throw;
+        }
+    }
+
     internal static void ValidateBatch(ConsumerConfig config, NatsBatchRequests batch, string stream, string name)
     {
         var location = $"NATS consumer '{stream}/{name}'";
@@ -109,16 +141,40 @@ internal sealed partial class NatsConsumerWorker
         }
     }
 
-    private async Task ReceiveBatchesAsync(INatsJSConsumer consumer, NatsBatchRequests batch, int loop, CancellationToken pull, CancellationToken processing)
+    private async Task ReceiveBatchesAsync(INatsJSConsumer consumer, NatsBatchRequests batch, int loop, bool probe, NatsPullWindow? window,
+        CancellationToken stopping, CancellationToken processing)
     {
+        var pull = window?.Token ?? stopping;
         var active = _active;
         var dispositions = new Disposition[batch.Size];
-        using var receiver = new NatsBatchReceiver(consumer, batch, pull);
+        using var receiver = new NatsBatchReceiver(consumer, batch, pull, stopping, probe);
 
         while (!pull.IsCancellationRequested)
         {
-            if (await receiver.ReceiveAsync().ConfigureAwait(false) == 0)
+            if (window?.TryEnter() == false)
             {
+                return;
+            }
+
+            int count;
+
+            try
+            {
+                count = await receiver.ReceiveAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                window?.Leave();
+            }
+
+            if (count == 0)
+            {
+                if (probe && !_circuit!.IsProbeAvailable)
+                {
+                    // A batch that was already on its way tested recovery instead.
+                    return;
+                }
+
                 continue;
             }
 
@@ -147,6 +203,11 @@ internal sealed partial class NatsConsumerWorker
                 {
                     Volatile.Write(ref active[loop], 0);
                 }
+            }
+
+            if (probe)
+            {
+                return;
             }
         }
     }

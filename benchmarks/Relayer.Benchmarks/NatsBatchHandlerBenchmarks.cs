@@ -85,7 +85,7 @@ public class NatsBatchHandlerBenchmarks
             .SettleBatchConcurrently(worker.SettleBatchItemAsync, NatsConsumerWorker.BatchItemSettled)
             .BuildBatch(_provider.GetRequiredService<HandlerRegistry>().Descriptors.Single(definition.Selects), definition);
         _receive = new(pipeline, new("ce-"), BatchSize);
-        _receiver = new(_consumer, NatsBatchRequests.Create(definition)!, _stop.Token);
+        _receiver = new(_consumer, NatsBatchRequests.Create(definition)!, _stop.Token, _stop.Token);
     }
 
     [IterationSetup]

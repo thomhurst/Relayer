@@ -105,6 +105,8 @@ Failures are handled per message. Items marked with `item.Fail(error)`, unreadab
 
 When the host stops, the consumer stops fetching and finishes the batch that it has received. If a batch is still filling, Relayer gives it up to one second to finish and then handles what arrived. A message that the server sends at the moment when an idle consumer stops can return after `AckWait`.
 
+A batch consumer can use a [circuit breaker](#consumer-failure-circuit), which counts each message of a batch.
+
 Startup rejects combinations that batches do not support:
 
 - a wait between zero and one second
@@ -112,7 +114,6 @@ Startup rejects combinations that batches do not support:
 - an `IdleHeartbeat` in `Settings` above half of the batch wait, or of `Expires` with a wait of `TimeSpan.Zero`
 - a size above the durable consumer's `MaxBatch` or `MaxAckPending`, or a wait above its `MaxExpires`. With a wait of `TimeSpan.Zero`, the idle request must fit: set `Expires` in `Settings` to at most `MaxExpires` when that limit is below 30 seconds.
 - a durable consumer with the pinned-client priority policy
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings

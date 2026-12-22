@@ -6,16 +6,17 @@ using Relayer.Transports;
 namespace Relayer.Nats;
 
 // Pauses by cancelling the token of the native ConsumeAsync call, which drains it. Resumes with a new call on the same
-// durable consumer. The core policy decides when.
+// durable consumer. Batch consumers cancel and restart their native fetches instead. The core policy decides when.
 internal sealed partial class NatsConsumerWorker
 {
     private ConsumerCircuit? _circuit;
     private EndpointTelemetry? _circuitTelemetry;
     private MessageOperationTracing? _nak;
     private TaskCompletionSource _circuitChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    // Stops the pull enumerations that started while the circuit was closed or half-open. It has no timer or linked
-    // token, so it needs no disposal.
-    private CancellationTokenSource? _circuitPull;
+    // Stops the pulls that started while the circuit was closed or half-open.
+    private NatsPullWindow? _circuitPull;
+    // Completes when no fetch of a batch consumer is left from before the last pause, or from an earlier one.
+    private Task _circuitFetchesEnded = Task.CompletedTask;
     // 1 while a loop pulls the message that tests recovery.
     private int _probePulling;
 
@@ -45,7 +46,11 @@ internal sealed partial class NatsConsumerWorker
         if (opened)
         {
             // Runs before the failed message returns to the stream, so idle loops have already been told to stop pulling.
-            Interlocked.Exchange(ref _circuitPull, new())!.Cancel();
+            var window = Interlocked.Exchange(ref _circuitPull, new())!;
+            // A short break can end, and its probe can fail, before the fetches of the previous pause have ended.
+            var earlier = Volatile.Read(ref _circuitFetchesEnded);
+            Volatile.Write(ref _circuitFetchesEnded, earlier.IsCompleted ? window.Ended : Task.WhenAll(earlier, window.Ended));
+            window.Cancel();
         }
 
         Interlocked.Exchange(ref _circuitChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
@@ -66,7 +71,8 @@ internal sealed partial class NatsConsumerWorker
         {
             // Read both before the state, so a change after the state is read still ends the enumeration or the wait.
             var changed = Volatile.Read(ref _circuitChanged).Task;
-            var receive = Volatile.Read(ref _circuitPull)!.Token;
+            var window = Volatile.Read(ref _circuitPull)!;
+            var receive = window.Token;
 
             // Read after the token: CancelPullAsync cancels this token first, then the current circuit token.
             if (pull.IsCancellationRequested)
@@ -89,7 +95,7 @@ internal sealed partial class NatsConsumerWorker
 
             try
             {
-                await ReceiveAsync(consumer, probe ? probeSettings : settings, loop, probe, receive, processing).ConfigureAwait(false);
+                await (_batch is not null ? ReceiveBatchesAsync(consumer, _batch, loop, probe, window, pull, processing) : ReceiveAsync(consumer, probe ? probeSettings : settings, loop, probe, receive, processing)).ConfigureAwait(false);
 
                 if (!probe && !receive.IsCancellationRequested)
                 {
