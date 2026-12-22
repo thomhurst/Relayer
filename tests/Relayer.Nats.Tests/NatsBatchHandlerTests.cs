@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
@@ -81,6 +82,21 @@ public sealed class NatsBatchHandlerTests
         var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token);
         using var host = fixture.Host(5, s_second * 5);
+        long deadLettered = 0;
+        var instrumentation = host.Services.GetRequiredService<RelayerInstrumentation>();
+        using var metrics = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                // Parallel tests use the same instrument name in their own scope.
+                if (instrument.Name == "relayer.dead_lettered" && ReferenceEquals(instrument.Meter.Scope, instrumentation))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        metrics.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref deadLettered, count));
+        metrics.Start();
         fixture.Control.Failures[2] = 1; // Succeeds on the retry.
         fixture.Control.Failures[4] = int.MaxValue;
         await fixture.PublishAsync(1, 2, token);
@@ -101,6 +117,7 @@ public sealed class NatsBatchHandlerTests
 
         await Assert.That(fixture.Control.Batches.Reader.TryRead(out _)).IsFalse();
         await Assert.That(await fixture.DeadLettersAsync(token)).IsEquivalentTo(new[] { "bad-json", """{"Value":4}""" });
+        await Assert.That(Interlocked.Read(ref deadLettered)).IsEqualTo(2);
     }
 
     [Test]
