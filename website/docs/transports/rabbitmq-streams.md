@@ -5,7 +5,7 @@ description: "Native RabbitMQ Stream systems and stream topology, with message e
 
 This package is not published until it supports both send and receive ([#316](https://github.com/thomhurst/Relayer/issues/316)). Source integration and tests remain available in the repository.
 
-`Relayer.RabbitMQ.Streams` manages named native `StreamSystem` instances and stream topology using `RabbitMQ.Stream.Client` 1.13.0. **Relayer sending and receiving are not implemented.** Declaring `Send` or `Consume` fails before connecting. Direct `ITransport.SendAsync` and `SendBatchAsync` calls also fail explicitly.
+`Relayer.RabbitMQ.Streams` manages named native `StreamSystem` instances and stream topology using `RabbitMQ.Stream.Client` 1.14.0. **Relayer sending and receiving are not implemented.** Declaring `Send` or `Consume` fails before connecting. Direct `ITransport.SendAsync` and `SendBatchAsync` calls also fail explicitly.
 
 ## Register a connection and topology
 

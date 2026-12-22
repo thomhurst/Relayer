@@ -152,7 +152,7 @@ public class KafkaTelemetryTests
     }
 
     [Test]
-    public async Task Broker_rejection_counts_as_an_attempt_but_not_a_delivery()
+    public async Task Broker_rejection_counts_as_an_attempt_in_both_meters()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
@@ -171,7 +171,7 @@ public class KafkaTelemetryTests
             await fixture.Transport.SendAsync(new(topic, new byte[8192]), token));
         await Assert.That(error!.ErrorCode).IsEqualTo(ErrorCode.MessageTooLarge);
         await Assert.That(application.Points.Where(p => p.Instrument.Name == Sent).Sum(p => p.Value)).IsEqualTo(2d);
-        await Assert.That(native.Points.Where(p => p.Instrument.Name == Sent).Sum(p => p.Value)).IsEqualTo(1d);
+        await Assert.That(native.Points.Where(p => p.Instrument.Name == Sent).Sum(p => p.Value)).IsEqualTo(2d);
 
         foreach (var capture in new[] { application, native })
         {

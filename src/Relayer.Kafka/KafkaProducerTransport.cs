@@ -135,7 +135,8 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
                 Tracing = new(tracing, new()
                 {
                     System = "kafka",
-                    Destination = destination
+                    Destination = destination,
+                    ClientId = (transport._producer as IProducerConfigurationInfo)?.ClientId,
                 },
                     SendCoreAsync, SendBatchCoreAsync, transport._loggerFactory?.CreateLogger<KafkaProducerTransport>());
             }

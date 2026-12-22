@@ -308,8 +308,9 @@ public class KafkaReceiveTests
         await Assert.That(commits.All(span => span.GetTagItem("messaging.batch.message_count") is int &&
             processes.All(process => process.SpanId != span.ParentSpanId))).IsTrue();
         var copySends = spans.Where(span => span.Source.Name == "Relayer" && span.DisplayName == "send " + source + ".dead-letter").ToArray();
-        // Dekaf does not expose a built producer's client ID, so a send must not carry the consumer's.
-        await Assert.That(copySends.All(copy => copy.GetTagItem("messaging.client.id") is null)).IsTrue();
+        // A failure copy is sent by the producer, so its span carries the producer's client ID, not the consumer's.
+        var producerId = configureProducer ? "observation-audit" : "dekaf-producer";
+        await Assert.That(copySends.All(copy => Equals(copy.GetTagItem("messaging.client.id"), producerId))).IsTrue();
         await Assert.That(copySends.All(copy => spans.Any(span => span.Source.Name == "Dekaf" && span.ParentSpanId == copy.SpanId))).IsTrue();
     }
 
