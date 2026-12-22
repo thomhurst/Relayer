@@ -241,6 +241,53 @@ public class CapabilityValidationTests
     }
 
     [Test]
+    [Arguments(nameof(OptionsValidationException))]
+    [Arguments(nameof(ArgumentException))]
+    [Arguments(nameof(InvalidOperationException))]
+    public async Task Adapter_construction_errors_are_reported_with_declaration_errors(string exceptionType)
+    {
+        Exception error = exceptionType switch
+        {
+            nameof(OptionsValidationException) => AdapterOptionsError(),
+            nameof(ArgumentException) => new ArgumentException("client setting required"),
+            _ => new InvalidOperationException("client setting required"),
+        };
+        await using var provider = CreateWithFailingAdapter(error, concurrency: 0);
+
+        var failure = await Start(provider);
+        await Assert.That(failure).IsNotNull();
+        await Assert.That(failure!.Failures).IsEquivalentTo([
+            "Consumer 'orders' on transport 'events': concurrency must be at least 1.",
+            "ITransport adapter construction: client setting required",
+        ]);
+    }
+
+    [Test]
+    public async Task Adapter_options_errors_are_reported_when_the_declaration_is_valid()
+    {
+        await using var provider = CreateWithFailingAdapter(AdapterOptionsError(), concurrency: 1);
+
+        var failure = await Start(provider);
+        await Assert.That(failure).IsNotNull();
+        await Assert.That(failure!.Failures).IsEquivalentTo(["ITransport adapter construction: client setting required"]);
+    }
+
+    private static OptionsValidationException AdapterOptionsError()
+    {
+        return new("client", typeof(object), ["client setting required"]);
+    }
+
+    private static ServiceProvider CreateWithFailingAdapter(Exception error, int concurrency)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ITransport>(_ => throw error);
+        services.AddRelayer(relayer => relayer.AddTransport<BuilderTests.BrokerOptions,
+            BuilderTests.ConsumerOptions>("events", broker =>
+            broker.Consume("orders", consumer => consumer.Handler<BuilderTests.OrderHandler>().Concurrency(concurrency))));
+        return services.BuildServiceProvider();
+    }
+
+    [Test]
     public async Task Identical_endpoint_names_on_different_adapters_have_independent_capabilities()
     {
         var ordered = new TestTransport("events", _ => new() { OrderedByKey = true });
