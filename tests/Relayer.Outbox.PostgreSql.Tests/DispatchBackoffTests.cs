@@ -1,6 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using Relayer.Tests;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -38,8 +40,7 @@ public class DispatchBackoffTests
                 await ready.ExecuteNonQueryAsync();
             }
 
-            await using var clock = source.CreateCommand("SELECT clock_timestamp()");
-            var before = (DateTime)(await clock.ExecuteScalarAsync())!;
+            var before = await DatabaseClock(source);
             await Dispatch();
             await using var state = source.CreateCommand("SELECT attempts, status, deliver_at, clock_timestamp(), claim_token IS NULL, (SELECT count(*) FROM relayer_outbox_dead) FROM relayer_outbox");
             await using var reader = await state.ExecuteReaderAsync();
@@ -89,7 +90,7 @@ public class DispatchBackoffTests
             else
             {
                 var store = new PostgreSqlOutboxStore(source, options);
-                var count = await store.ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default);
+                var count = await store.ReadPendingAsync(new(null, await DatabaseClock(source)), rows, default);
                 using var worker = new PostgreSqlDirectDispatcher(source, options, new(), [transport], NullLogger<PostgreSqlDirectDispatcher>.Instance);
                 await worker.DispatchRecoveredAsync(rows.AsMemory(0, count), default);
             }
@@ -276,7 +277,7 @@ public class DispatchBackoffTests
             BatchSize = 4
         }, [transport],
             NullLogger<PostgreSqlDirectDispatcher>.Instance);
-        var before = DateTimeOffset.UtcNow;
+        var before = await DatabaseClock(source);
         await worker.DispatchRecoveredAsync(rows.AsMemory(0, count), default);
         await Assert.That(transport.Attempts).IsEqualTo(5); // One batch and at most one single native send per row.
         await using var state = source.CreateCommand("SELECT count(*), bool_and(attempts = 1 AND status = 'pending' AND deliver_at >= @before + interval '1 second' AND claim_token IS NULL), (SELECT count(*) FROM relayer_outbox_dead) FROM relayer_outbox");
@@ -286,6 +287,210 @@ public class DispatchBackoffTests
         await Assert.That(reader.GetInt64(0)).IsEqualTo(4L);
         await Assert.That(reader.GetBoolean(1)).IsTrue();
         await Assert.That(reader.GetInt64(2)).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments("direct", "classify")]
+    [Arguments("ordered", "classify")]
+    [Arguments("maintenance", "classify")]
+    [Arguments("direct", "create")]
+    [Arguments("ordered", "create")]
+    [Arguments("maintenance", "create")]
+    [Arguments("direct", "undefined")]
+    [Arguments("ordered", "undefined")]
+    [Arguments("maintenance", "undefined")]
+    public async Task Failing_classifier_records_the_send_failure_and_keeps_other_rows_settled(string mode, string fault)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var ordered = mode == "ordered";
+        var options = new PostgreSqlOutboxOptions { Lanes = 1, MaxDispatchAttempts = 1 };
+        // An ordered batch stops at its failed row, so the rejected row follows the healthy one. Recovery must
+        // continue past its failed row, so there the rejected row comes first.
+        var healthy = Guid.CreateVersion7();
+        var rejected = Guid.CreateVersion7();
+        var created = DateTimeOffset.UtcNow.AddDays(-1);
+
+        foreach (var id in ordered ? new[] { healthy, rejected } : [rejected, healthy])
+        {
+            await PostgreSqlOutboxStoreTests.Insert(source, options, id, created, lane: ordered ? 0 : null);
+            created = created.AddSeconds(1);
+        }
+
+        await using (var setup = source.CreateCommand("UPDATE relayer_outbox SET ordering_key = CASE WHEN lane IS NULL THEN NULL ELSE ordering_key END, body = CASE WHEN id = @bad THEN decode('00', 'hex') ELSE decode('01', 'hex') END"))
+        {
+            setup.Parameters.AddWithValue("bad", rejected);
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        var logs = new LogCapture();
+        var transport = new MixedBatchTransport(partiallySent: false);
+        await using var provider = new ServiceCollection().AddLogging(builder => builder.AddProvider(logs))
+            .AddScoped<IFailureClassifier>(_ => fault == "create"
+                ? throw new InvalidOperationException("classifier failed")
+                : new FaultyClassifier(() => fault == "undefined" ? (FailureAction)42 : throw new InvalidOperationException("classifier failed")))
+            .BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var directLogger = provider.GetRequiredService<ILogger<PostgreSqlDirectDispatcher>>();
+        var before = await DatabaseClock(source);
+
+        if (ordered)
+        {
+            using var worker = new PostgreSqlOrderedDispatcher(source, new()
+            {
+                Lanes = 1,
+                MaxDispatchAttempts = 1
+            }, [transport],
+                provider.GetRequiredService<ILogger<PostgreSqlOrderedDispatcher>>(), scopes: scopes);
+            await worker.DispatchLaneAsync(0, default);
+        }
+        else if (mode == "maintenance")
+        {
+            using var worker = new PostgreSqlMaintenanceWorker(source, new()
+            {
+                RecoveryDelay = TimeSpan.Zero,
+                MaxDispatchAttempts = 1
+            }, [transport], NullLogger<PostgreSqlMaintenanceWorker>.Instance, directLogger, scopes: scopes);
+            await worker.SweepAsync(default);
+        }
+        else
+        {
+            var rows = new OutboxRecord[2];
+            await Assert.That(await new PostgreSqlOutboxStore(source, options).ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default)).IsEqualTo(2);
+            using var worker = new PostgreSqlDirectDispatcher(source, options, new(), [transport], directLogger, scopes: scopes);
+            await worker.DispatchRecoveredAsync(rows, default);
+        }
+
+        await Assert.That(transport.HealthySends).IsEqualTo(1);
+        await Assert.That(logs.Take("ClassificationFailed").Select(static entry => (entry.Level, entry.Exception?.Message)))
+            .IsEquivalentTo([(LogLevel.Error, (string?)(fault == "undefined" ? "IFailureClassifier returned an undefined FailureAction." : "classifier failed"))]);
+        await using var state = source.CreateCommand("SELECT id, attempts, status, last_error, deliver_at >= @before + interval '1 second', claim_token IS NULL, (SELECT count(*) FROM relayer_outbox_dead) FROM relayer_outbox");
+        state.Parameters.AddWithValue("before", before);
+        await using var reader = await state.ExecuteReaderAsync();
+        await Assert.That(await reader.ReadAsync()).IsTrue();
+        await Assert.That(reader.GetGuid(0)).IsEqualTo(rejected);
+        await Assert.That(reader.GetInt32(1)).IsEqualTo(1);
+        await Assert.That(reader.GetString(2)).IsEqualTo("pending");
+        await Assert.That(reader.GetString(3)).Contains(nameof(RejectedSendException));
+        await Assert.That(reader.GetBoolean(4)).IsTrue();
+        await Assert.That(reader.GetBoolean(5)).IsTrue();
+        await Assert.That(reader.GetInt64(6)).IsEqualTo(0L);
+        await Assert.That(await reader.ReadAsync()).IsFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Cancellation_while_classifying_stops_dispatch_without_recording_an_attempt(bool ordered)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var options = new PostgreSqlOutboxOptions { Lanes = 1 };
+        await PostgreSqlOutboxStoreTests.Insert(source, options, Guid.CreateVersion7(), DateTimeOffset.UtcNow, lane: ordered ? 0 : null);
+
+        if (!ordered)
+        {
+            await using var unordered = source.CreateCommand("UPDATE relayer_outbox SET ordering_key = NULL");
+            await unordered.ExecuteNonQueryAsync();
+        }
+
+        using var stopping = new CancellationTokenSource();
+        var logs = new LogCapture();
+        await using var provider = new ServiceCollection().AddLogging(builder => builder.AddProvider(logs))
+            .AddSingleton<IFailureClassifier>(new FaultyClassifier(() =>
+            {
+                stopping.Cancel();
+                throw new OperationCanceledException(stopping.Token);
+            })).BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var transport = new OutageTransport();
+
+        await Assert.That(async () =>
+        {
+            if (ordered)
+            {
+                using var worker = new PostgreSqlOrderedDispatcher(source, new()
+                {
+                    Lanes = 1
+                }, [transport],
+                    provider.GetRequiredService<ILogger<PostgreSqlOrderedDispatcher>>(), scopes: scopes);
+                await worker.DispatchLaneAsync(0, stopping.Token);
+            }
+            else
+            {
+                var rows = new OutboxRecord[1];
+                await new PostgreSqlOutboxStore(source, options).ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default);
+                using var worker = new PostgreSqlDirectDispatcher(source, options, new(), [transport],
+                    provider.GetRequiredService<ILogger<PostgreSqlDirectDispatcher>>(), scopes: scopes);
+                await worker.DispatchRecoveredAsync(rows, stopping.Token);
+            }
+        }).Throws<OperationCanceledException>();
+
+        await Assert.That(transport.Attempts).IsEqualTo(1);
+        await Assert.That(logs.Take("ClassificationFailed")).IsEmpty();
+        await using var state = source.CreateCommand("SELECT attempts FROM relayer_outbox");
+        await Assert.That((int)(await state.ExecuteScalarAsync())!).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Classifier_that_fails_to_dispose_keeps_its_decision()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        await PostgreSqlOutboxStoreTests.Insert(source, new(), Guid.CreateVersion7(), DateTimeOffset.UtcNow);
+
+        await using (var unordered = source.CreateCommand("UPDATE relayer_outbox SET ordering_key = NULL"))
+        {
+            await unordered.ExecuteNonQueryAsync();
+        }
+
+        var logs = new LogCapture();
+        await using var provider = new ServiceCollection().AddLogging(builder => builder.AddProvider(logs))
+            .AddScoped<IFailureClassifier, UndisposableClassifier>().BuildServiceProvider();
+        var store = new PostgreSqlOutboxStore(source);
+        var rows = new OutboxRecord[1];
+        await Assert.That(await store.ReadPendingAsync(new(null, DateTimeOffset.UtcNow), rows, default)).IsEqualTo(1);
+        using var worker = new PostgreSqlDirectDispatcher(source, new(), new(), [new OutageTransport()],
+            provider.GetRequiredService<ILogger<PostgreSqlDirectDispatcher>>(), scopes: provider.GetRequiredService<IServiceScopeFactory>());
+        await worker.DispatchRecoveredAsync(rows, default);
+
+        await Assert.That(logs.Take("ClassificationFailed").Count).IsEqualTo(1);
+        await using var dead = source.CreateCommand("SELECT count(*) FROM relayer_outbox_dead");
+        await Assert.That((long)(await dead.ExecuteScalarAsync())!).IsEqualTo(1L);
+    }
+
+    private sealed class UndisposableClassifier : IFailureClassifier, IDisposable
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            return FailureAction.DeadLetter;
+        }
+
+        public void Dispose()
+        {
+            throw new InvalidOperationException("dispose failed");
+        }
+    }
+
+    // Due and retry times come from the database clock, which can differ from the test host's clock.
+    private static async Task<DateTime> DatabaseClock(NpgsqlDataSource source)
+    {
+        await using var clock = source.CreateCommand("SELECT clock_timestamp()");
+        return (DateTime)(await clock.ExecuteScalarAsync())!;
+    }
+
+    private sealed class FaultyClassifier(Func<FailureAction> classify) : IFailureClassifier
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            return classify();
+        }
     }
 
     private sealed class ClassificationObservation
@@ -329,6 +534,7 @@ public class DispatchBackoffTests
         {
             return new()
             {
+                OrderedByKey = true,
                 MaxBatchSize = 2
             };
         }

@@ -14,6 +14,7 @@
     <ProjectReference Include="../../src/Relayer.Sagas.EntityFrameworkCore/Relayer.Sagas.EntityFrameworkCore.csproj" />
     <Using Include="Relayer.TestFixtures" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
+    <Compile Include="../Shared/LogCapture.cs" Link="LogCapture.cs" />
     <Compile Include="../Shared/OutboxRowBufferAssertions.cs" Link="OutboxRowBufferAssertions.cs" />
     <Compile Include="../Shared/OutboxStoreContractTests.cs" Link="OutboxStoreContractTests.cs" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
