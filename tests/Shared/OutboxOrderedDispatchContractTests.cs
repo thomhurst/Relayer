@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Relayer.Pipeline;
+using Relayer.Tests;
 using Relayer.Transports;
 using TUnit.Assertions.Enums;
 
@@ -25,7 +28,7 @@ public abstract class OutboxOrderedDispatchContractTests
     protected abstract class OrderedFixture : IAsyncDisposable
     {
         public abstract OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null);
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null);
 
         public abstract Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©");
 
@@ -38,6 +41,8 @@ public abstract class OutboxOrderedDispatchContractTests
         public abstract Task<Row[]> ReadRows();
 
         public abstract Task<long> CountLeases();
+
+        public abstract Task DropLeases();
 
         public abstract ValueTask DisposeAsync();
     }
@@ -116,8 +121,7 @@ public abstract class OutboxOrderedDispatchContractTests
         await fixture.Insert(Id(1), 0);
         await fixture.Insert(Id(3), null);
         var fail = true;
-        var transport = new RecordingTransport((_, _) => fail
-            ? ValueTask.FromException(new InvalidOperationException("broker offline")) : ValueTask.CompletedTask);
+        var transport = new RecordingTransport((_, _) => fail ? ValueTask.FromException(new InvalidOperationException("broker offline")) : ValueTask.CompletedTask);
         using var worker = fixture.Worker(transport);
         await Assert.That(await worker.DispatchLaneAsync(0)).IsEqualTo(0);
         await Assert.That(transport.Ids.Count).IsEqualTo(0);
@@ -242,6 +246,47 @@ public abstract class OutboxOrderedDispatchContractTests
         await Assert.That(rows[1]).IsEqualTo(new Row(Id(2), 0, null, false, false));
     }
 
+    [Test]
+    public async Task Failed_send_is_logged_once_with_its_original_exception()
+    {
+        await using var fixture = await CreateFixtureAsync();
+        await fixture.Insert(Id(1), 0);
+        var failure = new IOException("broker offline");
+        var transport = new RecordingTransport((_, _) => ValueTask.FromException(failure));
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = fixture.Worker(transport, loggers: loggers);
+
+        await worker.DispatchLaneAsync(0);
+
+        var entry = await Assert.That(logs.Take("DispatchFailed")).HasSingleItem();
+        await Assert.That(entry!.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+    }
+
+    [Test]
+    public async Task Failed_lease_release_is_logged_once_as_a_warning_when_the_worker_stops()
+    {
+        await using var fixture = await CreateFixtureAsync();
+        await fixture.DropLeases();
+        using var logs = new LogCapture();
+        using var loggers = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var worker = fixture.Worker(new RecordingTransport(), loggers: loggers);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        await worker.StartAsync(timeout.Token);
+        // Joining the worker group uses the same table, so this error shows that the worker is running.
+        var joining = await logs.NextAsync("DispatchFailed", timeout.Token);
+        await worker.StopAsync(timeout.Token);
+
+        await Assert.That(joining.Level).IsEqualTo(LogLevel.Error);
+        var entry = await Assert.That(logs.Take("ReleaseFailed")).HasSingleItem();
+        await Assert.That(entry!.Level).IsEqualTo(LogLevel.Warning);
+        await Assert.That(entry.Message).StartsWith("Could not release ordered outbox leases");
+        await Assert.That(entry.Exception).IsAssignableTo<DbException>();
+        await Assert.That(entry.Exception!.Message).Contains("leases");
+    }
+
     public enum StoppedSend
     {
         Cancelled,
@@ -298,8 +343,7 @@ public abstract class OutboxOrderedDispatchContractTests
             }
         });
 
-        using (var worker = fixture.Worker(transport, scopes: second == StoppedSend.Classifying
-            ? services.GetRequiredService<IServiceScopeFactory>() : null))
+        using (var worker = fixture.Worker(transport, scopes: second == StoppedSend.Classifying ? services.GetRequiredService<IServiceScopeFactory>() : null))
         {
             await worker.StartAsync(timeout.Token);
             await entered.Task.WaitAsync(timeout.Token);

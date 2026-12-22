@@ -1,5 +1,6 @@
 using System.Buffers;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
@@ -40,13 +41,13 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null)
         {
             return new WorkerAdapter(
-                        new(_source!, new()
-                        {
-                            Lanes = 1
-                        }, [transport], NullLogger<PostgreSqlOrderedDispatcher>.Instance, clock, instrumentation, scopes: scopes));
+                new(_source!, new()
+                {
+                    Lanes = 1
+                }, [transport], (loggers ?? NullLoggerFactory.Instance).CreateLogger<PostgreSqlOrderedDispatcher>(), clock, instrumentation, scopes: scopes));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -115,6 +116,12 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
         {
             await using var command = _source!.CreateCommand("SELECT COUNT(*) FROM relayer_leases");
             return (long)(await command.ExecuteScalarAsync())!;
+        }
+
+        public override async Task DropLeases()
+        {
+            await using var command = _source!.CreateCommand("DROP TABLE relayer_leases");
+            await command.ExecuteNonQueryAsync();
         }
 
         public override async ValueTask DisposeAsync()
