@@ -295,7 +295,7 @@ const status = [
   ['Kafka producers, key-ordered parallel consumers, topic existence validation, typed tombstones, dead-letter copies, circuit breaking and offset/timestamp replay', 'Implemented', true],
   ['Named transport serializers and independent Kafka JSON schema registries', 'Implemented; explicit startup contracts', true],
   ['Optional Protobuf and MessagePack serializers', 'Implemented; explicit generated contracts and Native AOT coverage', true],
-  ['Avro with generated codecs and startup-prepared schema registry', 'Implemented; Native AOT/trimming unsupported', true],
+  ['Avro with generated codecs and startup-prepared schema registry', 'Implemented; explicit generated contracts, Native AOT and trimming supported', true],
   ['SQS receiving, health and SNS topic/queue/subscription topology', 'Implemented', true],
   ['RabbitMQ topology, confirmed sends, receive/settlement and health', 'Implemented', true],
   ['RabbitMQ Streams native connection and topology', <>Unpublished. Sending and receiving are <Link to="https://github.com/thomhurst/Relayer/issues/316">planned</Link> and wait for a client release that fixes <Link to="https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/issues/514">client issue 514</Link></>, true],
