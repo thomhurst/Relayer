@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using NATS.Client.Core;
 using NATS.Client.JetStream;
 using Relayer.InMemory;
@@ -174,6 +175,55 @@ public sealed class NatsShutdownTests
             // Disposal drains the worker without a deadline, so a handler that was not cancelled must still end.
             release.TrySetResult();
         }
+    }
+
+    [Test]
+    public async Task Failed_startup_logs_every_consumer_that_cannot_stop_and_keeps_the_startup_error()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        var stream = TestContext.Current!.Isolation.GetIsolatedName("rollback");
+        await using var native = new NatsConnection(broker.Options());
+        var jetStream = new NatsJSContext(native);
+        await jetStream.CreateStreamAsync(new(stream, [TestContext.Current!.Isolation.GetIsolatedName("input")]), token);
+        using var logs = new LogCapture();
+        await using var provider = new ServiceCollection()
+            .AddLogging(logging => logging.AddProvider(logs))
+            .AddRelayer(relayer => relayer.Nats("events", transport => transport.Options.Configure(options =>
+            {
+                options.ConnectionOptions = broker.Options();
+
+                foreach (var name in new[] { "first", "second", "missing" })
+                {
+                    options.Consumers.Add(new(stream, name));
+                }
+            }))).BuildServiceProvider();
+        var adapter = provider.GetRequiredKeyedService<NatsNativeTransport>("events");
+
+        foreach (var name in new[] { "first", "second" })
+        {
+            await jetStream.CreateConsumerAsync(stream, new(name), token);
+            // The native client rejects two limits when the pull starts, so stopping the consumer reports that error.
+            adapter.Consumers.Add(adapter.CreateConsumer(stream, name, new()
+            {
+                MaxMsgs = 1,
+                MaxBytes = 1024,
+                DrainOnCancel = true
+            }, 1));
+        }
+
+        adapter.Consumers.Add(adapter.CreateConsumer(stream, "missing", new(), 1));
+
+        await Assert.That(async () => await adapter.StartAsync(token)).Throws<NatsJSApiException>().WithMessageContaining("consumer not found");
+
+        var entry = logs.Take("StartupRollbackFailed").Single();
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Message).Contains("events");
+        var errors = await Assert.That(entry.Exception).IsTypeOf<AggregateException>();
+        await Assert.That(errors!.InnerExceptions).IsEquivalentTo(
+            adapter.Consumers.Take(2).Select(consumer => consumer.Completion.Exception!.InnerException!));
+        await Assert.That(adapter.Connection).IsNull();
     }
 
     [Message("nats.shutdown.input")]

@@ -53,7 +53,7 @@ Register source-generated JSON serialization as described in [serialization](../
 
 NATS.Net 3.4.0 always uses TLS for `tls://` and `wss://` URLs. In the default `TlsMode.Auto`, either scheme requires TLS for all servers in the pool. Use `TlsMode.Prefer` if a mixed pool intentionally includes plaintext URLs. For TLS upgrades after INFO against servers older than 2.12, list all cluster servers explicitly to keep failover available during initial discovery. See the [NATS.Net 3.4.0 release notes](https://github.com/nats-io/nats.net/releases/tag/v3.4.0) for the full set of changes.
 
-Relayer builds every receive pipeline before registering the named transport's workers. If pipeline configuration throws, retrying startup on the same host rebuilds the pipelines from the declarations. If native startup fails, for example because a durable consumer is missing, retrying after correcting the error reuses the fully configured workers.
+Relayer builds every receive pipeline before registering the named transport's workers. If pipeline configuration throws, retrying startup on the same host rebuilds the pipelines from the declarations. If native startup fails, for example because a durable consumer is missing, retrying after correcting the error reuses the fully configured workers. When native startup fails, Relayer stops the consumers that did start, closes the connection and throws the startup error. If a consumer cannot stop or the connection cannot close, it logs those errors as `StartupRollbackFailed`.
 
 ## Delivery and failure boundaries
 
@@ -154,7 +154,25 @@ The source ID is the `DeadLetterEndpoint` subject. Consumers can share one, and 
 
 `MessageId` is the message's sequence in the dead-letter stream. `StoredMessage` holds the stored subject, sequence and time. `NatsHeaders` holds the headers, including the CloudEvents attributes and the [failure headers](../guides/failure-handling.md).
 
-Peek changes nothing in the stream. Pass `NextCursor` to read the next page; it is null at the end. Redrive and purge always start at the oldest message of the subject. A redrive filter cannot reach messages behind the first 100, so redrive or purge the earlier ones first.
+Peek changes nothing in the stream. Pass `NextCursor` to read the next page; it is null at the end.
+
+`RedriveAsync` and `PurgeAsync` start at the oldest message of the subject and examine at most `maxMessages` messages. To redrive a message on a later page, pass the cursor that you used to read that page to `RedriveFromAsync`:
+
+```csharp
+var firstPage = await manager.PeekAsync("orders.dead", maxMessages: 100, cancellationToken: token);
+
+if (firstPage.NextCursor is { } cursor)
+{
+    var secondPage = await manager.PeekAsync("orders.dead", 100, cursor, token);
+    var selectedId = secondPage.Messages[0].MessageId;
+
+    // Starts where the second page starts. The messages of the first page stay unchanged.
+    await manager.RedriveFromAsync("orders.dead", cursor,
+        message => message.MessageId == selectedId, maxMessages: 100, token);
+}
+```
+
+Do not pass `secondPage.NextCursor`: it starts after that page. A cursor of another subject, or one that is not valid, throws `ArgumentException`. Purge has no cursor and no filter, so inspect the oldest messages before you call it.
 
 To serve these operations over HTTP, pass the transport name to [`MapRelayerDeadLetters`](service-bus.md#optional-http-management).
 

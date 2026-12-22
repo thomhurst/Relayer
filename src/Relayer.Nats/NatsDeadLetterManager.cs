@@ -68,10 +68,24 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         return new(messages.AsReadOnly(), source + ":" + next.ToString(CultureInfo.InvariantCulture));
     }
 
-    public async ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null,
+    public ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null,
         int maxMessages = 20, CancellationToken cancellationToken = default)
     {
+        return RedriveCoreAsync(source, null, filter, maxMessages, cancellationToken);
+    }
+
+    public ValueTask<int> RedriveFromAsync(string source, string cursor, Func<DeadLetterMessage, bool>? filter = null,
+        int maxMessages = 20, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        return RedriveCoreAsync(source, cursor, filter, maxMessages, cancellationToken);
+    }
+
+    private async ValueTask<int> RedriveCoreAsync(string source, string? cursor, Func<DeadLetterMessage, bool>? filter,
+        int maxMessages, CancellationToken cancellationToken)
+    {
         Validate(source, maxMessages);
+        var next = ParseCursor(source, cursor);
         var context = _transport.Context;
         var (stream, subject) = await FindAsync(context, source, cancellationToken).ConfigureAwait(false);
         var config = stream.Info.Config;
@@ -84,7 +98,6 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
 
         // A redriven message that fails again at once gets a later sequence and is not examined twice.
         var last = stream.Info.State.LastSeq;
-        ulong next = 1;
         var changed = 0;
         List<(ConsumerConfig Consumer, StreamConfig Stream)>? readers = null;
 
@@ -178,7 +191,7 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
         if (separator < 0 || !cursor.AsSpan(0, separator).SequenceEqual(source) ||
             !ulong.TryParse(cursor.AsSpan(separator + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var sequence) || sequence == 0)
         {
-            throw new ArgumentException("NATS peek cursor must belong to this dead-letter subject.", nameof(cursor));
+            throw new ArgumentException($"The cursor does not belong to NATS dead-letter subject '{source}'. Pass a NextCursor that PeekAsync returned for this subject, or omit the cursor to start at the oldest message.", nameof(cursor));
         }
 
         return sequence;

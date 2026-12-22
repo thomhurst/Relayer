@@ -202,14 +202,26 @@ public class ServiceBusBatchHandlerEmulatorTests
         var clock = new ConsumerCircuitTests.Clock();
         var attempts = new ConcurrentDictionary<int, int>();
         var healthy = false;
-        fixture.Control.Handle = (batch, _) =>
+        // A probe that finishes before the half-open state is recorded would replace that state with its own.
+        var probeMayFinish = new SemaphoreSlim(0);
+        var calls = 0;
+        fixture.Control.Handle = async (batch, cancellationToken) =>
         {
             foreach (var item in batch)
             {
                 attempts[item.Message.Value] = item.Context.ServiceBus().Message.DeliveryCount;
             }
 
-            return Volatile.Read(ref healthy) ? default : throw new TimeoutException("dependency unavailable");
+            // The first call opens the circuit, and the next two are probes.
+            if (Interlocked.Increment(ref calls) is 2 or 3)
+            {
+                await probeMayFinish.WaitAsync(cancellationToken);
+            }
+
+            if (!Volatile.Read(ref healthy))
+            {
+                throw new TimeoutException("dependency unavailable");
+            }
         };
         await fixture.SendAsync(1, 2, 3);
         var states = await fixture.StartAsync(static consumer =>
@@ -226,12 +238,14 @@ public class ServiceBusBatchHandlerEmulatorTests
 
         clock.Recovery.Fire();
         await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(2);
+        probeMayFinish.Release();
         await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(1);
         await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(1);
 
         Volatile.Write(ref healthy, true);
         clock.Recovery.Fire();
         await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(2);
+        probeMayFinish.Release();
         await Assert.That((await fixture.NextAsync()).Length).IsEqualTo(1);
         await Assert.That(await states.ReadAsync(fixture.Token)).IsEqualTo(0);
 

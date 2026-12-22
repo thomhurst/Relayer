@@ -64,8 +64,11 @@ public sealed class NatsDeadLetterTests
         {
             await Assert.That(async () => await manager.PeekAsync("dead.shared", cursor: cursor)).Throws<ArgumentException>()
                 .WithMessageContaining("cursor");
+            await Assert.That(async () => await manager.RedriveFromAsync("dead.shared", cursor)).Throws<ArgumentException>()
+                .WithMessageContaining("PeekAsync returned for this subject");
         }
 
+        await Assert.That(async () => await manager.RedriveFromAsync("dead.shared", null!)).Throws<ArgumentNullException>();
         await Assert.That(async () => await manager.PeekAsync("dead.shared")).Throws<InvalidOperationException>()
             .WithMessageContaining("Start the NATS transport");
     }
@@ -142,6 +145,40 @@ public sealed class NatsDeadLetterTests
             key.Equals("Nats-Msg-Id", StringComparison.OrdinalIgnoreCase))).IsEquivalentTo(new[] { "Nats-Expected-Stream" });
         await Assert.That(message.Headers["Nats-Expected-Stream"].ToString()).IsEqualTo(fixture.Stream);
         await fixture.AssertDeadAsync(first, third);
+    }
+
+    [Test]
+    public async Task Redrive_from_a_peek_cursor_reaches_a_message_beyond_the_first_100()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var sequences = new List<ulong>();
+
+        for (var i = 0; i < 103; i++)
+        {
+            sequences.Add(await fixture.DeadAsync($"message {i}"));
+        }
+
+        var page = await fixture.Manager.PeekAsync(fixture.Dead, 100, cancellationToken: fixture.Token);
+        var examined = new List<string>();
+
+        var count = await fixture.Manager.RedriveFromAsync(fixture.Dead, page.NextCursor!, message =>
+        {
+            examined.Add(message.MessageId!);
+            return message.MessageId == $"{sequences[101]}";
+        }, 100, fixture.Token);
+
+        await Assert.That(count).IsEqualTo(1);
+        await Assert.That(examined).IsEquivalentTo(sequences.Skip(100).Select(sequence => $"{sequence}"), CollectionOrdering.Matching);
+        await Assert.That((await fixture.LastAsync(fixture.Created)).Data).IsEqualTo("message 101");
+        await fixture.AssertDeadAsync([.. sequences.Take(100)]);
+        await Assert.That(Ids(await fixture.Manager.PeekAsync(fixture.Dead, 100, page.NextCursor, fixture.Token)))
+            .IsEquivalentTo(new[] { $"{sequences[100]}", $"{sequences[102]}" }, CollectionOrdering.Matching);
+
+        // The limit counts from the cursor, and nothing is left after the last page.
+        await Assert.That(await fixture.Manager.RedriveFromAsync(fixture.Dead, page.NextCursor!, maxMessages: 1, cancellationToken: fixture.Token)).IsEqualTo(1);
+        await Assert.That((await fixture.LastAsync(fixture.Created)).Data).IsEqualTo("message 100");
+        await Assert.That(await fixture.Manager.RedriveFromAsync(fixture.Dead, $"{fixture.Dead}:{sequences[102] + 1}", cancellationToken: fixture.Token)).IsEqualTo(0);
+        await Assert.That(await fixture.CountAsync(fixture.Dead)).IsEqualTo(101L);
     }
 
     [Test]
@@ -862,15 +899,16 @@ public sealed class NatsDeadLetterTests
         var sources = await client.GetFromJsonAsync<JsonElement>("/dead-letters/", fixture.Token);
         await Assert.That(sources.EnumerateArray().Select(source => source.GetProperty("id").GetString())).Contains(fixture.Dead);
         var page = await client.GetFromJsonAsync<JsonElement>($"/dead-letters/messages?source={fixture.Dead}&maxMessages=1", fixture.Token);
-        var selected = page.GetProperty("messages")[0].GetProperty("messageId").GetString();
+        var cursor = page.GetProperty("nextCursor").GetString()!;
         var rest = await client.GetFromJsonAsync<JsonElement>(
-            $"/dead-letters/messages?source={fixture.Dead}&cursor={Uri.EscapeDataString(page.GetProperty("nextCursor").GetString()!)}", fixture.Token);
+            $"/dead-letters/messages?source={fixture.Dead}&cursor={Uri.EscapeDataString(cursor)}", fixture.Token);
         await Assert.That(rest.GetProperty("messages").GetArrayLength()).IsEqualTo(1);
 
         using var redriven = await client.PostAsJsonAsync("/dead-letters/redrive", new
         {
             source = fixture.Dead,
-            messageIds = new[] { selected }
+            cursor,
+            messageIds = new[] { rest.GetProperty("messages")[0].GetProperty("messageId").GetString() }
         }, fixture.Token);
         await Assert.That(await AffectedAsync(redriven, fixture.Token)).IsEqualTo(1);
         await Assert.That((await control.ReadAsync(1, fixture.Token)).Length).IsEqualTo(1);
