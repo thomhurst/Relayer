@@ -28,7 +28,7 @@ public abstract class OutboxOrderedDispatchContractTests
     protected abstract class OrderedFixture : IAsyncDisposable
     {
         public abstract OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null);
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null, TimeSpan? lease = null);
 
         public abstract Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©");
 
@@ -44,12 +44,16 @@ public abstract class OutboxOrderedDispatchContractTests
 
         public abstract Task DropLeases();
 
+        // The database's clock decides when a claim expires.
+        public abstract Task<DateTime> ReadClock();
+
         public abstract ValueTask DisposeAsync();
     }
 
     protected abstract class OrderedWorker : IDisposable
     {
-        public abstract ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default);
+        // A stop cancels the send but lets the worker finish the batch.
+        public abstract ValueTask<int> DispatchLaneAsync(int lane, CancellationToken stoppingToken = default);
 
         public abstract Task StartAsync(CancellationToken cancellationToken);
 
@@ -383,6 +387,91 @@ public abstract class OutboxOrderedDispatchContractTests
         await restarted.StopAsync(timeout.Token);
         await Assert.That(next.Ids).IsEquivalentTo(Enumerable.Range(accepted + 1, 3 - accepted).Select(Id), CollectionOrdering.Matching);
         await Assert.That(await fixture.ReadRows()).IsEmpty();
+    }
+
+    public enum ExpiredSend
+    {
+        Accepted,
+        Retried,
+        DeadLettered,
+        Discarded,
+        Stopped
+    }
+
+    [Test]
+    [Arguments(ExpiredSend.Accepted, "after native send")]
+    [Arguments(ExpiredSend.Retried, "while recording a dispatch failure")]
+    [Arguments(ExpiredSend.DeadLettered, "while recording a dispatch failure")]
+    [Arguments(ExpiredSend.Discarded, "while discarding a failed send")]
+    [Arguments(ExpiredSend.Stopped, "while stopping")]
+    public async Task Claim_that_expires_during_a_send_stops_the_batch_and_keeps_every_message(ExpiredSend outcome, string reason)
+    {
+        await using var fixture = await CreateFixtureAsync();
+        await fixture.Insert(Id(1), 0);
+        await fixture.Insert(Id(2), 0);
+        // The shortest lease the workers accept.
+        var lease = TimeSpan.FromSeconds(1);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var stop = new CancellationTokenSource();
+        var action = outcome switch
+        {
+            ExpiredSend.DeadLettered => FailureAction.DeadLetter,
+            ExpiredSend.Discarded => FailureAction.Discard,
+            _ => FailureAction.Retry
+        };
+        await using var services = new ServiceCollection()
+            .AddSingleton<IFailureClassifier>(new FailureClassifierBuilder().On<IOException>(action).Build())
+            .BuildServiceProvider();
+        var sends = 0;
+        var transport = new RecordingTransport(async (_, token) =>
+        {
+            sends++;
+            // The worker's open transaction hides the claim. It was taken before this send, so it expires before a lease that starts now.
+            var expired = await fixture.ReadClock() + lease;
+
+            while (await fixture.ReadClock() <= expired)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
+            }
+
+            if (outcome == ExpiredSend.Stopped)
+            {
+                await stop.CancelAsync();
+                token.ThrowIfCancellationRequested();
+            }
+
+            if (outcome != ExpiredSend.Accepted)
+            {
+                throw new IOException("broker offline");
+            }
+        });
+
+        using (var worker = fixture.Worker(transport, new StoppedClock(), scopes: services.GetRequiredService<IServiceScopeFactory>(), lease: lease))
+        {
+            await Assert.That(async () => await worker.DispatchLaneAsync(0, stop.Token))
+                .Throws<InvalidOperationException>()
+                .WithMessageContaining("claim expired " + reason);
+        }
+
+        await Assert.That(sends).IsEqualTo(1);
+        await Assert.That(await fixture.ReadRows()).IsEquivalentTo(
+            new[] { new Row(Id(1), 0, null, false, false), new Row(Id(2), 0, null, false, false) }, CollectionOrdering.Matching);
+
+        // Another worker can send both messages at once, in order.
+        var next = new RecordingTransport();
+        using var recovery = fixture.Worker(next);
+        await Assert.That(await recovery.DispatchLaneAsync(0)).IsEqualTo(2);
+        await Assert.That(next.Ids).IsEquivalentTo(new[] { Id(1), Id(2) }, CollectionOrdering.Matching);
+        await Assert.That(await fixture.ReadRows()).IsEmpty();
+    }
+
+    // The worker starts sends only in the first quarter of its lease. A stopped clock keeps a slow server from using that up.
+    private sealed class StoppedClock : TimeProvider
+    {
+        public override long GetTimestamp()
+        {
+            return 0;
+        }
     }
 
     // Holds the decision until the stop arrives, then observes the cancellation.

@@ -39,12 +39,14 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null, TimeSpan? lease = null)
         {
             return new WorkerAdapter(
                 new(database.ConnectionString, new()
                 {
                     Lanes = 1,
+                    LeaseDuration = lease ?? new SqlServerOrderedDispatchOptions().LeaseDuration,
+                    PollInterval = lease / 10 ?? new SqlServerOrderedDispatchOptions().PollInterval,
                     TablePrefix = _data.Options.TablePrefix,
                     RetrySendFailure = scopes is null ? static error => error is IOException : null
                 }, [transport], (loggers ?? NullLoggerFactory.Instance).CreateLogger<SqlServerOrderedDispatcher>(), clock, instrumentation, scopes: scopes));
@@ -146,6 +148,14 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
             await _data.Execute($"DROP TABLE {SqlServerOutboxSchema.OrderedLeaseTable(_data.Options)}");
         }
 
+        public override async Task<DateTime> ReadClock()
+        {
+            await using var connection = new SqlConnection(database.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("SELECT SYSUTCDATETIME()", connection);
+            return (DateTime)(await command.ExecuteScalarAsync())!;
+        }
+
         public override ValueTask DisposeAsync()
         {
             return ValueTask.CompletedTask;
@@ -154,9 +164,9 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
 
     private sealed class WorkerAdapter(SqlServerOrderedDispatcher worker) : OrderedWorker
     {
-        public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default)
+        public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken stoppingToken = default)
         {
-            return worker.DispatchLaneAsync(lane, cancellationToken);
+            return worker.DispatchLaneAsync(lane, new(stoppingToken, default));
         }
 
         public override Task StartAsync(CancellationToken cancellationToken)

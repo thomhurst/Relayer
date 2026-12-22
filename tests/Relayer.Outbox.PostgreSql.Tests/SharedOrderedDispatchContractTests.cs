@@ -41,12 +41,14 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null, TimeSpan? lease = null)
         {
             return new WorkerAdapter(
                 new(_source!, new()
                 {
-                    Lanes = 1
+                    Lanes = 1,
+                    LeaseDuration = lease ?? new PostgreSqlOrderedDispatchOptions().LeaseDuration,
+                    PollInterval = lease / 10 ?? new PostgreSqlOrderedDispatchOptions().PollInterval
                 }, [transport], (loggers ?? NullLoggerFactory.Instance).CreateLogger<PostgreSqlOrderedDispatcher>(), clock, instrumentation, scopes: scopes));
         }
 
@@ -124,6 +126,12 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
             await command.ExecuteNonQueryAsync();
         }
 
+        public override async Task<DateTime> ReadClock()
+        {
+            await using var command = _source!.CreateCommand("SELECT clock_timestamp()");
+            return (DateTime)(await command.ExecuteScalarAsync())!;
+        }
+
         public override async ValueTask DisposeAsync()
         {
             if (_source is not null)
@@ -137,9 +145,9 @@ public sealed class SharedOrderedDispatchContractTests : OutboxOrderedDispatchCo
 
     private sealed class WorkerAdapter(PostgreSqlOrderedDispatcher worker) : OrderedWorker
     {
-        public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken cancellationToken = default)
+        public override ValueTask<int> DispatchLaneAsync(int lane, CancellationToken stoppingToken = default)
         {
-            return worker.DispatchLaneAsync(lane, cancellationToken);
+            return worker.DispatchLaneAsync(lane, new(stoppingToken, default));
         }
 
         public override Task StartAsync(CancellationToken cancellationToken)

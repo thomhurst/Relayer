@@ -81,18 +81,50 @@ public class ChangeCaptureTests
     }
 
     [Test]
-    public async Task Startup_requires_persistent_slot_and_insert_only_unfiltered_publication()
+    [Arguments(null, false)]
+    [Arguments("test_decoding", false)]
+    [Arguments("pgoutput", true)]
+    public async Task Startup_requires_a_persistent_pgoutput_slot(string? plugin, bool temporary)
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        await Sql(source, "CREATE PUBLICATION orders FOR TABLE relayer_outbox WITH (publish = 'insert')");
+        // A temporary slot lasts as long as the connection that created it.
+        await using var owner = await source.OpenConnectionAsync();
+
+        if (plugin is not null)
+        {
+            await using var create = new NpgsqlCommand($"SELECT pg_create_logical_replication_slot('{Slot}', '{plugin}', {temporary})", owner);
+            await create.ExecuteNonQueryAsync();
+        }
+
+        using var worker = Worker(source, fixture.ConnectionString, new());
+        await Assert.That(async () => await worker.StartAsync(default))
+            .Throws<InvalidOperationException>()
+            .WithMessageContaining("requires an existing persistent pgoutput slot");
+    }
+
+    [Test]
+    public async Task Startup_requires_an_insert_only_unfiltered_publication()
     {
         await using var fixture = new PostgreSqlFixture();
         await fixture.StartAsync();
         await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
         await PostgreSqlOutboxStoreTests.CreateSchema(source);
         using var worker = Worker(source, fixture.ConnectionString, new());
-        await Assert.That(async () => await worker.StartAsync(default)).Throws<InvalidOperationException>();
         await Provision(source, fixture.ConnectionString, "insert, update, delete, truncate");
-        await Assert.That(async () => await worker.StartAsync(default)).Throws<InvalidOperationException>();
+        await AssertRejected();
         await Sql(source, "ALTER PUBLICATION orders SET (publish = 'insert'); ALTER PUBLICATION orders SET TABLE relayer_outbox WHERE (lane IS NULL)");
-        await Assert.That(async () => await worker.StartAsync(default)).Throws<InvalidOperationException>();
+        await AssertRejected();
+
+        async Task AssertRejected()
+        {
+            await Assert.That(async () => await worker.StartAsync(default))
+                .Throws<InvalidOperationException>()
+                .WithMessageContaining("must include the outbox table without a row filter and publish INSERT only");
+        }
     }
 
     [Test]
