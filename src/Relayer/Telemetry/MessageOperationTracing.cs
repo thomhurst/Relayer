@@ -335,6 +335,19 @@ public sealed class MessageOperationTracing
         return tags;
     }
 
+    // For a settlement that starts after the process span has ended, when Activity.Current no longer names it.
+    internal Activity? StartUnder(ActivityContext parent)
+    {
+        var activity = _tracing.Source.StartActivity(_name, ActivityKind.Client, parent, _tags);
+
+        if (activity is not null)
+        {
+            _tracing.Enrich(activity);
+        }
+
+        return activity;
+    }
+
     internal Activity? StartBatch(KeyValuePair<string, object?>[] tags, List<ActivityLink> links)
     {
         var activity = _tracing.Source.StartActivity(_name, ActivityKind.Consumer, Activity.Current?.Context ?? default, tags, links);

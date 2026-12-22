@@ -299,8 +299,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         }
     }
 
+    // Adds the messages that an open circuit rejects to returned, which is null without a circuit breaker.
     internal async Task ReceiveAsync(INatsJSConsumer consumer, NatsJSConsumeOpts options, int loop, bool probe, CancellationToken pull,
-        CancellationToken processing)
+        CancellationToken processing, List<NatsDelivery>? returned = null)
     {
         var active = _active;
 
@@ -308,6 +309,12 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         {
             message.EnsureSuccess();
             var delivery = new NatsDelivery(message, consumer);
+
+            if (returned is { Count: not 0 } && _circuit!.State != 1)
+            {
+                // The break ended while this pull still drained, so handlers run again and would delay the returned messages.
+                await ReturnAsync(returned, processing).ConfigureAwait(false);
+            }
 
             if (active is not null)
             {
@@ -318,7 +325,11 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             {
                 var disposition = await Receive(delivery, processing).ConfigureAwait(false);
 
-                if (disposition.Kind != DispositionKind.SettledByHandler)
+                if (disposition.Kind == DispositionKind.Redeliver && returned is not null)
+                {
+                    returned.Add(delivery);
+                }
+                else if (disposition.Kind != DispositionKind.SettledByHandler)
                 {
                     await SettleAsync(delivery, disposition, processing).ConfigureAwait(false);
                 }
@@ -361,6 +372,14 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     internal ValueTask SettleContextAsync(MessageContext context)
     {
         var feature = context.Features.GetRequired<NativeMessage<NatsDelivery>>();
+
+        // Only an open circuit selects Redeliver. Relayer rejects every other redelivery before settlement.
+        if (feature.Disposition.Kind == DispositionKind.Redeliver && _circuit is not null)
+        {
+            DeferReturn(feature.Message);
+            return default;
+        }
+
         return SettleAsync(feature.Message, feature.Disposition, context.CancellationToken, context, feature);
     }
 
@@ -374,37 +393,27 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             return;
         }
 
-        // Only an open circuit selects Redeliver. Relayer rejects every other redelivery before settlement.
-        var redeliver = disposition.Kind == DispositionKind.Redeliver && _circuit is not null;
-
-        if (disposition.Kind != DispositionKind.Complete && !redeliver)
+        if (disposition.Kind != DispositionKind.Complete)
         {
             throw new NotSupportedException(UnsupportedSettlement);
         }
 
-        using var activity = (redeliver ? _nak! : _ack).Start();
+        using var activity = _ack.Start();
 
         try
         {
-            await (redeliver ? delivery.Message.NakAsync(s_confirmed, token) : delivery.Message.AckAsync(s_confirmed, token)).ConfigureAwait(false);
+            await delivery.Message.AckAsync(s_confirmed, token).ConfigureAwait(false);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
-            // Work is durable or returns to the stream. An uncertain settlement must not stop healthy sibling consumers or
+            // Work is durable. An uncertain ACK must not stop healthy sibling consumers or
             // be retried by a parallel recovery loop: native AckWait owns redelivery.
             MessageOperationTracing.Fail(activity, "_OTHER");
             (context as DefaultMessageContext)?.CoreProcessing.RecordSettlementFailure(error);
 
             if (logger is not null)
             {
-                if (redeliver)
-                {
-                    NakFailed(logger, error, stream, name);
-                }
-                else
-                {
-                    AckFailed(logger, error, stream, name);
-                }
+                AckFailed(logger, error, stream, name);
             }
         }
 
