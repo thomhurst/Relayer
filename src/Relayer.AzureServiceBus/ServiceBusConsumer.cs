@@ -170,15 +170,13 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
 
     private void SignalCircuit(bool opened)
     {
-        var state = _circuit!.State;
-
         if (opened)
         {
             Volatile.Write(ref _reopened, true);
             Volatile.Write(ref _pauseRequested, 1);
         }
 
-        _telemetry?.RecordCircuitState(state);
+        _circuit!.RecordState(_telemetry);
         _control.Writer.TryWrite(true);
     }
 

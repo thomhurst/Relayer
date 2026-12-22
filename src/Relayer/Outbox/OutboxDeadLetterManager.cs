@@ -20,13 +20,7 @@ internal abstract class OutboxDeadLetterManager(string name, string database, Re
         CancellationToken cancellationToken = default)
     {
         Validate(source, maxMessages);
-        Guid? after = null;
-
-        if (cursor is not null)
-        {
-            after = Guid.TryParseExact(cursor, "D", out var parsed) ? parsed : throw new ArgumentException($"Invalid {database} dead-letter cursor.", nameof(cursor));
-        }
-
+        var after = ParseCursor(cursor);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var rows = await ReadAsync(connection, null, maxMessages, after, cancellationToken).ConfigureAwait(false);
         return new(rows.ConvertAll(static row => row.Message).AsReadOnly(), rows.Count == 0 ? null : rows[^1].Message.MessageId);
@@ -35,12 +29,19 @@ internal abstract class OutboxDeadLetterManager(string name, string database, Re
     public ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null,
         int maxMessages = 20, CancellationToken cancellationToken = default)
     {
-        return MaintainAsync(source, filter, maxMessages, false, cancellationToken);
+        return MaintainAsync(source, filter, maxMessages, null, false, cancellationToken);
+    }
+
+    public ValueTask<int> RedriveFromAsync(string source, string cursor, Func<DeadLetterMessage, bool>? filter = null,
+        int maxMessages = 20, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        return MaintainAsync(source, filter, maxMessages, cursor, false, cancellationToken);
     }
 
     public ValueTask<int> PurgeAsync(string source, int maxMessages = 20, CancellationToken cancellationToken = default)
     {
-        return MaintainAsync(source, null, maxMessages, true, cancellationToken);
+        return MaintainAsync(source, null, maxMessages, null, true, cancellationToken);
     }
 
     protected abstract ValueTask<DbConnection> OpenConnectionAsync(CancellationToken cancellationToken);
@@ -58,12 +59,13 @@ internal abstract class OutboxDeadLetterManager(string name, string database, Re
         CancellationToken cancellationToken);
 
     private async ValueTask<int> MaintainAsync(string source, Func<DeadLetterMessage, bool>? filter, int maxMessages,
-        bool purge, CancellationToken cancellationToken)
+        string? cursor, bool purge, CancellationToken cancellationToken)
     {
         Validate(source, maxMessages);
+        var after = ParseCursor(cursor);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-        var rows = await ReadAsync(connection, transaction, maxMessages, null, cancellationToken).ConfigureAwait(false);
+        var rows = await ReadAsync(connection, transaction, maxMessages, after, cancellationToken).ConfigureAwait(false);
         int changed = 0, restored = 0, purged = 0;
         var observer = purge ? null : instrumentation?.Observer;
         List<Guid>? redriven = observer is null ? null : [];
@@ -135,6 +137,18 @@ internal abstract class OutboxDeadLetterManager(string name, string database, Re
         {
             return default;
         }
+    }
+
+    private Guid? ParseCursor(string? cursor)
+    {
+        if (cursor is null)
+        {
+            return null;
+        }
+
+        return Guid.TryParseExact(cursor, "D", out var after)
+            ? after
+            : throw new ArgumentException($"Invalid {database} dead-letter cursor. Pass the NextCursor of a page that PeekAsync returned for this source.", nameof(cursor));
     }
 
     private void Validate(string source, int limit)

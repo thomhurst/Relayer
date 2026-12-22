@@ -143,6 +143,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D131](#d131-mysql-records-a-batch-with-one-insert-and-finds-its-new-rows-by-timestamp) | MySQL records a batch with one insert and finds its new rows by timestamp | Accepted |
 | [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postgresql-without-its-own-retries) | The EF Core consumer transaction surrounds batches on PostgreSQL without its own retries | Accepted |
 | [D133](#d133-the-ef-core-batch-transaction-works-the-same-on-sql-server-and-mysql) | The EF Core batch transaction works the same on SQL Server and MySQL | Accepted |
+| [D134](#d134-outbox-dead-letter-redrive-can-start-from-a-peek-cursor) | Outbox dead-letter redrive can start from a peek cursor | Accepted |
 
 ---
 
@@ -924,7 +925,7 @@ restored before ordinary failure handling. Failed-attempt sends and settlement r
 after scope disposal. Composition selects the original middleware directly for non-retrying contexts that omit an explicit
 isolation level (D51), so their per-message work and allocations are unchanged. Retrying contexts add native strategy Task
 callbacks and fresh DI scopes, with bounded reusable operation state; no parallel retry policy is
-implemented. Pooled contexts, ambient transactions and batch consumers remain rejected. Handlers must not end the owned
+implemented. Pooled contexts and ambient transactions remain rejected. Batch consumers were added by D132. Handlers must not end the owned
 transaction or perform native settlement. Inbox retention is provided by PostgreSQL maintenance (D38).
 
 ## D37. Ordered dispatch bounds validated endpoint retention
@@ -1717,7 +1718,7 @@ outcomes and exceptions dispose the transaction and roll back before normal fail
 **Consequences.** The integration supports ADO.NET/Dapper business writes on InnoDB and optional
 unordered direct dispatch. Native implicit commits, DDL and nontransactional business tables remain
 unsupported, as in D48. EF Core, saga persistence, ordered workers and inbox retention remain
-separate work. Existing scoped enlistment/transaction allocations remain visible in comparisons;
+separate work. Batch consumers were added by D131. Existing scoped enlistment/transaction allocations remain visible in comparisons;
 no inbox buffers are allocated on the enqueue-only path, and the insert batch and its SQL are created only
 when a transaction commits outgoing messages (#2235). See the
 [MySQL guide](../website/docs/reference/mysql-store.md#atomic-consumer-inbox).
@@ -2567,7 +2568,7 @@ PostgreSQL discards a transaction after any failed statement. `COMMIT` then perf
 
 **Alternatives rejected.** A query before every commit adds a round trip. Tracking failed commands in the connection wrapper misses errors raised while reading results, and cannot tell when a handler has recovered with its own savepoint.
 
-**Consequences.** Conflicts and unknown commit outcomes go to the failure policy, as in D58. A caller that begins and commits its own outbox transaction keeps Npgsql's commit behavior. Batch consumers and sagas are not supported. See the [PostgreSQL guide](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox).
+**Consequences.** Conflicts and unknown commit outcomes go to the failure policy, as in D58. A caller that begins and commits its own outbox transaction keeps Npgsql's commit behavior. Sagas are not supported. Batch consumers were added by [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records). See the [PostgreSQL guide](../website/docs/reference/postgres-outbox.md#atomic-consumer-inbox).
 
 ## D107. The Pub/Sub circuit stops the subscriber and probes with a new one
 
@@ -3068,3 +3069,20 @@ Extends [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postg
 **Alternatives rejected.** Recording the batch through `DbSet.AddRange` and `SaveChanges` would fail the whole batch on one duplicate, and would put inbox entities into the application's model and change tracker.
 
 **Consequences.** The check of D110 covers a whole MySQL batch: when the handler catches a deadlock and returns, all messages of the batch follow the failure policy. The ADO.NET boundary does the same.
+
+## D134. Outbox dead-letter redrive can start from a peek cursor
+
+Extends the shared outbox dead-letter manager (#2429).
+
+**Context.** `PeekAsync` pages through all dead rows, but `RedriveAsync` always started at the lowest ID and reads at most 1000 rows, or 100 over HTTP. An operator could see a later message and could not redrive it without redriving or purging the earlier ones.
+
+**Decision.** `IDeadLetterManager.RedriveFromAsync(source, cursor, filter, maxMessages)` scans the rows after a cursor that `PeekAsync` returned. The HTTP redrive request accepts the same value as `cursor`. The PostgreSQL, SQL Server and MySQL managers support it through the row query that peek already uses. The row limit, locks and single transaction are those of `RedriveAsync`.
+
+- **A default interface method.** Existing implementations of `IDeadLetterManager` keep working. The default rejects the cursor with an `ArgumentException`, the type that managers already use for a bad peek cursor, so HTTP returns `400`. No source ignores a cursor.
+- **Brokers reject a cursor.** RabbitMQ, SQS and Pub/Sub have no read position. Service Bus receives from the head of the queue, and Kafka redrive follows the committed offsets of its group. JetStream could start at a sequence, but this change does not add it.
+- **`null` is an error over HTTP.** `nextCursor` is null after the last page. A client that passes it on would otherwise redrive from the first message.
+- **Purge has no cursor.** It has no filter, so a purge from a cursor would delete rows that the caller did not select.
+
+**Alternatives rejected.** A new parameter on `RedriveAsync` breaks every implementation. An overload of `RedriveAsync` makes calls that pass `null` or `default` ambiguous. A redrive by message ID needs new SQL for each database and a second way to select messages.
+
+**Consequences.** To redrive one message, pass the cursor that was used to read its page, not the cursor which that page returned.

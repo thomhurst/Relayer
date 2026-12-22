@@ -48,7 +48,7 @@ internal sealed partial class NatsConsumerWorker
 
     private void CircuitChanged(bool opened)
     {
-        _circuitTelemetry!.RecordCircuitState(_circuit!.State);
+        _circuit!.RecordState(_circuitTelemetry);
 
         if (opened)
         {

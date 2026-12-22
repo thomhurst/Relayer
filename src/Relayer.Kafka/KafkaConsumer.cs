@@ -130,7 +130,7 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 
     private void CircuitChanged()
     {
-        _circuitTelemetry?.RecordCircuitState(_circuit!.State);
+        _circuit!.RecordState(_circuitTelemetry);
         Interlocked.Exchange(ref _circuitChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
     }
 

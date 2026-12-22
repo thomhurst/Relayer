@@ -245,6 +245,75 @@ public class PoisonTests
     }
 
     [Test]
+    public async Task Redrive_from_a_cursor_reaches_one_message_beyond_the_row_limit_and_leaves_the_others()
+    {
+        await using var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
+        await PostgreSqlOutboxStoreTests.CreateSchema(source);
+        var options = new PostgreSqlOutboxOptions { MaxDispatchAttempts = 1 };
+        await MakeDead(source, options, Id(1));
+        var manager = new PostgreSqlDeadLetterManager("store", source, options);
+
+        // Row 1001 is the first one that a redrive without a cursor cannot read.
+        await using (var copy = source.CreateCommand("""
+            INSERT INTO relayer_outbox_dead (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at, attempts, last_error, tenant_id, failed_at)
+            SELECT ('01900000-0000-7000-8000-' || lpad(to_hex(number), 12, '0'))::uuid, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at, attempts, last_error, tenant_id, failed_at
+            FROM relayer_outbox_dead CROSS JOIN generate_series(2, 1003) AS number
+            """))
+        {
+            await copy.ExecuteNonQueryAsync();
+        }
+
+        var selected = Id(1002).ToString("D");
+        var scanned = new List<string?>();
+
+        bool Match(DeadLetterMessage message)
+        {
+            scanned.Add(message.MessageId);
+            return message.MessageId == selected;
+        }
+
+        await Assert.That(await manager.RedriveAsync("store", Match, 1000)).IsEqualTo(0);
+        await Assert.That(scanned.Count).IsEqualTo(1000);
+        scanned.Clear();
+
+        var before = await manager.PeekAsync("store", 1000);
+        await Assert.That(before.NextCursor).IsEqualTo(Id(1000).ToString("D"));
+        await Assert.That(await manager.RedriveFromAsync("store", before.NextCursor!, Match, 1000)).IsEqualTo(1);
+        await Assert.That(scanned).IsEquivalentTo(new string?[] { Id(1001).ToString("D"), selected, Id(1003).ToString("D") }, CollectionOrdering.Matching);
+
+        var after = await manager.PeekAsync("store", 1000);
+        await Assert.That(after.Messages.Select(Describe)).IsEquivalentTo(before.Messages.Select(Describe), CollectionOrdering.Matching);
+        var rest = await manager.PeekAsync("store", 1000, after.NextCursor);
+        await Assert.That(rest.Messages.Select(static message => message.MessageId)).IsEquivalentTo(new string?[] { Id(1001).ToString("D"), Id(1003).ToString("D") }, CollectionOrdering.Matching);
+        var pending = new OutboxRecord[2];
+        await Assert.That(await new PostgreSqlOutboxStore(source, options).ReadPendingAsync(new(null, DateTimeOffset.UtcNow), pending, default)).IsEqualTo(1);
+        await Assert.That(pending[0].Id).IsEqualTo(Id(1002));
+        await Assert.That(pending[0].Attempts).IsEqualTo(0);
+
+        // Without a filter, the bound counts from the cursor.
+        await Assert.That(await manager.RedriveFromAsync("store", before.NextCursor!, maxMessages: 1)).IsEqualTo(1);
+        await Assert.That((await manager.PeekAsync("store", 1000, before.NextCursor)).Messages.Single().MessageId).IsEqualTo(Id(1003).ToString("D"));
+
+        static (string?, int, string?, DateTimeOffset) Describe(DeadLetterMessage message)
+        {
+            var details = message.Features.GetRequired<PostgreSqlDeadLetterDetails>();
+            return (message.MessageId, details.Record.Attempts, details.Record.LastError, details.FailedAt);
+        }
+    }
+
+    [Test]
+    public async Task Redrive_from_an_invalid_cursor_fails_before_connecting()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=unreachable.invalid");
+        var manager = new PostgreSqlDeadLetterManager("store", source, new());
+        var error = await Assert.That(async () => await manager.RedriveFromAsync("store", "bad")).Throws<ArgumentException>();
+        await Assert.That(error!.Message).Contains("NextCursor");
+        await Assert.That(async () => await manager.RedriveFromAsync("store", null!)).Throws<ArgumentNullException>();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Redrive_makes_rows_outstanding_again_and_purge_removes_parked_rows_from_pending(bool ordered)
@@ -332,6 +401,11 @@ public class PoisonTests
         // Explicitly discard the damaged prefix; purge does not need to invent a sequence.
         await Assert.That(await manager.PurgeAsync("store", 2)).IsEqualTo(2);
         await Assert.That((await manager.PeekAsync("store")).Messages.Count).IsEqualTo(0);
+    }
+
+    private static Guid Id(int number)
+    {
+        return Guid.Parse($"01900000-0000-7000-8000-{number:x12}");
     }
 
     private static async Task MakeDead(NpgsqlDataSource source, PostgreSqlOutboxOptions options, Guid id, int? lane = null)

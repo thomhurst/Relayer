@@ -45,7 +45,7 @@ internal sealed partial class RabbitMqConsumer
             Volatile.Write(ref _pauseRequested, 1);
         }
 
-        _circuitTelemetry!.RecordCircuitState(_circuit!.State);
+        _circuit!.RecordState(_circuitTelemetry);
         Volatile.Read(ref _control)?.Writer.TryWrite(true);
     }
 

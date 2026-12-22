@@ -21,6 +21,16 @@ internal sealed record MaintenanceRequest(string Source, int MaxMessages = 20)
             field = value ?? throw new ArgumentException("messageIds cannot be null. Omit it or supply a non-empty array for redrive.");
         }
     }
+
+    // A null cursor would restart at the first message, which a client that follows nextCursor to its end does not expect.
+    public string? Cursor
+    {
+        get;
+        set
+        {
+            field = value ?? throw new ArgumentException("cursor cannot be null. Omit it to redrive from the first message, or supply a nextCursor that GET messages returned.");
+        }
+    }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

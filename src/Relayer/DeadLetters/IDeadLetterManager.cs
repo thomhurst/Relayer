@@ -15,6 +15,21 @@ public interface IDeadLetterManager
     ValueTask<int> RedriveAsync(string source, Func<DeadLetterMessage, bool>? filter = null,
         int maxMessages = 20, CancellationToken cancellationToken = default);
 
+    /// <summary>Redrives like <see cref="RedriveAsync"/>, but scans the messages after a cursor instead of the first ones.
+    /// To reach a message on a later page, pass the cursor that <see cref="PeekAsync"/> was called with to read that page.</summary>
+    /// <param name="source">The configured source identifier.</param>
+    /// <param name="cursor">A <see cref="DeadLetterPage.NextCursor"/> of the same source. The scan starts after the page that returned it.</param>
+    /// <param name="filter">Selects messages to redrive. Omit it to redrive every scanned message.</param>
+    /// <param name="maxMessages">The number of messages to scan, including those that the filter does not select.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>The number of redriven messages.</returns>
+    /// <exception cref="ArgumentException">The cursor is invalid, or the source cannot redrive from a cursor. The database outboxes support it; the message brokers do not.</exception>
+    ValueTask<int> RedriveFromAsync(string source, string cursor, Func<DeadLetterMessage, bool>? filter = null,
+        int maxMessages = 20, CancellationToken cancellationToken = default)
+    {
+        return ValueTask.FromException<int>(new ArgumentException($"Dead-letter source '{source}' cannot redrive from a cursor. Omit the cursor; every redrive of this source starts at its first available messages.", nameof(cursor)));
+    }
+
     /// <summary>Permanently removes a bounded batch using native settlement or partition-prefix deletion. Log transports cannot delete arbitrary individual records.</summary>
     ValueTask<int> PurgeAsync(string source, int maxMessages = 20, CancellationToken cancellationToken = default);
 }
