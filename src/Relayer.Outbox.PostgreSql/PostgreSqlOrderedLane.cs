@@ -13,6 +13,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
     private readonly List<int> _assigned = [];
     private readonly NpgsqlCommand _claim;
     private readonly NpgsqlCommand _complete;
+    private readonly NpgsqlCommand _discard;
     private readonly NpgsqlCommand _retry;
     private readonly NpgsqlCommand _fail;
     private readonly NpgsqlCommand _failImmediately;
@@ -34,6 +35,8 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         _claim = CreateMutation($"UPDATE {table} SET claim_token = @token, claim_expires_at = clock_timestamp() + @duration WHERE id = @id AND status = 'pending' AND (deliver_at IS NULL OR deliver_at <= clock_timestamp()) AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())");
         _claim.Parameters.Add(new NpgsqlParameter<TimeSpan>("duration", NpgsqlDbType.Interval) { TypedValue = PostgreSqlInterval.RoundLeaseUp(duration) });
         var complete = $"DELETE FROM {table} WHERE {fenced}";
+        // The broker never confirmed a discarded message, so sent history must not record it.
+        _discard = CreateMutation(complete);
 
         if (options.RetainSentMessages)
         {
@@ -119,6 +122,12 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         return MutateAsync(connection, transaction, _complete, claim, null, cancellationToken);
     }
 
+    internal ValueTask<bool> DiscardAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        OutboxClaim claim, CancellationToken cancellationToken)
+    {
+        return MutateAsync(connection, transaction, _discard, claim, null, cancellationToken);
+    }
+
     internal ValueTask<bool> FailAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         OutboxClaim claim, string error, CancellationToken cancellationToken, bool permanent = false, bool retryable = false)
     {
@@ -190,6 +199,7 @@ internal sealed class PostgreSqlOrderedLane : IDisposable
         _read.Dispose();
         _claim.Dispose();
         _complete.Dispose();
+        _discard.Dispose();
         _retry.Dispose();
         _fail.Dispose();
         _failImmediately.Dispose();

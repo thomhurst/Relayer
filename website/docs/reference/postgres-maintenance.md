@@ -167,7 +167,10 @@ Apply the current [schema script](postgres-schema.md) before enabling sent histo
 lookup tool; rerunning it adds the history table and index to existing schemas.
 `outbox_sent` stores only ID, destination and `sent_at`, never body, headers or errors.
 A fenced completion deletes the outbox row and inserts this metadata in one PostgreSQL
-statement; stale or expired claims record nothing. Ordered and recovery transactions
+statement; stale or expired claims record nothing. A failed send that the
+[failure classifier](postgres-store.md#poison-rows-and-key-release) discards records nothing either,
+because the broker did not confirm the message. A [local](../transports/postgresql-local.md) message that
+its consumer discards is still recorded, because it reached the consumer. Ordered and recovery transactions
 commit or roll back both changes together. Native acceptance followed by a crash before
 completion can still redeliver the message.
 

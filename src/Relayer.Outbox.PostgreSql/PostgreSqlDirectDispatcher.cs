@@ -645,7 +645,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
 
         if (action == FailureAction.Discard)
         {
-            var completed = await store.CompleteDirectAsync(claim, cancellationToken).ConfigureAwait(false);
+            var completed = await store.DiscardDirectAsync(claim, cancellationToken).ConfigureAwait(false);
 
             if (deferSettlement)
             {
