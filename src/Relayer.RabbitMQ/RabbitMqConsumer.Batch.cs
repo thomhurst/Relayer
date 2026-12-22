@@ -49,10 +49,18 @@ internal sealed partial class RabbitMqConsumer
 
     private sealed class BatchConsumer(RabbitMqConsumer owner, IChannel channel, BatchReceiver receiver) : NativeConsumer(owner, channel)
     {
-        // The native dispatcher calls this before the first delivery of a subscription, also after recovery.
+        private bool _started;
+
+        // The native dispatcher calls this before the first delivery of a subscription, and again after each recovery.
+        // A new subscription can follow a pause on the same channel, whose running batches must still settle.
         public override Task HandleBasicConsumeOkAsync(string consumerTag, CancellationToken cancellationToken = default)
         {
-            receiver.Subscribed();
+            if (_started)
+            {
+                receiver.Recovered();
+            }
+
+            _started = true;
             return base.HandleBasicConsumeOkAsync(consumerTag, cancellationToken);
         }
 
@@ -76,7 +84,8 @@ internal sealed partial class RabbitMqConsumer
         private readonly CancellationToken _abort;
         // The prefetch count bounds its queue. After recovery, the dispatchers of both channels can write briefly.
         private readonly BatchCollector<RabbitMqDelivery> _collector;
-        private ulong _unhandledTag;
+        // The messages that no handler received and that are not yet returned.
+        private readonly List<ulong> _unhandled = [];
 
         // Delivery tags keep rising across recovery. The native client ignores settlement of tags from a lost channel.
         private ulong _lastTag;
@@ -98,7 +107,7 @@ internal sealed partial class RabbitMqConsumer
         }
 
         // The broker delivers everything before this subscription again.
-        internal void Subscribed()
+        internal void Recovered()
         {
             Volatile.Write(ref _lostTag, Volatile.Read(ref _lastTag));
         }
@@ -126,12 +135,34 @@ internal sealed partial class RabbitMqConsumer
             _collector.Stop();
         }
 
+        internal void SetProbing(bool probing)
+        {
+            _collector.SingleDeliveries = probing;
+        }
+
+        // Call after the native dispatcher has handed over every message of a cancelled subscription. Batches can still run
+        // on this channel, so each message is returned separately.
+        internal async Task ReturnWaitingAsync(CancellationToken token)
+        {
+            await _collector.ReturnWaitingAsync().ConfigureAwait(false);
+
+            foreach (var tag in TakeUnhandled())
+            {
+                await _channel.BasicNackAsync(tag, false, true, token).ConfigureAwait(false);
+            }
+        }
+
         // Call after the workers end and the subscription is cancelled. Every other message of the channel is settled then,
         // so one native request can return all of these.
         internal async ValueTask ReturnUnhandledAsync(CancellationToken token)
         {
             await _collector.Returned.ConfigureAwait(false);
-            var tag = Math.Max(_unhandledTag, Volatile.Read(ref _refusedTag));
+            var tag = Volatile.Read(ref _refusedTag);
+
+            foreach (var unhandled in TakeUnhandled())
+            {
+                tag = Math.Max(tag, unhandled);
+            }
 
             if (tag > Volatile.Read(ref _lostTag))
             {
@@ -141,8 +172,22 @@ internal sealed partial class RabbitMqConsumer
 
         private void Leave(RabbitMqDelivery delivery)
         {
-            _unhandledTag = Math.Max(_unhandledTag, delivery.Message.DeliveryTag);
+            lock (_unhandled)
+            {
+                _unhandled.Add(delivery.Message.DeliveryTag);
+            }
+
             ReleaseBody(delivery);
+        }
+
+        private ulong[] TakeUnhandled()
+        {
+            lock (_unhandled)
+            {
+                ulong[] tags = [.. _unhandled];
+                _unhandled.Clear();
+                return tags;
+            }
         }
 
         private static void ReleaseBody(in RabbitMqDelivery delivery)
@@ -271,6 +316,11 @@ internal sealed partial class RabbitMqConsumer
                 {
                     if (dispositions.Span[i].Kind != DispositionKind.SettledByHandler)
                     {
+                        if (_owner._endpoint.Settlement.BeforeRequeue is { } beforeRequeue)
+                        {
+                            await beforeRequeue(deliveries.Span[i]).WaitAsync(_abort).ConfigureAwait(false);
+                        }
+
                         await _owner._endpoint.Settlement.SettleAsync(deliveries.Span[i], Disposition.Redeliver(TimeSpan.Zero), _abort).ConfigureAwait(false);
                     }
                 }

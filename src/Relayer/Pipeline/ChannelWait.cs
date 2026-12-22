@@ -60,6 +60,12 @@ internal sealed class ChannelWait<T> : IValueTaskSource, IDisposable
         return new(this, _signal.Version);
     }
 
+    // Ends the current wait early. Any thread can call this.
+    internal void Interrupt()
+    {
+        Signal(runAsynchronously: true);
+    }
+
     private ITimer CreateTimer()
     {
         using (ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow())

@@ -132,6 +132,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) | Pub/Sub batch handlers keep native callbacks open | Accepted |
 | [D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch) | The SQS circuit counts each message of a batch | Accepted |
 | [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) | A batch handler call can run in one PostgreSQL transaction with its inbox records | Accepted |
+| [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch) | The RabbitMQ circuit returns the messages that wait for a batch | Accepted |
 
 ---
 
@@ -2721,7 +2722,7 @@ Implements `IBatchHandler<TMessage>` for RabbitMQ queue consumers (#2269).
 - **Closed channel.** When the broker closes only the channel, the native client does not recover it. The native `ChannelShutdownAsync` event then fails the consumer at once, as for a single-message consumer (#2283). Workers that wait for messages or run handlers would not notice.
 - **Failure outside the failure pipeline.** When a dead-letter copy or an acknowledgement fails, the messages that were not settled return to the queue after the same one-second backoff as a single message. The batch pipeline reports which ones were settled, because settling a message twice makes the broker close the channel.
 - **Stop.** Collection ends at once, running batches finish, and one `basic.nack` with `multiple: true` returns the rest. Every other message of the channel is settled by then. Closing the channel would return them too, but newer brokers count that toward a quorum queue's delivery limit (D112).
-- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+- **Circuit breaker.** It counts each message and returns the waiting ones ([D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch)).
 
 **Consequences.** A batch that was filling when the connection dropped can be smaller, because the dropped messages had taken up room in it. Single-message consumers keep their path and its cost.
 
@@ -2800,7 +2801,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
 
-**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus, RabbitMQ, Pub/Sub and NATS still reject the combination, because each pauses and returns messages differently.
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus, Pub/Sub and NATS still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch).
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
 
@@ -2820,3 +2821,20 @@ Extends the PostgreSQL ADO.NET and Dapper consumer boundary to `IBatchHandler<TM
 **Consequences.** One item that always fails uses up the retries of its whole batch, and then every message of that batch takes the final action of the policy. The consumer continues with the next batch. The handler can receive fewer messages than the transport delivered. A duplicate is deserialized before it is recognized, so a handled message that can no longer be read goes to the failure policy.
 
 **Alternatives rejected.** A savepoint for each item needs the handler to work on one item at a time, which removes the reason for a batch. Running the items again one by one after a failure would call a batch handler in a way that the consumer did not configure. Running the single-message boundary for each item would open one transaction for each message.
+
+## D123. The RabbitMQ circuit returns the messages that wait for a batch
+
+Extends [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a-prefetch-of-one) to the batch handlers of [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) (#2319). The batch pipeline counts messages and decides after the whole batch, as for SQS (D121).
+
+**Context.** A batch consumer holds messages that no handler has seen: the batch that is filling and the prefetched messages behind it. The native client has no call that returns them, and the channel stays open during a pause, so the broker does not return them either.
+
+**Decision.** Keep the native cancel and consume of D101, and empty the client between them.
+
+- **Waiting messages.** After the broker confirms the cancel and the native dispatcher has handed over every earlier delivery, the collector gives up its queue and the batch that is filling. Each message is returned with its own `basic.nack`. One request with `multiple: true` would also return the messages of batches that still run.
+- **Same channel.** A resumed subscription does not mark earlier deliveries as lost, because running batches still have to settle them. Only a subscription that native recovery restores does.
+- **Probe.** The probe subscription has a prefetch of one, so the collector ends a batch after one message instead of waiting for the batch time.
+- **Rejected batches.** A batch that the circuit rejects returns to the queue only after its subscription is cancelled, also while a probe runs. It would otherwise come straight back to the probe subscription.
+
+**Consequences.** The queue shows every message as ready during the break, except those of batches that still run. On a quorum queue, opening the circuit costs each waiting message one delivery attempt, as for single messages (D101). Consumers without a circuit breaker make the same native calls and allocate nothing extra.
+
+**Alternative rejected.** Stopping the collector and its workers for each pause would reuse the code for a host stop. Workers of the new collector would then run beside batches of the old one and exceed `Concurrency`.

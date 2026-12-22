@@ -20,6 +20,8 @@ internal sealed class BatchCollector<T>
     private readonly TaskCompletionSource _returned = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _collected;
     private int _stopped;
+    private volatile bool _returning;
+    private volatile bool _singleDeliveries;
 
     // The transport limits the outstanding deliveries, which bounds the queue. After a stop, unhandled receives each
     // delivery that no worker got, one at a time. It must not throw.
@@ -39,6 +41,19 @@ internal sealed class BatchCollector<T>
     internal int MaximumSize => _executor.MaximumSize;
 
     internal bool IsStopped => _stop.IsCancellationRequested;
+
+    // Ends each batch after one delivery, for a transport that delivers only one until it is settled.
+    internal bool SingleDeliveries
+    {
+        get
+        {
+            return _singleDeliveries;
+        }
+        set
+        {
+            _singleDeliveries = value;
+        }
+    }
 
     // Completes after a stop, when unhandled has received every delivery that no worker got.
     internal Task Returned => _returned.Task;
@@ -81,6 +96,28 @@ internal sealed class BatchCollector<T>
         _ = ReturnQueuedAsync();
     }
 
+    // Passes every delivery that no worker got to unhandled, including those of the batch that is filling. The collector
+    // stays usable. Call this one at a time, after the transport has stopped delivering.
+    internal async Task ReturnWaitingAsync()
+    {
+        _returning = true;
+        _wait.Interrupt();
+        await _collecting.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+        try
+        {
+            while (_received.Reader.TryRead(out var delivery))
+            {
+                _unhandled(delivery);
+            }
+        }
+        finally
+        {
+            _returning = false;
+            _collecting.Release();
+        }
+    }
+
     // Every worker can be busy, so the queue is emptied here instead of by the next collection.
     private async Task ReturnQueuedAsync()
     {
@@ -105,7 +142,7 @@ internal sealed class BatchCollector<T>
         }
     }
 
-    // Returns zero when the collector stops. The deliveries collected so far then go to unhandled.
+    // Returns zero when the collector stops or ReturnWaitingAsync runs. The deliveries collected so far then go to unhandled.
     [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<int> CollectAsync(T[] deliveries)
@@ -116,15 +153,19 @@ internal sealed class BatchCollector<T>
 
         try
         {
-            return await _executor.ReceiveAsync(deliveries, _stop.Token).ConfigureAwait(false);
+            var count = await _executor.ReceiveAsync(deliveries, _stop.Token).ConfigureAwait(false);
+
+            if (!_returning)
+            {
+                return count;
+            }
+
+            LeaveCollected(deliveries);
+            return 0;
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested)
         {
-            for (var i = 0; i < _collected; i++)
-            {
-                _unhandled(deliveries[i]);
-            }
-
+            LeaveCollected(deliveries);
             return 0;
         }
         finally
@@ -133,8 +174,22 @@ internal sealed class BatchCollector<T>
         }
     }
 
+    private void LeaveCollected(T[] deliveries)
+    {
+        for (var i = 0; i < _collected; i++)
+        {
+            _unhandled(deliveries[i]);
+        }
+    }
+
     private ValueTask<int> ReceiveAsync(Memory<T> destination, TimeSpan maximumWait, CancellationToken stop)
     {
+        // Zero ends the batch.
+        if (_returning || _singleDeliveries && _collected != 0)
+        {
+            return new(0);
+        }
+
         if (_received.Reader.TryRead(out destination.Span[0]!))
         {
             _collected++;
@@ -169,8 +224,21 @@ internal sealed class BatchCollector<T>
                 }
             }
 
-            await _wait.WaitAsync(remaining).ConfigureAwait(false);
+            var pending = _wait.WaitAsync(remaining);
+
+            // ReturnWaitingAsync sets the flag before it interrupts, so one side always sees the other.
+            if (_returning)
+            {
+                _wait.Interrupt();
+            }
+
+            await pending.ConfigureAwait(false);
             stop.ThrowIfCancellationRequested();
+
+            if (_returning)
+            {
+                return 0;
+            }
         }
         while (!_received.Reader.TryRead(out destination.Span[0]!));
 

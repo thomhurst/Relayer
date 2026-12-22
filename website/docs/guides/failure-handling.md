@@ -271,7 +271,7 @@ Every receive counts as a delivery attempt, so check these settings before you e
 
 ### RabbitMQ
 
-RabbitMQ queue consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/rabbitmq.md#batch-handlers):
+RabbitMQ queue consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
 
 ```csharp
 rabbit.Consume("orders", consumer =>
@@ -293,6 +293,7 @@ Opening the circuit cancels the native consumer with `basic.cancel`. The pause d
 
 After `BreakDuration`, Relayer subscribes again with a prefetch of one and lets one message test recovery. Success restores the configured `PrefetchCount` and resumes the consumer. Failure opens the circuit for another `BreakDuration`, and so does a handler that requests `ISettlementFeature.Retry(TimeSpan.Zero)`.
 
+- **[Batch handlers](../transports/rabbitmq.md#batch-handlers)** can use the circuit. It counts each message, so `MinimumThroughput` is a number of messages, not batches. Relayer counts the whole batch before it decides what happens to the failed messages. If the circuit opens, they return to the queue without a dead-letter copy, and the completed ones are acknowledged. Messages that were waiting for a batch return too. The handler gets a batch of one message when the consumer tests recovery, without waiting for the batch to fill.
 - **Stop and restart.** Stopping the host drains running handlers and does not subscribe again. A consumer that you restart through [`IConsumerControl`](../transports/rabbitmq.md#start-consumers-later) while its circuit is open stays paused until the break ends.
 - **Connection loss.** Automatic recovery does not restart a paused consumer. If the break ends during an outage, the consumer resumes once the connection recovers.
 - **Health.** A paused consumer with an open channel reports healthy. `relayer.circuit.state` records each change.

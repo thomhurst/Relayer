@@ -279,12 +279,6 @@ public class RabbitMqConfigurationTests
             consumer.Options.ChannelOptions = new(false, false, consumerDispatchConcurrency: 2);
             consumer.Concurrency(2).Batch(2, TimeSpan.Zero).Handler<SampleBatchHandler>();
         })).Throws<InvalidOperationException>().WithMessageContaining("set ChannelOptions.ConsumerDispatchConcurrency to 1");
-        await Assert.That(() => ResolveBatch(static consumer =>
-        {
-            consumer.Options.PrefetchCount = 2;
-            consumer.Options.CircuitBreaker = new();
-            consumer.Batch(2, TimeSpan.Zero).Handler<SampleBatchHandler>();
-        })).Throws<NotSupportedException>().WithMessageContaining("remove CircuitBreaker or use IHandler<TMessage> without Batch");
     }
 
     private static ITransport ResolveBatch(Action<ConsumerBuilder<RabbitMqConsumerOptions>> configure)

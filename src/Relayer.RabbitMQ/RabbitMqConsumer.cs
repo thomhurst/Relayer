@@ -113,11 +113,6 @@ internal sealed partial class RabbitMqConsumer
 
     private static void ValidateBatch(ConsumerDefinition<RabbitMqConsumerOptions> consumer)
     {
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw new NotSupportedException($"RabbitMQ consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
-        }
-
         if (consumer.Options.ChannelOptions.ConsumerDispatchConcurrency != 1)
         {
             throw new InvalidOperationException($"RabbitMQ consumer '{consumer.Source}': set ChannelOptions.ConsumerDispatchConcurrency to 1, its default. Native callbacks only collect the messages of a batch, in queue order. Concurrency({consumer.Concurrency}) sets how many batches run at once.");
@@ -206,6 +201,8 @@ internal sealed partial class RabbitMqConsumer
 
         if (_batches is { } batches)
         {
+            // A prefetch of one can never fill a batch, so a probe must not wait for more messages.
+            batches.SetProbing(probing);
             native = new BatchConsumer(this, channel, batches);
             native.ReceivedAsync += batches.ReceivedAsync;
         }
@@ -604,6 +601,10 @@ internal sealed partial class RabbitMqConsumer
                     await _drained.Task.WaitAsync(token).ConfigureAwait(false);
                 }
             }
+
+            // Nothing arrives after this point. Without a confirmed cancel, for example during an outage, a batch could
+            // still wait to return its messages.
+            _native?.Cancelled.TrySetResult();
 
             if (_batches is { } batches)
             {

@@ -28,7 +28,12 @@ internal sealed partial class RabbitMqConsumer
         pipeline.CircuitChanged = SignalCircuit;
         // A classic queue has no delivery limit, so a permanent failure at its head would fail every probe.
         pipeline.CircuitCountsRetryFailuresOnly = true;
-        _endpoint.Settlement.BeforeRequeue = delivery => _circuit.State == 1 ? WaitForCancelAsync(delivery) : Task.CompletedTask;
+        // The batch pipeline records its outcome before it settles, so a message that returns while a probe is unfinished
+        // was rejected. Without the wait it would come straight back to the probe subscription until the probe ends.
+        // A single message can itself be the unfinished probe, so it must not wait for its own outcome.
+        _endpoint.Settlement.BeforeRequeue = _receiveBatch is not null
+            ? delivery => _circuit.State != 0 ? WaitForCancelAsync(delivery) : Task.CompletedTask
+            : delivery => _circuit.State == 1 ? WaitForCancelAsync(delivery) : Task.CompletedTask;
         telemetry.RecordCircuitState(0);
     }
 
@@ -140,6 +145,13 @@ internal sealed partial class RabbitMqConsumer
         if (_subscribed && (pause || state == 1 || _probing && state == 0))
         {
             await CancelAsync(channel, _native!, token).ConfigureAwait(false);
+        }
+
+        // The queue keeps the messages during the break. This also discards what a lost connection left behind.
+        if (!_subscribed && _batches is { } batches && _native is { } cancelled)
+        {
+            await cancelled.Unregistered.Task.WaitAsync(token).ConfigureAwait(false);
+            await batches.ReturnWaitingAsync(token).ConfigureAwait(false);
         }
 
         if (!_subscribed && _circuit.State != 1)
