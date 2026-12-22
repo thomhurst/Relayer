@@ -4,7 +4,7 @@ namespace Relayer.Outbox.SqlServer;
 public static class SqlServerOutboxSchema
 {
     /// <summary>Returns SQL that creates the schema and restores missing indexes on current tables.</summary>
-    /// <remarks>Existing columns and index definitions are left as deployed.</remarks>
+    /// <remarks>Existing columns and index definitions are left as deployed. An insert sequence that has no cache gets one.</remarks>
     public static string CreateScript(SqlServerOutboxOptions? options = null)
     {
         options ??= new();
@@ -49,8 +49,7 @@ public static class SqlServerOutboxSchema
         return $"""
             IF SCHEMA_ID(N'{Literal(schema)}') IS NULL
                 EXEC(N'CREATE SCHEMA {Literal(quotedSchema)}');
-            IF OBJECT_ID(N'{Literal(sequence)}', N'SO') IS NULL
-                CREATE SEQUENCE {sequence} AS bigint START WITH 1 INCREMENT BY 1 NO CACHE;
+            {CreateSequenceScript(sequence)}
             {CreateLeaseScript(options)}
             IF OBJECT_ID(N'{Literal(inbox)}', N'U') IS NULL
                 CREATE TABLE {inbox} (
@@ -114,8 +113,7 @@ public static class SqlServerOutboxSchema
         return $"""
             IF @@TRANCOUNT = 0 THROW 51000, 'Run the ordered outbox upgrade in an explicit transaction with all writers and workers stopped.', 1;
             IF COL_LENGTH(N'{Literal(table)}', N'seq') IS NOT NULL THROW 51000, 'The outbox already has an insert sequence.', 1;
-            IF OBJECT_ID(N'{Literal(sequence)}', N'SO') IS NULL
-                CREATE SEQUENCE {sequence} AS bigint START WITH 1 INCREMENT BY 1 NO CACHE;
+            {CreateSequenceScript(sequence)}
             ALTER TABLE {table} ADD seq bigint NULL;
             """ + $"""
 
@@ -159,6 +157,18 @@ public static class SqlServerOutboxSchema
                     INCLUDE (deliver_at, claim_expires_at) WHERE status = 'pending';
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @outboxObjectId AND name = N'{Literal(parked)}')
                 CREATE INDEX {QuoteIdentifier(parked)} ON {table} (lane, seq) INCLUDE (ordering_key) WHERE status = 'parked';
+            """;
+    }
+
+    // Without a cache, SQL Server flushes its log for every generated value. The cache belongs to the server, not to a
+    // session, so values stay in allocation order. A crash skips the unused cached values and never reuses them.
+    private static string CreateSequenceScript(string sequence)
+    {
+        return $"""
+            IF OBJECT_ID(N'{Literal(sequence)}', N'SO') IS NULL
+                CREATE SEQUENCE {sequence} AS bigint START WITH 1 INCREMENT BY 1 CACHE 1000;
+            ELSE IF EXISTS (SELECT 1 FROM sys.sequences WHERE object_id = OBJECT_ID(N'{Literal(sequence)}', N'SO') AND is_cached = 0)
+                ALTER SEQUENCE {sequence} CACHE 1000;
             """;
     }
 

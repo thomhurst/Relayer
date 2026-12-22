@@ -61,6 +61,43 @@ public sealed class OrderedSchemaUpgradeTests(SqlServerFixture database)
     }
 
     [Test]
+    public async Task Initial_schema_caches_an_existing_uncached_sequence_without_restarting_it()
+    {
+        // Exercise both identifier and SQL literal escaping.
+        var options = new SqlServerOutboxOptions { TablePrefix = "c_]'" + TestContext.Current!.Isolation.GetIsolatedName("cache") + "_" };
+        var sequence = SqlServerOutboxSchema.Sequence(options);
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(SqlServerOutboxSchema.CreateScript(options), connection);
+        await command.ExecuteNonQueryAsync();
+        await Assert.That(await IsCached()).IsTrue();
+
+        // Earlier versions deployed the sequence with NO CACHE.
+        command.CommandText = $"ALTER SEQUENCE {sequence} NO CACHE;";
+        await command.ExecuteNonQueryAsync();
+        await Assert.That(await IsCached()).IsFalse();
+        var last = await Next();
+
+        command.CommandText = SqlServerOutboxSchema.CreateScript(options);
+        await command.ExecuteNonQueryAsync();
+        await Assert.That(await IsCached()).IsTrue();
+        await Assert.That(await Next()).IsGreaterThan(last);
+
+        async Task<bool> IsCached()
+        {
+            await using var read = new SqlCommand("SELECT is_cached FROM sys.sequences WHERE object_id = OBJECT_ID(@sequence)", connection);
+            read.Parameters.AddWithValue("@sequence", sequence);
+            return (bool)(await read.ExecuteScalarAsync())!;
+        }
+
+        async Task<long> Next()
+        {
+            await using var next = new SqlCommand($"SELECT NEXT VALUE FOR {sequence}", connection);
+            return (long)(await next.ExecuteScalarAsync())!;
+        }
+    }
+
+    [Test]
     public async Task Ordered_membership_preserves_existing_maintenance_lease_schema()
     {
         var data = new StoreData(database);

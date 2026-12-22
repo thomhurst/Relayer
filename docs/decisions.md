@@ -1907,6 +1907,14 @@ Use one native `sp_sequence_get_range` reservation immediately before an ordered
 map the returned range to buffered send positions. Mixed batches retain their relative send order as well.
 This uses the database's own sequence allocator instead of relying on bulk insertion order or sorting UUIDs.
 Unordered-only bulk copies keep server-default sequence assignment. UUIDs remain message/claim identities.
+
+Create the sequence with `CACHE 1000` (#2453). With `NO CACHE`, SQL Server flushes its log for every generated value,
+so an unordered commit paid one flush per row. The cache belongs to the server, not to a session, so values keep
+their allocation order across sessions. After a crash the sequence continues above the cached values: they become a
+gap and are never issued again. The schema script also adds the cache to a sequence deployed without one.
+Reserving a range for unordered commits too was rejected: `sp_sequence_get_range` needs `UPDATE` permission on the
+sequence, which writers that insert through the column default do not need today, and it adds a round trip.
+
 The explicit upgrade preserves legacy UUID order and resumes the native sequence above migrated rows.
 Never restart it during ordinary operation; gaps and unordered concurrent writers are allowed under D50.
 

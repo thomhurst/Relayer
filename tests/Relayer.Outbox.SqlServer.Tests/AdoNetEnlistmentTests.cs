@@ -94,6 +94,42 @@ public class AdoNetEnlistmentTests(SqlServerFixture fixture)
     }
 
     [Test]
+    public async Task Unordered_commit_does_not_flush_the_server_log_for_each_row()
+    {
+        await using var database = new Database(fixture);
+        await database.Start();
+        await using var provider = database.Services();
+        await using var scope = provider.CreateAsyncScope();
+        var outbox = scope.ServiceProvider.GetRequiredService<SqlServerOutbox>();
+        var enlistment = scope.ServiceProvider.GetRequiredService<IOutboxEnlistment>();
+        await using var connection = await database.Open();
+        await using var transaction = await outbox.BeginTransactionAsync(connection);
+        const int RowCount = 100;
+
+        for (var i = 0; i < RowCount; i++)
+        {
+            await enlistment.EnlistAsync(Record(), default);
+        }
+
+        var before = await SequenceWaits();
+        await transaction.CommitAsync();
+        var waits = await SequenceWaits() - before;
+
+        await Assert.That(await database.Count()).IsEqualTo((long)RowCount);
+        // An uncached sequence waits once per row. A cached one waits only when it refills its cache.
+        await Assert.That(waits).IsLessThan(10L);
+
+        // Reads from another session, because the outbox transaction owns this connection until it commits.
+        Task<long> SequenceWaits()
+        {
+            return database.Scalar($"""
+                SELECT COALESCE(SUM(waiting_tasks_count), 0) FROM sys.dm_exec_session_wait_stats
+                WHERE session_id = {connection.ServerProcessId} AND wait_type = N'SEQUENCE_GENERATION'
+                """);
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Rollback_and_disposal_discard_business_changes_and_buffered_rows(bool synchronous)
