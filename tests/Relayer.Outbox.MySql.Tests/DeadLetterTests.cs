@@ -176,6 +176,57 @@ public sealed class DeadLetterTests
     }
 
     [Test]
+    public async Task Redrive_from_a_cursor_reaches_one_message_beyond_the_row_limit_and_leaves_the_others()
+    {
+        await using var data = await Create();
+        await MakeDead(data, Id(1), ordered: false);
+        var manager = Manager(data);
+
+        // Row 1001 is the first one that a redrive without a cursor cannot read.
+        await data.Execute($"""
+            INSERT INTO relayer_dead (id, lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at, attempts, last_error, tenant_id, failed_at)
+            WITH RECURSIVE digits (digit) AS (SELECT 0 UNION ALL SELECT digit + 1 FROM digits WHERE digit < 31),
+                copies (number) AS (SELECT high.digit * 32 + low.digit FROM digits AS high CROSS JOIN digits AS low)
+            SELECT UNHEX(CONCAT('01900000000070008000', LPAD(HEX(number), 12, '0'))), lane, ordering_key, transport, destination, message_type, headers, body, created_at, deliver_at, attempts, last_error, tenant_id, failed_at
+            FROM relayer_dead CROSS JOIN copies WHERE id = {Stored(Id(1))} AND number BETWEEN 2 AND 1003
+            """);
+        var selected = Id(1002).ToString("D");
+        var scanned = new List<string?>();
+
+        bool Match(DeadLetterMessage message)
+        {
+            scanned.Add(message.MessageId);
+            return message.MessageId == selected;
+        }
+
+        await Assert.That(await manager.RedriveAsync("store", Match, 1000)).IsEqualTo(0);
+        await Assert.That(scanned.Count).IsEqualTo(1000);
+        scanned.Clear();
+
+        var before = await manager.PeekAsync("store", 1000);
+        await Assert.That(before.NextCursor).IsEqualTo(Id(1000).ToString("D"));
+        await Assert.That(await manager.RedriveFromAsync("store", before.NextCursor!, Match, 1000)).IsEqualTo(1);
+        await Assert.That(scanned).IsEquivalentTo(new string?[] { Id(1001).ToString("D"), selected, Id(1003).ToString("D") }, CollectionOrdering.Matching);
+
+        var after = await manager.PeekAsync("store", 1000);
+        await Assert.That(after.Messages.Select(Describe)).IsEquivalentTo(before.Messages.Select(Describe), CollectionOrdering.Matching);
+        var rest = await manager.PeekAsync("store", 1000, after.NextCursor);
+        await Assert.That(rest.Messages.Select(static message => message.MessageId)).IsEquivalentTo(new string?[] { Id(1001).ToString("D"), Id(1003).ToString("D") }, CollectionOrdering.Matching);
+        await Assert.That(await Scalar(data, $"SELECT COUNT(*) FROM relayer_outbox WHERE id = {Stored(Id(1002))} AND status = 'pending' AND attempts = 0")).IsEqualTo(1L);
+        await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox")).IsEqualTo(1L);
+
+        // Without a filter, the bound counts from the cursor.
+        await Assert.That(await manager.RedriveFromAsync("store", before.NextCursor!, maxMessages: 1)).IsEqualTo(1);
+        await Assert.That((await manager.PeekAsync("store", 1000, before.NextCursor)).Messages.Single().MessageId).IsEqualTo(Id(1003).ToString("D"));
+
+        static (string?, int, string?, DateTimeOffset) Describe(DeadLetterMessage message)
+        {
+            var details = message.Features.GetRequired<MySqlDeadLetterDetails>();
+            return (message.MessageId, details.Record.Attempts, details.Record.LastError, details.FailedAt);
+        }
+    }
+
+    [Test]
     public async Task Changes_skip_rows_that_another_transaction_has_locked_and_peek_does_not_wait()
     {
         await using var data = await Create();
@@ -322,6 +373,8 @@ public sealed class DeadLetterTests
         var manager = new MySqlDeadLetterManager("store", source, new());
         await Assert.That(async () => await manager.PeekAsync("other")).Throws<ArgumentException>();
         await Assert.That(async () => await manager.PeekAsync("store", cursor: "bad")).Throws<ArgumentException>();
+        await Assert.That(async () => await manager.RedriveFromAsync("store", "bad")).Throws<ArgumentException>();
+        await Assert.That(async () => await manager.RedriveFromAsync("store", null!)).Throws<ArgumentNullException>();
         await Assert.That(async () => await manager.RedriveAsync("store", maxMessages: 0)).Throws<ArgumentOutOfRangeException>();
         await Assert.That(async () => await manager.PurgeAsync("store", 1001)).Throws<ArgumentOutOfRangeException>();
         await Assert.That(() => new ServiceCollection().AddRelayerMySqlDeadLetters("store", source, new() { TablePrefix = new('p', 53) })).Throws<ArgumentException>();

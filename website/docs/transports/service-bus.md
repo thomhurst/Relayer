@@ -375,7 +375,7 @@ Authentication remains application-owned. Mapping alone does not install authent
 | --- | --- | --- |
 | `GET /` | None | Configured `{ id, destination }` sources |
 | `GET /messages` | Query: `source`, optional `maxMessages` and opaque `cursor` | `{ messages: [{ messageId, body }], nextCursor }` |
-| `POST /redrive` | JSON: `source`, optional `maxMessages` and `messageIds` | `{ affectedMessages }` |
+| `POST /redrive` | JSON: `source`, optional `maxMessages`, `messageIds` and, for a [database outbox](#outbox-dead-letters-over-http), `cursor` | `{ affectedMessages }` |
 | `POST /purge` | JSON: `source`, optional `maxMessages` | `{ affectedMessages }` |
 
 `body` contains base64-encoded bytes when available, including an empty string for a zero-byte body. Service Bus AMQP Value and Sequence bodies appear as `null`. The response contains only the portable snapshot fields. Supply source IDs as query or JSON values, including subscription IDs such as `events/Subscriptions/audit`. URL-encode query values. All operations default to 20 messages and accept 1–100. Specify each JSON property only once. Purge and redrive reject unknown or repeated properties with `400` before calling the manager, even if a repeated `messageIds` ends in `null`. Invalid input and manager argument validation return `400` with an `{ error }` explanation; POST requests require JSON (`415` otherwise). Request cancellation reaches the manager; broker failures propagate to application exception handling.
@@ -389,7 +389,7 @@ Content-Type: application/json
 {"source":"orders","maxMessages":100,"messageIds":["order-42","order-43"]}
 ```
 
-The non-empty `messageIds` array accepts up to 100 IDs and matches them exactly (case-sensitive). Omit `messageIds` to redrive all messages encountered in that scan. Both redrive and purge return `400` with a JSON error for `"messageIds": null` before calling the manager. The scan examines at most `maxMessages` deliveries, not that many matches; unmatched messages remain in the DLQ. Purge permanently removes up to the bound and does not accept filters. Concurrent operations may see different messages. Redrive remains at-least-once, can partially succeed before failure or cancellation, and topic redrive can fan out to every subscription as described above. Inspect the source before retrying a failed maintenance request.
+The non-empty `messageIds` array accepts up to 100 IDs and matches them exactly (case-sensitive). Omit `messageIds` to redrive all messages encountered in that scan. Both redrive and purge return `400` with a JSON error for `"messageIds": null` or `"cursor": null` before calling the manager. A redrive with a `cursor` returns `400` for every message broker; only database outboxes support it. The scan examines at most `maxMessages` deliveries, not that many matches; unmatched messages remain in the DLQ. Purge permanently removes up to the bound and does not accept filters. Concurrent operations may see different messages. Redrive remains at-least-once, can partially succeed before failure or cancellation, and topic redrive can fan out to every subscription as described above. Inspect the source before retrying a failed maintenance request.
 
 These endpoints use source-generated JSON and support Native AOT without adding ASP.NET dependencies to core. For Kafka, pass the Kafka transport's name to `MapRelayerDeadLetters` and use a configured dead-letter topic, such as `orders.dead-letter`, as `source`. The same routes, request limits and application-owned authorization apply; maintenance retains the [Kafka manager's broker-specific semantics](kafka.md#inspect-and-redrive-dead-letters). Kafka redrive advances its dedicated group's offsets without deleting originals; an unmatched record pauses its partition for that call. Purge deletes partition prefixes for all consumer groups, rather than selected records. HTTP inspection exposes only message IDs and body bytes: it cannot distinguish a Kafka tombstone from an empty body or expose `KafkaDeadLetterFeature.Record`. Use the manager directly when inspection needs that native metadata; redrive still preserves tombstones.
 
@@ -422,10 +422,16 @@ Use the store name, here `orders-outbox`, as `source`. It is the only source tha
 
 `messageId` is the outbox row ID. The response does not include the error, the attempt count or the failure time; read those with `IDeadLetterManager` in code. Redrive makes rows pending again for the existing workers and does not send them itself.
 
-**100-row limit:** one HTTP request reads at most 100 dead rows, while the manager reads up to 1000 in code. Redrive and purge always start at the lowest row ID, and a peek `cursor` does not move that start. A redrive whose `messageIds` are all after the first 100 dead rows therefore returns `{"affectedMessages":0}`. To reach such a row, do one of the following:
+**100-row limit:** one HTTP request reads at most 100 dead rows. Without a `cursor`, redrive starts at the lowest row ID, so it returns `{"affectedMessages":0}` when the selected rows are all after the first 100. To redrive a row on a later page, send the `cursor` that you used to read that page, with the same `maxMessages`. Do not send the `nextCursor` which that page returned: it starts after the page.
 
-- Call `RedriveAsync` in code with `maxMessages: 1000` and a filter. This reaches the first 1000 rows.
-- Redrive the earlier rows first by omitting `messageIds`, or purge them if you no longer need them. Purge deletes them permanently and has no filter, so inspect them first.
+```http
+POST /ops/outbox-dead-letters/redrive
+Content-Type: application/json
+
+{"source":"orders-outbox","maxMessages":100,"cursor":"01900000-0000-7000-8000-000000000064","messageIds":["01900000-0000-7000-8000-000000000065"]}
+```
+
+The earlier rows do not change. An invalid cursor returns `400`. Purge does not accept a `cursor` or a filter: it permanently deletes from the lowest row ID, so inspect those rows first.
 
 See the [PostgreSQL](../reference/postgres-store.md#poison-rows-and-key-release), [SQL Server](../reference/sqlserver-store.md#inspect-redrive-and-purge-dead-rows) and [MySQL](../reference/mysql-store.md#inspect-redrive-and-purge-dead-rows) guides for ordered rows, locking and transactions.
 

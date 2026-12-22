@@ -759,15 +759,43 @@ Redrive one message by its `MessageId`, or omit the filter to redrive every row 
 await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000);
 ```
 
+A call reads at most 1000 rows from the lowest ID. To redrive a message on a later page, pass the cursor that you
+used to read that page, with the same `maxMessages`:
+
+```csharp
+string? cursor = null;
+
+while (true)
+{
+    var current = await manager.PeekAsync("orders", maxMessages: 1000, cursor);
+
+    if (current.Messages.Any(message => message.MessageId == selectedId))
+    {
+        // The first page has no cursor.
+        _ = cursor is null
+            ? await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000)
+            : await manager.RedriveFromAsync("orders", cursor, message => message.MessageId == selectedId, maxMessages: 1000);
+        break;
+    }
+
+    if (current.NextCursor is null)
+    {
+        break;
+    }
+
+    cursor = current.NextCursor;
+}
+```
+
 - `PeekAsync` changes nothing. Pass `NextCursor` to read the next page. `SqlServerDeadLetterDetails` holds the
   original `OutboxRecord` and the `FailedAt` time.
 - `RedriveAsync` makes rows pending again with zero attempts and no error. It never sends; your existing workers do.
   An ordered row keeps its original sequence, so it is sent before later rows with its key.
 - `PurgeAsync` permanently deletes dead rows and their parked rows, which releases later rows with the same key.
 
-Each call reads 1–1000 rows (default 20). Redrive and purge always start at the lowest ID, and the bound counts
-the rows read, not the matches. A filtered redrive cannot reach a row beyond the first 1000: redrive or purge the
-earlier rows first. A purge has no filter, so inspect that prefix before you call it.
+Each call reads 1–1000 rows (default 20), and the bound counts the rows read, not the matches. `RedriveAsync` and
+`PurgeAsync` start at the lowest ID. `RedriveFromAsync` starts after its cursor and leaves the earlier rows unchanged.
+An invalid cursor throws `ArgumentException`. A purge has no filter and no cursor, so inspect the first rows before you call it.
 
 To manage dead rows over HTTP, map the [shared management endpoints](../transports/service-bus.md#outbox-dead-letters-over-http).
 An HTTP request reads at most 100 rows.

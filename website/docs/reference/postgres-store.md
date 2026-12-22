@@ -213,6 +213,34 @@ When you decide to redrive a message, use its `MessageId` as `selectedId`.
 await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000);
 ```
 
+A call reads at most 1000 rows from the lowest ID. To redrive a message on a later page, pass the cursor that you
+used to read that page, with the same `maxMessages`:
+
+```csharp
+string? cursor = null;
+
+while (true)
+{
+    var current = await manager.PeekAsync("orders", maxMessages: 1000, cursor);
+
+    if (current.Messages.Any(message => message.MessageId == selectedId))
+    {
+        // The first page has no cursor.
+        _ = cursor is null
+            ? await manager.RedriveAsync("orders", message => message.MessageId == selectedId, maxMessages: 1000)
+            : await manager.RedriveFromAsync("orders", cursor, message => message.MessageId == selectedId, maxMessages: 1000);
+        break;
+    }
+
+    if (current.NextCursor is null)
+    {
+        break;
+    }
+
+    cursor = current.NextCursor;
+}
+```
+
 Use the same application-owned data source, schema and prefix as the workers. `List()` exposes the
 configured store as one source. Peek is non-destructive and pages by an opaque cursor.
 `PostgreSqlDeadLetterDetails` exposes the owned original `OutboxRecord` and `FailedAt` timestamp.
@@ -220,11 +248,9 @@ Redrive restores pending rows for existing workers, resets attempts and clears t
 it never sends directly. Ordered redrive preserves the original sequence before later same-key rows.
 `PurgeAsync` permanently discards dead rows and their barriers, releasing later same-key rows without
 replaying the failed row. Calls scan at most the requested batch (1–1000 rows); filtered redrive can
-change fewer rows. The bound counts scanned rows, not matches. Each call starts at the lowest ID;
-repeating the same filtered call does not advance past unmatched rows. Peek cursors only page inspection,
-not redrive. Select a bound that includes the desired row (up to 1000); this API cannot selectively redrive
-a row beyond that prefix. Drain earlier rows with unfiltered redrive, or explicitly discard them with
-purge, before reaching deeper rows. Neither operation is an inspection-only way to advance the prefix.
+change fewer rows. The bound counts scanned rows, not matches. `RedriveAsync` and `PurgeAsync` start at the
+lowest ID, so repeating the same filtered call does not advance past unmatched rows. `RedriveFromAsync` starts
+after its cursor and leaves the earlier rows unchanged. An invalid cursor throws `ArgumentException`.
 Concurrent management calls skip locked dead rows. Filter errors and database failures roll back the entire batch.
 
 To manage dead rows over HTTP, map the [shared management endpoints](../transports/service-bus.md#outbox-dead-letters-over-http).

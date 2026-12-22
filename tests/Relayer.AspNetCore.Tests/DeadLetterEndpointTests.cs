@@ -147,6 +147,34 @@ public sealed class DeadLetterEndpointTests
         await Assert.That(fixture.Manager.Count).IsEqualTo(7);
     }
 
+    [Test]
+    public async Task Redrive_forwards_the_cursor_filter_and_scan_bound()
+    {
+        var manager = new CursorManager();
+        await using var fixture = await Fixture.Start(secondManager: manager);
+        using var response = await fixture.Post("redrive", """{"source":"orders","maxMessages":7,"messageIds":["selected"],"cursor":"42"}""", "/archive");
+
+        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("""{"affectedMessages":3}""");
+        await Assert.That(manager.Cursor).IsEqualTo("42");
+        await Assert.That(manager.Source).IsEqualTo("orders");
+        await Assert.That(manager.Count).IsEqualTo(7);
+        await Assert.That(manager.Filter!(manager.Selected)).IsTrue();
+        await Assert.That(manager.Filter(manager.Empty)).IsFalse();
+    }
+
+    [Test]
+    public async Task Redrive_from_a_cursor_is_rejected_when_the_manager_does_not_support_it()
+    {
+        await using var fixture = await Fixture.Start();
+        using var response = await fixture.Post("redrive", """{"source":"orders","cursor":"42"}""");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await Assert.That(error.RootElement.GetProperty("error").GetString()).Contains("'orders' cannot redrive from a cursor. Omit the cursor");
+        // The manager must not redrive from the start instead.
+        await Assert.That(fixture.Manager.Calls).IsEqualTo(0);
+    }
+
     private static string RedriveBody(int count)
     {
         return JsonSerializer.Serialize(new
@@ -176,6 +204,10 @@ public sealed class DeadLetterEndpointTests
     [Arguments("redrive", """{"source":"orders","messageIds":["selected",""]}""")]
     [Arguments("redrive", """{"source":"orders","messageIds":["selected"," "]}""")]
     [Arguments("purge", """{"source":"orders","messageIds":["x"]}""")]
+    [Arguments("purge", """{"source":"orders","cursor":"42"}""")]
+    [Arguments("purge", """{"source":"orders","cursor":null}""")]
+    [Arguments("redrive", """{"source":"orders","cursor":null}""")]
+    [Arguments("redrive", """{"source":"orders","cursor":"42","cursor":"43"}""")]
     public async Task Invalid_bodies_are_actionable_and_do_not_call_manager(string route, string body)
     {
         await using var fixture = await Fixture.Start();
@@ -380,7 +412,7 @@ public sealed class DeadLetterEndpointTests
             return client.PostAsync(prefix + "/" + route, new StringContent(json, Encoding.UTF8, "application/json"), cancellationToken);
         }
 
-        public static async Task<Fixture> Start(bool protect = false, Manager? secondManager = null)
+        public static async Task<Fixture> Start(bool protect = false, IDeadLetterManager? secondManager = null)
         {
             var manager = new Manager();
             var builder = WebApplication.CreateSlimBuilder();
@@ -447,7 +479,18 @@ public sealed class DeadLetterEndpointTests
         }
     }
 
-    private sealed class Manager : IDeadLetterManager
+    private sealed class CursorManager : Manager, IDeadLetterManager
+    {
+        public async ValueTask<int> RedriveFromAsync(string source, string cursor, Func<DeadLetterMessage, bool>? filter = null, int maxMessages = 20, CancellationToken cancellationToken = default)
+        {
+            await RedriveAsync(source, filter, maxMessages, cancellationToken);
+            Cursor = cursor;
+            return 3;
+        }
+    }
+
+    // Does not implement RedriveFromAsync, like a manager written before it existed.
+    private class Manager : IDeadLetterManager
     {
         public readonly DeadLetterMessage Selected = new() { MessageId = "selected", Body = new byte[] { 1, 2 } };
         public readonly DeadLetterMessage Empty = new() { MessageId = "empty" };

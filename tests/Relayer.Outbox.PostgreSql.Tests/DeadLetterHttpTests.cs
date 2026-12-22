@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -66,22 +67,32 @@ public class DeadLetterHttpTests
     }
 
     [Test]
-    public async Task Redrive_reaches_a_message_beyond_the_first_100_after_earlier_rows_are_removed()
+    public async Task Redrive_from_a_cursor_reaches_a_message_beyond_the_first_100_and_leaves_the_others()
     {
         await using var fixture = new PostgreSqlFixture();
         await fixture.StartAsync();
         await using var source = NpgsqlDataSource.Create(fixture.ConnectionString);
         await PostgreSqlOutboxStoreTests.CreateSchema(source);
-        var ids = CreateIds(101);
+        var ids = CreateIds(102);
         await InsertDead(source, ids[0]);
         await CopyDead(source, ids[0], ids[1..]);
         await using var app = await StartApp(source);
         using var client = app.GetTestClient();
-        var redriveLast = $$"""{"source":"orders","maxMessages":100,"messageIds":["{{ids[100]}}"]}""";
+        using var first = await Peek(client, "&maxMessages=100");
+        var cursor = first.RootElement.GetProperty("nextCursor").GetString();
 
-        await Assert.That(await Post(client, "redrive", redriveLast)).IsEqualTo(0);
-        await Assert.That(await Post(client, "purge", """{"source":"orders","maxMessages":1}""")).IsEqualTo(1);
-        await Assert.That(await Post(client, "redrive", redriveLast)).IsEqualTo(1);
+        await Assert.That(await Post(client, "redrive", $$"""{"source":"orders","maxMessages":100,"messageIds":["{{ids[101]}}"]}""")).IsEqualTo(0);
+        await Assert.That(await Post(client, "redrive", $$"""{"source":"orders","maxMessages":100,"messageIds":["{{ids[101]}}"],"cursor":"{{cursor}}"}""")).IsEqualTo(1);
+
+        using var unchanged = await Peek(client, "&maxMessages=100");
+        await Assert.That(MessageIds(unchanged)).IsEquivalentTo(MessageIds(first), CollectionOrdering.Matching);
+        using var rest = await Peek(client, $"&maxMessages=100&cursor={cursor}");
+        await Assert.That(MessageIds(rest)).IsEquivalentTo([ids[100].ToString()], CollectionOrdering.Matching);
+
+        using var invalid = new StringContent("""{"source":"orders","cursor":"bad"}""", Encoding.UTF8, "application/json");
+        using var rejected = await client.PostAsync("/manage/redrive", invalid);
+        await Assert.That(rejected.StatusCode).IsEqualTo(HttpStatusCode.BadRequest);
+        await Assert.That(await rejected.Content.ReadAsStringAsync()).Contains("dead-letter cursor");
     }
 
     // Distinct timestamps make the version 7 IDs sort in creation order.

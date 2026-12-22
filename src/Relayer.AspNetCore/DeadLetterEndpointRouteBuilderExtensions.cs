@@ -84,7 +84,7 @@ public static class DeadLetterEndpointRouteBuilderExtensions
                 catch (JsonException)
                 {
                     context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                    await WriteErrorAsync(context, "Invalid JSON body. Specify source, maxMessages (1–100) and optional messageIds for redrive at most once.").ConfigureAwait(false);
+                    await WriteErrorAsync(context, "Invalid JSON body. Specify source, maxMessages (1–100) and, for redrive, optional cursor and messageIds at most once.").ConfigureAwait(false);
                     return;
                 }
 
@@ -105,6 +105,11 @@ public static class DeadLetterEndpointRouteBuilderExtensions
             if (request?.MessageIds is { } ids && (operation != Operation.Redrive || ids.Length is < 1 or > 100 || Array.Exists(ids, string.IsNullOrWhiteSpace)))
             {
                 throw new ArgumentException("messageIds is supported only for redrive and must contain 1 to 100 non-empty identifiers; omit it to redrive all scanned messages.");
+            }
+
+            if (request?.Cursor is not null && operation != Operation.Redrive)
+            {
+                throw new ArgumentException("cursor is supported only for redrive; purge always starts at the first message.");
             }
 
             if (operation == Operation.Peek)
@@ -132,9 +137,11 @@ public static class DeadLetterEndpointRouteBuilderExtensions
                 filter = message => message.MessageId is { } id && set.Contains(id);
             }
 
-            var affected = operation == Operation.Redrive
-                ? await manager.RedriveAsync(source, filter, maxMessages, cancellationToken).ConfigureAwait(false)
-                : await manager.PurgeAsync(source, maxMessages, cancellationToken).ConfigureAwait(false);
+            var affected = await (operation == Operation.Purge
+                ? manager.PurgeAsync(source, maxMessages, cancellationToken)
+                : request.Cursor is { } cursor
+                    ? manager.RedriveFromAsync(source, cursor, filter, maxMessages, cancellationToken)
+                    : manager.RedriveAsync(source, filter, maxMessages, cancellationToken)).ConfigureAwait(false);
             await context.Response.WriteAsJsonAsync(new OperationResult(affected),
                 DeadLetterJsonContext.Default.OperationResult, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
