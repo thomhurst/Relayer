@@ -94,7 +94,7 @@ internal sealed partial class NatsConsumerWorker
         // until AckWait. So wait until the fetches of this consumer that the pause cancelled have ended. After a short break,
         // the circuit can open again during that wait and cancel newer fetches. A return that comes just before the pause sets
         // this task is safe without the wait, because a pause cancels no fetch in its first second.
-        while (Volatile.Read(ref _circuitFetchesEnded) is { IsCompleted: false } ended)
+        while (Volatile.Read(ref _circuitPullsEnded) is { IsCompleted: false } ended)
         {
             await ended.WaitAsync(token).ConfigureAwait(false);
         }

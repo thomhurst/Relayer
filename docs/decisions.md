@@ -137,6 +137,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
 | [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) | The Service Bus circuit tests recovery of a batch consumer with one call | Accepted |
 | [D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records) | The Kafka circuit holds a batch and retries its unfinished records | Accepted |
+| [D128](#d128-the-nats-circuit-ends-its-pulls-before-it-returns-a-message) | The NATS circuit ends its pulls before it returns a message | Accepted |
 | [D129](#d129-the-service-bus-circuit-tests-recovery-of-single-message-consumers-with-one-call) | The Service Bus circuit tests recovery of single-message consumers with one call | Accepted |
 | [D130](#d130-sql-server-records-a-batch-with-one-insert-that-repeats-after-a-duplicate-key) | SQL Server records a batch with one insert that repeats after a duplicate key | Accepted |
 
@@ -2505,7 +2506,7 @@ Applies [D10](#d10-relayer-owns-the-failure-pipeline) to NATS JetStream consumer
 - Only retryable failures count, as on Kafka. Without a delivery limit, a permanent failure at the head of the stream would fail every probe.
 - A `ConsumeAsync` call that is cancelled or times out while the connection drops is made again. It waits for the native reconnect. Permanent native failures still fault the hosted consumer.
 
-**Consequences.** Consumers without a circuit breaker make the same native calls as before. An idle worker can receive a returned message before the server processes its unsubscribe; it returns that message again without running the handler, which raises the native delivery count. A worker whose handler is still running drains after that handler ends. The server keeps returned messages in memory only, so after a server restart `AckWait` controls their redelivery.
+**Consequences.** Consumers without a circuit breaker make the same native calls as before. Messages return only after the cancelled pulls have ended ([D128](#d128-the-nats-circuit-ends-its-pulls-before-it-returns-a-message)). A worker whose handler is still running drains after that handler ends. The server keeps returned messages in memory only, so after a server restart `AckWait` controls their redelivery.
 
 **Alternatives rejected.** The native `PauseConsumerAsync` pauses the durable consumer for every application instance, including healthy ones, and needs server 2.11 and API permissions. A NAK with the break duration as its delay also hides the message from healthy consumers.
 
@@ -2911,6 +2912,23 @@ Extends the Kafka consumer circuit to the batch handlers of [D99](#d99-kafka-bat
 **Consequences.** The next batch of a lane starts only after the held batch is finished, so ordering is the same as without a circuit. Releasing a held batch replays all of its records, including the finished ones, because Dekaf has marked none of them. Consumers without a circuit breaker make the same native calls and allocate nothing extra. With one, the bookkeeping is pooled per handler.
 
 **Alternative rejected.** Testing recovery with one record is right for transports that limit delivery attempts. Kafka has no such limit, so a failed test with several records brings none of them closer to the dead-letter topic. One record would also split the batch into more handler calls, and a record that always fails would keep the healthy records behind it from being tested.
+
+## D128. The NATS circuit ends its pulls before it returns a message
+
+Extends [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-with-a-pull-of-one) for consumers that handle one message at a time (#2348). [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) already does this for batches.
+
+**Context.** D105 sent the NAK while the cancelled `ConsumeAsync` calls still drained. The server offers a returned message to any open pull, and can lose it to one that is just ending. Nobody then receives it until `AckWait`. With `MaxMsgs` above one, which is the default, the pull of the worker that handles the failed message is open too. A worker cannot wait for its own pull inside its handler pipeline, because the pull ends only when the enumeration continues.
+
+**Decision.** The pull loop sends the NAKs, not the settlement step of the pipeline.
+
+- A message that the open circuit returns stays with its worker while the worker's native enumeration drains to its end. The worker then waits for the other pulls that the pause cancelled, and sends its NAKs. Every worker ends its own pull before it waits, so workers whose messages fail together never wait for each other.
+- A running handler keeps its worker's pull open. The wait therefore lasts at most one second. After that, the NAK goes out as before.
+- Once a worker holds a message to return, it returns the rest of that pull without running a handler, even if the break ends while the pull still drains. A handler would keep the worker's own pull open.
+- The `nak` span starts after the process span has ended, and keeps it as its parent.
+
+**Consequences.** This consumer no longer receives its own returned message during the pause, unless a handler runs for more than a second after the circuit opens. In that case the message can wait in that worker's buffer until its handler ends, or be lost to its ending pull until `AckWait`. A connection loss or a stop does not extend the wait. Consumers without a circuit breaker make the same native calls and allocate nothing extra per message.
+
+**Alternatives rejected.** Waiting only for the pulls of idle workers needs no limit, but leaves the pulls of the failed workers open, and those are the ones that end next. An unlimited wait for every pull would let one long handler hold the messages back from healthy instances.
 
 ## D129. The Service Bus circuit tests recovery of single-message consumers with one call
 

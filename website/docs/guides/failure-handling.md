@@ -386,7 +386,7 @@ nats.Consume("orders-worker", consumer =>
 
 As on Kafka, the circuit counts one delivery after its in-process retries, and only exceptions classified as `FailureAction.Retry` count as failures. Permanent failures still go to the dead-letter subject.
 
-While the circuit is open, the consumer pulls no messages. Running handlers finish, and messages that they complete are acknowledged as usual. The message that opened the circuit, other retryable failures and buffered messages that had not started return to the stream with a native negative acknowledgement, without a dead-letter copy. Other instances that share the durable consumer can receive them, and those instances are not paused.
+While the circuit is open, the consumer pulls no messages. Running handlers finish, and messages that they complete are acknowledged as usual. The message that opened the circuit, other retryable failures and buffered messages that had not started return to the stream with a native negative acknowledgement, without a dead-letter copy. They return as soon as the consumer's open pulls have ended, so the server cannot hand them to a pull that is just ending. A handler that is still running delays them by at most one second. Other instances that share the durable consumer can receive them, and those instances are not paused.
 
 After `BreakDuration`, one worker pulls one message to test recovery. Success resumes every worker with the configured `Settings`. Failure opens the circuit for another `BreakDuration`. The circuit stays half-open while there are no messages to pull.
 
