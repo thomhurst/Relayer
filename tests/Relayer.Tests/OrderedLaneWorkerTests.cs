@@ -20,12 +20,11 @@ public sealed class OrderedLaneWorkerTests
             return new(1);
         };
 
-        await OrderedLaneWorker.RunAsync(worker, TimeSpan.FromTicks(leaseTicks), TimeSpan.FromMilliseconds(1),
-            TimeProvider.System, default, default, scheduleTimeout: (source, delay) =>
-            {
-                scheduled.Add(delay);
-                source.CancelAfter(delay);
-            });
+        await OrderedLaneWorker.RunAsync(worker, TimeSpan.FromTicks(leaseTicks), TimeSpan.FromMilliseconds(1), TimeProvider.System, default, default, scheduleTimeout: (source, delay) =>
+        {
+            scheduled.Add(delay);
+            source.CancelAfter(delay);
+        });
 
         var expected = TimeSpan.FromMilliseconds(milliseconds);
         await Assert.That(scheduled).IsEquivalentTo(new[] { expected, expected });
@@ -267,6 +266,30 @@ public sealed class OrderedLaneWorkerTests
         await Assert.That(worker.Releases).IsEqualTo(1);
     }
 
+    [Test]
+    public async Task Failed_lease_release_is_reported_once_and_the_worker_still_stops()
+    {
+        var failure = new InvalidOperationException("database offline");
+        var reported = new List<Exception>();
+        var worker = new Worker
+        {
+            Release = () => throw failure,
+            ReleaseError = reported.Add
+        };
+        worker.Send = _ =>
+        {
+            worker.StopRequested = true;
+            return new(1);
+        };
+
+        await Run(worker, TimeProvider.System);
+
+        var error = await Assert.That(reported).HasSingleItem();
+        await Assert.That(error).IsSameReferenceAs(failure);
+        await Assert.That(worker.Releases).IsEqualTo(1);
+        await Assert.That(worker.Errors).IsEqualTo(0);
+    }
+
     private static Task Run(Worker worker, TimeProvider clock, CancellationToken idle = default)
     {
         return OrderedLaneWorker.RunAsync(worker, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(1), clock, default, idle);
@@ -343,6 +366,10 @@ public sealed class OrderedLaneWorkerTests
         internal Action Rebalance = () =>
         {
         };
+        internal Action Release = () =>
+        {
+        };
+        internal Action<Exception> ReleaseError = static error => throw error;
         internal OrderedBatchCancellation Cancellation;
         internal int Rebalances, Scans, Errors, Releases;
 
@@ -378,6 +405,7 @@ public sealed class OrderedLaneWorkerTests
         {
             token.ThrowIfCancellationRequested();
             Releases++;
+            Release();
             return ValueTask.CompletedTask;
         }
 
@@ -388,7 +416,7 @@ public sealed class OrderedLaneWorkerTests
 
         public void ReleaseFailed(Exception error)
         {
-            throw error;
+            ReleaseError(error);
         }
     }
 }

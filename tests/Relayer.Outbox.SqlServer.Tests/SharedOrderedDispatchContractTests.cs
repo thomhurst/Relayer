@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Relayer.TestFixtures;
 using Relayer.Transports;
@@ -38,15 +39,15 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
         }
 
         public override OrderedWorker Worker(RecordingTransport transport, TimeProvider? clock = null,
-            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null)
+            RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null, ILoggerFactory? loggers = null)
         {
             return new WorkerAdapter(
-                        new(database.ConnectionString, new()
-                        {
-                            Lanes = 1,
-                            TablePrefix = _data.Options.TablePrefix,
-                            RetrySendFailure = scopes is null ? static error => error is IOException : null
-                        }, [transport], NullLogger<SqlServerOrderedDispatcher>.Instance, clock, instrumentation, scopes: scopes));
+                new(database.ConnectionString, new()
+                {
+                    Lanes = 1,
+                    TablePrefix = _data.Options.TablePrefix,
+                    RetrySendFailure = scopes is null ? static error => error is IOException : null
+                }, [transport], (loggers ?? NullLoggerFactory.Instance).CreateLogger<SqlServerOrderedDispatcher>(), clock, instrumentation, scopes: scopes));
         }
 
         public override async Task Insert(Guid id, int? lane, string orderingKey = "customer-Ã©")
@@ -136,8 +137,13 @@ public sealed class SharedOrderedDispatchContractTests(SqlServerFixture database
         {
             await using var connection = new SqlConnection(database.ConnectionString);
             await connection.OpenAsync();
-            await using var command = new SqlCommand($"SELECT COUNT_BIG(*) FROM [{_data.Options.TablePrefix}leases]", connection);
+            await using var command = new SqlCommand($"SELECT COUNT_BIG(*) FROM {SqlServerOutboxSchema.OrderedLeaseTable(_data.Options)}", connection);
             return (long)(await command.ExecuteScalarAsync())!;
+        }
+
+        public override async Task DropLeases()
+        {
+            await _data.Execute($"DROP TABLE {SqlServerOutboxSchema.OrderedLeaseTable(_data.Options)}");
         }
 
         public override ValueTask DisposeAsync()
