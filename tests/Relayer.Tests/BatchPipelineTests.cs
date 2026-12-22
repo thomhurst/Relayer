@@ -170,9 +170,12 @@ public class BatchPipelineTests
             provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(),
             static (_, error, _) => ValueTask.FromException(error));
         builder.ConfigureConsumer(provider, declaration.Build());
-        await Assert.That(() => builder.BuildBatch(
+        var error = await Assert.That(() => builder.BuildBatch(
             provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider)))
             .Throws<InvalidOperationException>().WithMessageContaining("single-message handlers and middleware");
+        await Assert.That(error!.Message).Contains(" EntityFrameworkCore<TContext>(...) on PostgreSQL");
+        await Assert.That(error.Message).Contains(" SqlServerEntityFrameworkCore<TContext>(...) on SQL Server");
+        await Assert.That(error.Message).Contains(" MySqlEntityFrameworkCore<TContext>(...) on MySQL");
     }
 
     private sealed class SingleMiddleware : IConsumeMiddleware
