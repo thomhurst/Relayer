@@ -145,6 +145,28 @@ public class RabbitMqConfigurationTests
     }
 
     [Test]
+    [Arguments("exchange")]
+    [Arguments("queue")]
+    public async Task Repeated_native_names_fail_before_connecting(string kind)
+    {
+        await using var provider = Provider(options =>
+        {
+            if (kind == "exchange")
+            {
+                options.Exchanges.Add(new("orders"));
+                options.Exchanges.Add(new("orders"));
+            }
+            else
+            {
+                options.Queues.Add(new("orders"));
+                options.Queues.Add(new("orders"));
+            }
+        });
+        await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<ArgumentException>()
+            .WithMessage($"Duplicate RabbitMQ {kind} 'orders'.");
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(1)]
     [Arguments(2)]
@@ -154,7 +176,6 @@ public class RabbitMqConfigurationTests
     [Arguments(6)]
     [Arguments(7)]
     [Arguments(8)]
-    [Arguments(9)]
     public async Task Invalid_native_declarations_fail_before_connecting(int scenario)
     {
         await using var provider = Provider(options =>
@@ -174,8 +195,10 @@ public class RabbitMqConfigurationTests
                     options.Bindings.Add(new("orders", "", ""));
                     break;
                 case 4:
-                    options.Queues.Add(new("orders"));
-                    options.Queues.Add(new("orders"));
+                    options.DelayedExchanges.Add("", new("delayed")
+                    {
+                        Type = "direct"
+                    });
                     break;
                 case 5:
                     options.Exchanges.Add(new("orders")
@@ -191,12 +214,6 @@ public class RabbitMqConfigurationTests
                     break;
                 case 8:
                     options.PublisherChannelOptions = new(true, false);
-                    break;
-                case 9:
-                    options.DelayedExchanges.Add("", new("delayed")
-                    {
-                        Type = "direct"
-                    });
                     break;
             }
         });

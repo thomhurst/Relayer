@@ -655,6 +655,25 @@ public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
         }).Throws<ArgumentOutOfRangeException>();
     }
 
+    [Test]
+    [Arguments(0)]
+    [Arguments(-1)]
+    public async Task Non_positive_consumer_attempt_limit_fails_startup(int maxAttempts)
+    {
+        await using var source = NpgsqlDataSource.Create("Host=unused");
+        await using var provider = Provider(source, consumerOptions: options => options.MaxAttempts = maxAttempts);
+        await Assert.That(async () =>
+        {
+            foreach (var starter in provider.GetServices<IHostedService>())
+            {
+                if (starter is not PostgreSqlDirectDispatcher)
+                {
+                    await starter.StartAsync(default);
+                }
+            }
+        }).Throws<ArgumentOutOfRangeException>().WithMessageContaining("PostgreSQL local consumer 'work': MaxAttempts must be positive.");
+    }
+
     private static PostgreSqlOrderedDispatcher? OrderedWorker(bool ordered, NpgsqlDataSource source, ITransport transport, ServiceProvider provider)
     {
         return ordered ? new(source, new()
