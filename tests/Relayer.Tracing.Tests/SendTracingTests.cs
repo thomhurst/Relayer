@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -400,6 +401,56 @@ public class SendTracingTests
     }
 
     [Test]
+    public async Task Mixed_destination_batch_delivers_in_input_order_with_one_send_span_per_message()
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var stopped = new List<Activity>();
+        using var listener = Listen(tracing, stopped);
+        await using var transport = MixedTransport(tracing, paymentsBatchSize: 4);
+        var orders = Receive(transport, "orders");
+        var payments = Receive(transport, "payments");
+        string[] destinations = ["orders", "payments", "payments", "orders"];
+        var messages = destinations.Select((destination, index) => new OutgoingMessage(destination, new[] { (byte)index })).ToArray();
+
+        await transport.SendBatchAsync(messages, default);
+
+        await Assert.That(stopped.Select(span => span.OperationName).SequenceEqual(destinations.Select(destination => $"send {destination}"))).IsTrue();
+        await Assert.That(stopped.Select(span => span.GetTagItem("messaging.destination.name")).SequenceEqual(destinations)).IsTrue();
+        await Assert.That(stopped.All(span => span.Kind == ActivityKind.Producer)).IsTrue();
+
+        await transport.StartAsync(default);
+        await Assert.That(await Next(orders)).IsEqualTo((byte)0);
+        await Assert.That(await Next(orders)).IsEqualTo((byte)3);
+        await Assert.That(await Next(payments)).IsEqualTo((byte)1);
+        await Assert.That(await Next(payments)).IsEqualTo((byte)2);
+        await transport.StopAsync(default);
+    }
+
+    [Test]
+    public async Task Mixed_destination_batch_over_one_destination_limit_accepts_no_message()
+    {
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        var stopped = new List<Activity>();
+        using var listener = Listen(tracing, stopped);
+        await using var transport = MixedTransport(tracing, paymentsBatchSize: 1);
+        var orders = Receive(transport, "orders");
+        var payments = Receive(transport, "payments");
+        var messages = new OutgoingMessage[] { new("orders", new byte[] { 1 }), new("payments", new byte[] { 2 }) };
+
+        await Assert.That(async () => await transport.SendBatchAsync(messages, default))
+            .Throws<InvalidOperationException>().WithMessage("Endpoint 'payments': batch exceeds MaxBatchSize.");
+        await Assert.That(stopped).IsEmpty();
+
+        // A later message arrives first only when the rejected batch left nothing behind.
+        await transport.SendAsync(new("orders", new byte[] { 3 }), default);
+        await transport.SendAsync(new("payments", new byte[] { 4 }), default);
+        await transport.StartAsync(default);
+        await Assert.That(await Next(orders)).IsEqualTo((byte)3);
+        await Assert.That(await Next(payments)).IsEqualTo((byte)4);
+        await transport.StopAsync(default);
+    }
+
+    [Test]
     public async Task InMemory_registration_integrates_route_and_native_send_without_duplicate_spans()
     {
         var services = new ServiceCollection();
@@ -560,6 +611,31 @@ public class SendTracingTests
     {
         return new("local", new Dictionary<string, InMemoryEndpointOptions> { ["orders"] = new() }, tracing: tracing,
                     loggerFactory: logger is null ? null : new LoggerFactory(logger));
+    }
+
+    private static InMemoryTransport MixedTransport(MessageTracing tracing, int paymentsBatchSize)
+    {
+        return new("local", new Dictionary<string, InMemoryEndpointOptions>
+        {
+            ["orders"] = new() { Capabilities = new() { MaxBatchSize = 4 } },
+            ["payments"] = new() { Capabilities = new() { MaxBatchSize = paymentsBatchSize } }
+        }, tracing: tracing);
+    }
+
+    private static ChannelReader<byte> Receive(InMemoryTransport transport, string endpoint)
+    {
+        var bodies = Channel.CreateUnbounded<byte>();
+        transport.RegisterConsumer(endpoint, (delivery, _) =>
+        {
+            bodies.Writer.TryWrite(delivery.Message.Body.Span[0]);
+            return new(Disposition.Complete);
+        });
+        return bodies.Reader;
+    }
+
+    private static async Task<byte> Next(ChannelReader<byte> bodies)
+    {
+        return await bodies.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     private static ActivityContext Read(ReadOnlyMemory<KeyValuePair<string, WireString>> headers)
