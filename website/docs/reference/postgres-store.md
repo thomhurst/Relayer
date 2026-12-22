@@ -137,6 +137,11 @@ the original ID, stable message type, headers, attempt and scoped services; nati
 features are unavailable because this is an outgoing send. Tenant rows restore their tenant context
 in that scope. Local-handler failures retain the consume pipeline's classification.
 
+If the classifier throws, cannot be created or returns an undefined `FailureAction`, the worker logs an
+error and `DefaultFailureClassifier` decides on the original send failure instead. The row still records
+the attempt, the send error and the next retry time, and messages already sent in the same ordered batch
+stay completed. Cancellation during shutdown still stops the worker.
+
 Register typed native exception rules to distinguish permanent broker rejections from outages.
 For example, with Azure Service Bus:
 

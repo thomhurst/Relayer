@@ -1,12 +1,13 @@
 using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Relayer.Pipeline;
 using Relayer.Transports;
 
 namespace Relayer.Outbox.PostgreSql;
 
 // Classifier scopes and context views exist only on the failed-send path.
-internal sealed class PostgreSqlDispatchFailures(IServiceScopeFactory? scopes)
+internal sealed partial class PostgreSqlDispatchFailures(IServiceScopeFactory? scopes, ILogger logger)
 {
     private readonly DefaultFailureClassifier _fallback = new();
 
@@ -24,22 +25,49 @@ internal sealed class PostgreSqlDispatchFailures(IServiceScopeFactory? scopes)
             return local.Action;
         }
 
-        if (scopes is null)
+        FailureAction? action = null;
+
+        if (scopes is not null)
         {
-            return _fallback.Classify(error, new Context(id, wireType, attempt, message, null, cancellationToken));
+            // An application error here must not lose the failed attempt or roll back rows already sent in the batch.
+            try
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                var services = scope.ServiceProvider;
+
+                if (tenantId is not null && services.GetService<TenantContext>() is { } tenant)
+                {
+                    tenant.Id = new(tenantId);
+                }
+
+                if (services.GetService<IFailureClassifier>() is { } classifier)
+                {
+                    var classified = classifier.Classify(error, new Context(id, wireType, attempt, message, services, cancellationToken));
+
+                    if (!Enum.IsDefined(classified))
+                    {
+                        throw new InvalidOperationException("IFailureClassifier returned an undefined FailureAction.");
+                    }
+
+                    // Assigned before the scope is disposed, so a disposal error keeps the decision.
+                    action = classified;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception classificationError)
+            {
+                ClassificationFailed(logger, classificationError);
+            }
         }
 
-        await using var scope = scopes.CreateAsyncScope();
-        var services = scope.ServiceProvider;
-
-        if (tenantId is not null && services.GetService<TenantContext>() is { } tenant)
-        {
-            tenant.Id = new(tenantId);
-        }
-
-        var classifier = services.GetService<IFailureClassifier>() ?? _fallback;
-        return classifier.Classify(error, new Context(id, wireType, attempt, message, services, cancellationToken));
+        return action ?? _fallback.Classify(error, new Context(id, wireType, attempt, message, null, cancellationToken));
     }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Outbox send failure classification threw; recording the original send failure.")]
+    private static partial void ClassificationFailed(ILogger logger, Exception exception);
 
     private sealed class Context(Guid id, string wireType, int attempt, OutgoingMessage message,
         IServiceProvider? services, CancellationToken cancellationToken) : MessageContext

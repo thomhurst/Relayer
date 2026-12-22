@@ -35,7 +35,7 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
         RelayerInstrumentation? instrumentation = null, IServiceScopeFactory? scopes = null,
         IHostApplicationLifetime? hostLifetime = null)
     {
-        _failures = new(scopes);
+        _failures = new(scopes, logger);
         _source = source;
         _instrumentation = instrumentation;
         _hostLifetime = hostLifetime;

@@ -86,7 +86,7 @@ internal sealed class PostgreSqlDirectDispatcher : OutboxDirectDispatchWorker<Ou
         : base(options.QueueCapacity, options.BatchSize, options.ClaimDuration, transports, logger, instrumentation, timeProvider ?? TimeProvider.System)
     {
         _databaseClaimDuration = PostgreSqlInterval.ElapsedDuration(options.ClaimDuration);
-        _failures = new(scopes);
+        _failures = new(scopes, logger);
         _source = dataSource;
         _target = new(dataSource.ConnectionString);
         _retainSentMessages = storeOptions.RetainSentMessages;
