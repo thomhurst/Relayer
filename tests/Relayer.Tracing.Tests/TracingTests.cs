@@ -539,6 +539,33 @@ public class TracingTests
     }
 
     [Test]
+    [Arguments(null, false, false)]
+    [Arguments("reply-{id}", false, false)]
+    [Arguments(null, true, false)]
+    [Arguments(null, false, true)]
+    public async Task Destination_attributes_are_present_only_when_the_endpoint_sets_them(string? template, bool temporary, bool anonymous)
+    {
+        using var capture = new Capture();
+        using var activity = new MessageOperationTracing(capture.Tracing,
+            new()
+            {
+                System = "servicebus",
+                Destination = "reply-123",
+                DestinationTemplate = template,
+                Temporary = temporary,
+                Anonymous = anonymous
+            }, MessagingOperation.Send).Start();
+        var tags = activity!.TagObjects.ToDictionary(tag => tag.Key, tag => tag.Value);
+
+        await Assert.That(tags.ContainsKey("messaging.destination.template")).IsEqualTo(template is not null);
+        await Assert.That(tags.GetValueOrDefault("messaging.destination.template")).IsEqualTo(template);
+        await Assert.That(tags.ContainsKey("messaging.destination.temporary")).IsEqualTo(temporary);
+        await Assert.That(tags.GetValueOrDefault("messaging.destination.temporary")).IsEqualTo(temporary ? (object)true : null);
+        await Assert.That(tags.ContainsKey("messaging.destination.anonymous")).IsEqualTo(anonymous);
+        await Assert.That(tags.GetValueOrDefault("messaging.destination.anonymous")).IsEqualTo(anonymous ? (object)true : null);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Body_size_is_opt_in(bool enabled)
