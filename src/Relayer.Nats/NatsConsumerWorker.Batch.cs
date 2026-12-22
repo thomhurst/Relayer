@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using Relayer.Transports;
@@ -8,16 +10,73 @@ namespace Relayer.Nats;
 internal delegate ValueTask NatsBatchReceiveDelegate(ReadOnlyMemory<NatsDelivery> deliveries, Memory<Disposition> dispositions,
     CancellationToken cancellationToken);
 
-// Runs a batch handler on native fetches. The pipeline settles every message of a batch separately through SettleContextAsync.
+// Runs a batch handler on native fetches. The pipeline starts the acknowledgements of a batch together through SettleBatchItemAsync.
 internal sealed partial class NatsConsumerWorker
 {
     private NatsBatchRequests? _batch;
-    private NatsBatchReceiveDelegate? _receiveBatch;
+
+    internal NatsBatchReceiveDelegate? ReceiveBatch
+    {
+        get; private set;
+    }
 
     internal void ConfigureBatch(NatsBatchRequests batch, NatsBatchReceiveDelegate receive)
     {
         _batch = batch;
-        _receiveBatch = receive;
+        ReceiveBatch = receive;
+    }
+
+    // Returns the client's own task when tracing is off. The acknowledgements of a batch overlap, so a pooled wrapper for each
+    // one would outgrow its pool and allocate. A failure propagates: the core logs it and marks the shared process span once,
+    // after every acknowledgement of the batch has ended.
+    internal ValueTask SettleBatchItemAsync(MessageContext context)
+    {
+        var feature = context.Features.GetRequired<NativeMessage<NatsDelivery>>();
+
+        if (feature.Disposition.Kind == DispositionKind.SettledByHandler)
+        {
+            return default;
+        }
+
+        if (feature.Disposition.Kind != DispositionKind.Complete)
+        {
+            throw new NotSupportedException(UnsupportedSettlement);
+        }
+
+        var parent = Activity.Current;
+        var activity = _ack.Start();
+
+        if (activity is null)
+        {
+            return feature.Message.Message.AckAsync(s_confirmed, context.CancellationToken);
+        }
+
+        var pending = AcknowledgeTracedAsync(activity, feature.Message, context.CancellationToken);
+        // The acknowledgement owns its span. The next one of this batch must start under the process span again.
+        Activity.Current = parent;
+        return pending;
+    }
+
+    internal static void BatchItemSettled(MessageContext context)
+    {
+        context.Features.GetRequired<NativeMessage<NatsDelivery>>().Disposition = Disposition.SettledByHandler;
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AcknowledgeTracedAsync(Activity activity, NatsDelivery delivery, CancellationToken token)
+    {
+        using var scope = activity;
+
+        try
+        {
+            await delivery.Message.AckAsync(s_confirmed, token).ConfigureAwait(false);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            MessageOperationTracing.Fail(activity, "_OTHER");
+            throw;
+        }
     }
 
     internal static void ValidateBatch(ConsumerConfig config, NatsBatchRequests batch, string stream, string name)
@@ -70,7 +129,7 @@ internal sealed partial class NatsConsumerWorker
 
             try
             {
-                await _receiveBatch!(receiver.Deliveries, dispositions, processing).ConfigureAwait(false);
+                await ReceiveBatch!(receiver.Deliveries, dispositions, processing).ConfigureAwait(false);
             }
             catch (Exception error) when (!processing.IsCancellationRequested)
             {

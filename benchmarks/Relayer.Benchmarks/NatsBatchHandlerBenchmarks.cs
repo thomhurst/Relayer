@@ -11,7 +11,7 @@ using Relayer.Transports;
 
 namespace Relayer.Benchmarks;
 
-/// <summary>Native fetch, JSON, one batch handler call and a confirmed ACK for each message. Publication is outside the measurement.</summary>
+/// <summary>Native fetch, JSON, one batch handler call and a confirmed ACK for each message, with the ACKs of a batch in flight together. Publication is outside the measurement.</summary>
 [MemoryDiagnoser]
 public class NatsBatchHandlerBenchmarks
 {
@@ -82,7 +82,7 @@ public class NatsBatchHandlerBenchmarks
         var worker = new NatsConsumerWorker(_stream, "worker", new(), 1, _provider.GetRequiredService<MessageTracing>());
         var pipeline = new ConsumePipelineBuilder(_provider.GetRequiredService<IServiceScopeFactory>(),
             _provider.GetRequiredService<MessageTypeRegistry>(), _serializer, static (_, error, _) => ValueTask.FromException(error))
-            .Settle(worker.SettleContextAsync)
+            .SettleBatchConcurrently(worker.SettleBatchItemAsync, NatsConsumerWorker.BatchItemSettled)
             .BuildBatch(_provider.GetRequiredService<HandlerRegistry>().Descriptors.Single(definition.Selects), definition);
         _receive = new(pipeline, new("ce-"), BatchSize);
         _receiver = new(_consumer, NatsBatchRequests.Create(definition)!, _stop.Token);
@@ -107,6 +107,7 @@ public class NatsBatchHandlerBenchmarks
     public async Task NativeBatch()
     {
         var messages = new INatsJSMsg<ReadOnlyMemory<byte>>[BatchSize];
+        var acknowledgements = new ValueTask[BatchSize];
 
         for (var handled = 0; handled < Count;)
         {
@@ -132,10 +133,15 @@ public class NatsBatchHandlerBenchmarks
 
             for (var i = 0; i < count; i++)
             {
-                await messages[i].AckAsync(new()
+                acknowledgements[i] = messages[i].AckAsync(new()
                 {
                     DoubleAck = true
-                });
+                }, _stop.Token);
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                await acknowledgements[i];
             }
 
             handled += count;
