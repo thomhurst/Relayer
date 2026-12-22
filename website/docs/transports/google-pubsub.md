@@ -74,9 +74,49 @@ consumer.Options.Settings = new SubscriberClient.Settings
 };
 ```
 
-The default maximum outstanding element count is one. Native flow control supplies backpressure and the concurrency bound; Relayer does not add a scheduler. A mismatch fails startup. Streaming callbacks deliver individual messages; batch handlers fail startup.
+The default maximum outstanding element count is one. Native flow control supplies backpressure and the concurrency bound; Relayer does not add a scheduler. A mismatch fails startup. An `IHandler<TMessage>` receives one message at a time. To process several messages in one call, use a [batch handler](#batch-handlers), which needs a different limit.
 
 Every transport with consumers must set `PublisherSettings.EnableMessageOrdering = true`. Poison-message copies preserve ordering keys received from external publishers, including on unordered subscriptions. Startup rejects disabled publisher ordering before processing can begin. Send-only transports can leave it disabled.
+
+## Batch handlers
+
+Use a [batch handler](../guides/handlers.md#batch-handlers) to process several messages in one call, for example to write them to a database together:
+
+```csharp
+pubsub.Consume(subscription.ToString(), consumer =>
+{
+    consumer.Batch(50, TimeSpan.FromMilliseconds(200)); // Up to 50 messages, at most 200 ms after the first.
+    consumer.Options.Settings = new SubscriberClient.Settings
+    {
+        FlowControlSettings = new Google.Api.Gax.FlowControlSettings(50, null),
+    };
+    consumer.Failures(new() { DeadLetterEndpoint = deadLetter.ToString() });
+    consumer.Handler<AuditHandler>();
+});
+```
+
+The native client delivers one message at a time, so Relayer collects each batch. The wait starts with the first message of a batch. When it ends, the handler receives the messages that have arrived. With `TimeSpan.Zero`, the handler receives the messages that are ready.
+
+**Set `MaxOutstandingElementCount` to the batch size times `Concurrency`.** `Concurrency` sets how many batches run at once. The native client holds no more messages than the limit, so batches could never fill with a smaller value. Startup rejects any other value. A `MaxOutstandingByteCount` limit can also end the supply before a batch is full. The batch then runs when the wait ends.
+
+**Ordering keys make batches smaller.** On a subscription with `EnableMessageOrdering`, the native client holds the next message of a key until the previous one is acknowledged. A batch therefore contains at most one message for each key, and messages with the same key are handled in order. The messages that wait for their key also count toward `MaxOutstandingElementCount`. With few active keys, batches rarely fill, so keep the wait short or use `TimeSpan.Zero`.
+
+Failures are handled per message. Items marked with `item.Fail(error)`, unreadable bodies and unknown message types are retried or copied to the dead-letter topic, and the other messages succeed. Relayer replies to Pub/Sub after every message has an outcome, with a separate acknowledgement for each one. If a dead-letter copy cannot be published, the messages that are not yet settled return to the subscription, including those that the handler had already processed. Handlers must therefore tolerate repeats.
+
+The native client extends the acknowledgement deadlines while a batch fills and runs, up to `MaxTotalAckExtension`, which is 60 minutes by default. Keep the wait plus the handling time below it. Otherwise Pub/Sub delivers the messages again.
+
+When the host stops, running batches finish within the stop deadline. Messages that no handler has received return to the subscription at once.
+
+Startup rejects combinations that batches do not support:
+
+- a `MaxOutstandingElementCount` other than the batch size times `Concurrency`
+- `CircuitBreaker`, which measures and holds single messages
+- consumer and global middleware, including the database inbox and transaction boundaries
+- tenant propagation
+- raw message mappings
+- other handlers on the same consumer
+
+Each batch has one `process` span, which contains one `ack` or `nack` span for each message. Dead-lettered messages are counted; the per-message process metrics are not recorded.
 
 ## Request and response
 
@@ -113,7 +153,8 @@ CloudEvents attributes use the Pub/Sub binary binding's `ce-` prefix, for exampl
 |---|---|
 | Delivery | At least once; Ack follows durable handler work and failure-copy completion |
 | Native recovery | Google's streaming client reconnects and extends acknowledgement leases |
-| Batching | Native publisher batching; up to 1,000 messages per native request, with native byte limits |
+| Send batching | Native publisher batching; up to 1,000 messages per native request, with native byte limits |
+| Receive batching | [Batch handlers](#batch-handlers), collected from native streaming callbacks |
 | Message size | Native 10,000,000-byte limit; attributes and request overhead also consume native limits |
 | Scheduled sends | Not available natively; use the durable outbox |
 | Durable redelivery policy | Unavailable: Nack cannot persist changed failure attributes; `RedeliveryDelays` fails startup |
@@ -244,7 +285,7 @@ The predefined role `roles/pubsub.viewer` contains both. `roles/pubsub.publisher
 
 The check uses the retry and timeout settings of your API clients. By default, a service that does not answer holds the check for one minute. If your readiness probe needs a faster answer, configure `GetTopicSettings` and `GetSubscriptionSettings` on the clients, or set a shorter `Timeout` on the `relayer.transport` health check registration.
 
-Each consumer reports idle, or the time when its oldest running handler started. `ConsumerStallTimeout` determines when that handler makes the consumer unhealthy. A newer message that completes cannot hide it. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle. A consumer that has not started, is stopping or has stopped reports unavailable state, which is unhealthy. A subscriber that failed permanently reports its native error.
+Each consumer reports idle, or the time when its oldest running handler or batch started. `ConsumerStallTimeout` determines when that handler makes the consumer unhealthy. A newer message that completes cannot hide it. A consumer paused by its [circuit breaker](#consumer-failure-circuit) reports as idle. A consumer that has not started, is stopping or has stopped reports unavailable state, which is unhealthy. A subscriber that failed permanently reports its native error.
 
 The native client reconnects by itself and does not expose its connection state, so a consumer stays idle during an outage. The connectivity check reports the outage. Handler tracking is on only with this package and adds no allocation per message.
 
@@ -278,7 +319,7 @@ Google's subscriber intentionally treats some initial `StreamingPull` write fail
 
 The tests share an official Pub/Sub emulator per test session and isolate each scenario's topics and subscriptions. The conformance suite runs send/receive/settle, ordering, trace propagation, stored creation-context copies and recovery after Toxiproxy drops live TCP connections while the emulator preserves endpoint state. If a native initial-write TCP failure permanently faults the subscriber, the fixture explicitly disposes and recreates its DI application against the same topic and subscription; unrelated shutdown failures still fail the suite. A deterministic initial-write fault test exercises this application recreation path. Native delay, on-demand dead-letter and metadata-preserving durable retry cases return explicit capability skips. Separate emulator tests cover native Nack, unchanged creation attributes, handler drain, durable poison copies and the circuit breaker. The emulator ignores the outstanding-message limit, and it can redeliver one ordering key out of order when the client sends two returns at the same time. The circuit tests therefore check the limit that the consumer requests and send returns one at a time. IAM, authentication, regional ordering, exactly-once acknowledgement guarantees and production dead-letter-policy forwarding are not established by emulator tests.
 
-`tests/Relayer.GooglePubSub.AotSmoke` publishes a warning-clean executable and exercises topology plus a generated JSON handler round trip. Set `PUBSUB_EMULATOR_HOST` to a ready emulator. `GooglePubSubSendBenchmarks` compares acknowledged native and Relayer JSON sends against that emulator. `GooglePubSubBrokerReceiveBenchmarks` compares native streaming pull and drained acknowledgements over fresh 512-message workloads, using the same JSON contract, native flow control and handler on both paths. `GooglePubSubReceiveBenchmarks` compares already-delivered JSON processing with the same scoped handler; it diagnoses pipeline cost independently of network acquisition and is not a broker-throughput result. `GooglePubSubPoolBenchmarks` measures reusable state bursts within and beyond the fixed retention capacity. All use `MemoryDiagnoser`; local results are diagnostic, not performance compliance claims.
+`tests/Relayer.GooglePubSub.AotSmoke` publishes a warning-clean executable and exercises topology plus a generated JSON handler round trip. Set `PUBSUB_EMULATOR_HOST` to a ready emulator. `GooglePubSubSendBenchmarks` compares acknowledged native and Relayer JSON sends against that emulator. `GooglePubSubBrokerReceiveBenchmarks` compares native streaming pull and drained acknowledgements over fresh 512-message workloads, using the same JSON contract, native flow control and handler on both paths. `GooglePubSubBatchReceiveBenchmarks` compares a [batch handler](#batch-handlers) with the same batching written directly on `SubscriberClient`, with one open callback for each message on both paths. `GooglePubSubReceiveBenchmarks` compares already-delivered JSON processing with the same scoped handler; it diagnoses pipeline cost independently of network acquisition and is not a broker-throughput result. `GooglePubSubPoolBenchmarks` measures reusable state bursts within and beyond the fixed retention capacity. All use `MemoryDiagnoser`; local results are diagnostic, not performance compliance claims.
 
 Relayer retains at most 256 reusable send states per topic publisher and 256 callback replies per consumer. Larger concurrent bursts remain supported: a pool miss allocates and returned overflow is collected rather than retained for the transport lifetime. Native string-valued attributes and ordering keys require string conversions on send; the raw send benchmark performs the same conversions.
 

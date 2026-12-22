@@ -23,6 +23,8 @@ internal sealed class GooglePubSubReply
 {
     internal SubscriberClient.Reply? Value;
     internal int HealthSlot = -1;
+    // The open native callback of a message in a batch.
+    internal TaskCompletionSource<SubscriberClient.Reply>? Completion;
 }
 
 /// <summary>Reads Pub/Sub data and attributes without copying or enumerating them.</summary>

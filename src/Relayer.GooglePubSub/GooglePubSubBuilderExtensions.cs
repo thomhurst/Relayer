@@ -27,7 +27,7 @@ public static class GooglePubSubBuilderExtensions
         {
             var definition = provider.GetRequiredService<RelayerConfiguration>().Transports.Single(item => item.Name == name);
             var options = provider.GetRequiredService<IOptionsMonitor<GooglePubSubTransportOptions>>().Get(name);
-            return new(name, options, definition, provider.GetRequiredService<MessageTracing>());
+            return new(name, options, definition, provider.GetRequiredService<HandlerRegistry>(), provider.GetRequiredService<MessageTracing>());
         });
         builder.Services.AddSingleton<ITransport>(provider => provider.GetRequiredKeyedService<GooglePubSubTransport>(name));
         builder.Services.AddKeyedSingleton<IGooglePubSubClients>(name, (provider, _) => provider.GetRequiredKeyedService<GooglePubSubTransport>(name));
@@ -74,7 +74,7 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
         foreach (var declaration in definition.Consumers)
         {
             var consumer = (ConsumerDefinition<GooglePubSubConsumerOptions>)declaration;
-            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
+            var batched = consumer.BatchSize > 1;
             var endpoint = new MessagingEndpoint { System = "gcp_pubsub", Destination = transport.TopicFor(consumer.Source), Subscription = consumer.Source };
             var telemetry = provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
             {
@@ -82,11 +82,15 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
                 Destination = endpoint.Destination,
                 Subscription = endpoint.Subscription
             });
+            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy)
+            {
+                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
+                EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
+            };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
-                .Tracing(tracing, endpoint)
-                .Telemetry(telemetry);
+                .Tracing(tracing, endpoint);
             var worker = transport.CreateConsumer(consumer);
 
             if (transport.HealthTracking)
@@ -95,7 +99,19 @@ internal sealed class GooglePubSubHostedService(IServiceProvider provider, strin
             }
 
             pipeline.Settle(worker.SettleContextAsync);
-            pipeline.ConfigureConsumer(provider, consumer);
+
+            if (batched)
+            {
+                pipeline.ConfigureConsumer(provider, consumer);
+                var batch = new ReceivePipeline<GooglePubSubDelivery, GooglePubSubBinding>(
+                    pipeline.BuildBatch(registry.Descriptors.Single(consumer.Selects), consumer), new("ce-"), consumer.Concurrency * consumer.BatchSize);
+                worker.ConfigureBatch(batch.ProcessBatchAsync, single => new(provider, name, consumer, consumer.Source, singleReceive: single, timeProvider: time),
+                    consumer.Concurrency, time);
+                workers.Add(worker);
+                continue;
+            }
+
+            pipeline.Telemetry(telemetry).ConfigureConsumer(provider, consumer);
 
             foreach (var handler in registry.Descriptors)
             {

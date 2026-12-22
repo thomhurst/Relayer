@@ -128,6 +128,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
 | [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) | RabbitMQ batch handlers collect copied deliveries | Accepted |
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
+| [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) | Pub/Sub batch handlers keep native callbacks open | Accepted |
 
 ---
 
@@ -2742,3 +2743,21 @@ Implements `IDeadLetterManager` for Google Pub/Sub (#2275).
 **Consequences.** A call that finds fewer messages than requested takes about three seconds. A retry policy on the dead-letter subscription delays returned messages, and a native dead-letter policy counts each peek as a delivery attempt. The guide tells users to leave both unset. Normal message handling does not change.
 
 **Alternative rejected.** Pulling only with `ReturnImmediately`, as `gcloud pubsub subscriptions pull` does, makes an empty call fast, but it can report stored messages as missing.
+
+## D120. Pub/Sub batch handlers keep native callbacks open
+
+Implements `IBatchHandler<TMessage>` for Google Pub/Sub consumers (#2274).
+
+**Context.** `SubscriberClient` in Google.Cloud.PubSub.V1 3.40.0 calls back once for each message, runs several callbacks at a time, and takes one `Ack` or `Nack` from each. It extends the acknowledgement deadline while a callback is open. It has no batch callback. The core's `BatchReceiveExecutor` collects single messages up to a size and a wait.
+
+**Decision.** Each callback puts its message in a queue and stays open until the message has a reply. The core executor collects batches from that queue, and the core batch pipeline (D28) processes them. The queue and the collection are shared with RabbitMQ (D117) in `BatchCollector`.
+
+- **Unary pull rejected.** `PullAsync` returns several messages, but Relayer would have to build its own receive loop, deadline extension, flow control and reconnect, which the streaming client already has.
+- **Flow control.** The client opens no more callbacks than `MaxOutstandingElementCount`. Startup requires the batch size times `Concurrency`, as it requires `Concurrency` for single messages. With a smaller value a batch could never fill, and with a larger one the extra messages would only wait inside this consumer.
+- **Ordering keys.** On an ordered subscription, the client holds the next message of a key until the callback of the previous one returns. A batch then has at most one message for each key, and the order is kept across concurrent batches. The held messages use up flow control, so batches with few keys stay small. Relayer does not release a callback early to fill them, because its reply is the acknowledgement.
+- **Settlement.** Callbacks return after the whole batch has an outcome. Each one returns its own reply. When the pipeline fails, for example because a dead-letter copy cannot be published, messages that already have a reply keep it and the others return `Nack`, as a single message does.
+- **Stop.** The client stops pulling first. Then collection ends at once and every message that no handler received returns `Nack`, also those that the client still passes on. Running batches finish.
+- **Hard stop.** The client cancels the callbacks' token at the stop deadline and after a permanent failure, and then waits for open callbacks. That token ends the collection and cancels the running batches, so a batch that is filling cannot delay the report of a failure.
+- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+
+**Consequences.** The native API needs one task for each open callback, so a batch consumer allocates one completion for each message. Code that batches directly on the client needs the same. Single-message consumers keep their path and its cost.

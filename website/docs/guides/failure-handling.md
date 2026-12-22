@@ -305,7 +305,7 @@ Check these broker settings before you enable the circuit:
 
 ### Google Pub/Sub
 
-Pub/Sub consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+Pub/Sub consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/google-pubsub.md#batch-handlers):
 
 ```csharp
 pubsub.Consume(subscription.ToString(), consumer =>
