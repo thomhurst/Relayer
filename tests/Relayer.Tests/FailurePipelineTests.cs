@@ -538,6 +538,36 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Copy_timeout_cancels_a_stuck_dead_letter_or_redelivery_send(bool redeliver)
+    {
+        var transport = new Transport { Capabilities = new() { MaxDeliveryDelay = TimeSpan.FromSeconds(10) } };
+        using var provider = Provider(transport);
+        provider.GetRequiredService<Control>().Invoke = Throw;
+        // Never completes, so only the token passed to the send can end it.
+        var stuck = new TaskCompletionSource().Task;
+        transport.Pending = stuck;
+        var scheduler = new Scheduler { Pending = stuck };
+        using var metrics = new TelemetryTests.Capture(provider.GetRequiredService<RelayerInstrumentation>());
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = [],
+            RedeliveryDelays = redeliver ? [TimeSpan.FromMinutes(1)] : [],
+            DeadLetterEndpoint = "errors",
+            CopyTimeout = TimeSpan.FromMilliseconds(1)
+        }, Copy, scheduler, recordMetrics: true);
+
+        // The outer wait only bounds a regression: it fails with TimeoutException instead of hanging the run.
+        await Assert.That(async () => await pipeline.ProcessAsync(new(), CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(30)))
+            .Throws<OperationCanceledException>();
+
+        await Assert.That(transport.Sends.Count).IsEqualTo(0);
+        await Assert.That(scheduler.Copies.Count).IsEqualTo(0);
+        await Assert.That(metrics.Values.Any(value => value.Name == "relayer.dead_lettered")).IsFalse();
+    }
+
+    [Test]
     public async Task Flush_failure_propagates_without_retry_or_dead_letter_after_partial_send()
     {
         var transport = new Transport { FailAfter = 1 };
