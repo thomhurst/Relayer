@@ -326,7 +326,7 @@ const status = [
   ['EF Core transaction enlistment for PostgreSQL, SQL Server and MySQL', 'Implemented enqueue path', true],
   ['PostgreSQL ADO.NET and Dapper transactions', 'Implemented enqueue path and atomic consumer inbox, for single messages and batches', true],
   ['Unordered PostgreSQL direct dispatch after EF commit', 'Implemented direct path', true],
-  ['EF Core consumer inbox for PostgreSQL, SQL Server and MySQL', 'Implemented deduplication, isolation levels and bounded conflict replay; batch handlers on PostgreSQL', true],
+  ['EF Core consumer inbox for PostgreSQL, SQL Server and MySQL', 'Implemented deduplication, isolation levels, batch handlers and bounded conflict replay for single messages', true],
   ['Saga state transitions on the EF Core inbox/outbox', 'Preview: Implemented', true],
   ['Kafka connectivity and receiver liveness health adapters', 'Implemented', true],
   ['Service Bus, SQS, RabbitMQ, NATS JetStream and Google Pub/Sub connectivity and receiver liveness health adapters', 'Implemented', true],

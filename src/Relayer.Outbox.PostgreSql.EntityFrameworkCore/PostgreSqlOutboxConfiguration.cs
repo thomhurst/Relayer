@@ -206,8 +206,6 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         return _inbox.TryInsertAsync(commands, (NpgsqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
     }
 
-    internal override bool SupportsBatches => true;
-
     internal override InboxBatch CreateInboxBatch(string consumer)
     {
         return new PostgreSqlInboxBatch(consumer);

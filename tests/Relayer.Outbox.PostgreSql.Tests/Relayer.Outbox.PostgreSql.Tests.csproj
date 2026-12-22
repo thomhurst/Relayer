@@ -7,6 +7,7 @@
     <Compile Include="../Shared/OutboxDirectDispatchContractTests.cs" Link="OutboxDirectDispatchContractTests.cs" />
     <Compile Include="../Shared/InboxContractTests.cs" Link="InboxContractTests.cs" />
     <Compile Include="../Shared/BatchInboxContractTests.cs" Link="BatchInboxContractTests.cs" />
+    <Compile Include="../Shared/EntityFrameworkCoreBatchInboxContractTests.cs" Link="EntityFrameworkCoreBatchInboxContractTests.cs" />
     <Compile Include="../Shared/OutboxWriterConfigurationTests.cs" Link="OutboxWriterConfigurationTests.cs" />
     <Compile Include="../Shared/OutboxOrderedDispatchContractTests.cs" Link="OutboxOrderedDispatchContractTests.cs" />
     <Compile Include="../Shared/OutboxMaintenanceContractTests.cs" Link="OutboxMaintenanceContractTests.cs" />

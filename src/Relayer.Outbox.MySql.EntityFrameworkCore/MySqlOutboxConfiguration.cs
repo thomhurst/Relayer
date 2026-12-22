@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using MySqlConnector;
 using Relayer.Outbox.MySql;
+using Relayer.Pipeline;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -185,6 +186,17 @@ internal sealed class MySqlOutboxConfiguration : OutboxConfiguration
     {
         ValidateTransaction(transaction);
         return _sql.Inbox.TryInsertAsync(commands, (MySqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
+    }
+
+    internal override InboxBatch CreateInboxBatch(string consumer)
+    {
+        return new MySqlInboxBatch(MySqlInbox.EncodeConsumer(consumer));
+    }
+
+    internal override ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken)
+    {
+        ValidateTransaction(transaction);
+        return _sql.Inbox.InsertBatchAsync((MySqlInboxBatch)batch, (MySqlTransaction)transaction, cancellationToken);
     }
 
     internal override async ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,

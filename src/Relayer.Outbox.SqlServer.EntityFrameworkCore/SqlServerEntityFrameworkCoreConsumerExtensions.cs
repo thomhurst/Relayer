@@ -19,7 +19,9 @@ public static class SqlServerEntityFrameworkCoreConsumerExtensions
     /// The transaction uses Read Committed unless you pass an isolation level. An explicit isolation level enables up to three
     /// immediate retries of deadlocks and snapshot update conflicts when no native retry strategy is configured.
     /// Use a stable consumer identity across replicas and restarts, at most 256 UTF-16 code units with no trailing space.
-    /// Batch consumers are not supported.
+    /// On a batch consumer, one transaction surrounds each handler call, and the boundary must be the only middleware.
+    /// When one message of a batch fails, the whole batch rolls back and every message in it follows the failure policy,
+    /// which also handles conflicts of an explicit isolation level. Retrying EF execution strategies fail startup there.
     /// </remarks>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]
     [RequiresDynamicCode("SqlClient runtime Native AOT is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]

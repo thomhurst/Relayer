@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\src\Relayer.AmazonSqs\Relayer.AmazonSqs.csproj" />
     <PackageReference Include="BenchmarkDotNet" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <PackageReference Include="Microting.EntityFrameworkCore.MySql" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
@@ -32,6 +33,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Relayer.Outbox.PostgreSql\Relayer.Outbox.PostgreSql.csproj" />
     <ProjectReference Include="../../src/Relayer.Outbox.MySql/Relayer.Outbox.MySql.csproj" />
+    <ProjectReference Include="../../src/Relayer.Outbox.MySql.EntityFrameworkCore/Relayer.Outbox.MySql.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="../../src/Relayer.Outbox.SqlServer.EntityFrameworkCore/Relayer.Outbox.SqlServer.EntityFrameworkCore.csproj" />
     <ProjectReference Include="..\..\src\Relayer\Relayer.csproj" />
     <ProjectReference Include="..\..\src\Relayer.Outbox.PostgreSql.EntityFrameworkCore\Relayer.Outbox.PostgreSql.EntityFrameworkCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Kafka/Relayer.Kafka.csproj" />

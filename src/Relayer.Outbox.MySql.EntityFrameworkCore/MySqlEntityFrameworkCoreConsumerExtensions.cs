@@ -18,7 +18,9 @@ public static class MySqlEntityFrameworkCoreConsumerExtensions
     /// The transaction uses Repeatable Read unless you pass an isolation level. An explicit isolation level enables up to three
     /// immediate retries of deadlocks when no native retry strategy is configured.
     /// The EF Core provider must use MySqlConnector. Use a stable consumer identity across replicas and restarts, at most 768 UTF-8 bytes.
-    /// Batch consumers are not supported.
+    /// On a batch consumer, one transaction surrounds each handler call, and the boundary must be the only middleware.
+    /// When one message of a batch fails, the whole batch rolls back and every message in it follows the failure policy,
+    /// which also handles conflicts of an explicit isolation level. Retrying EF execution strategies fail startup there.
     /// </remarks>
     public static ConsumePipelineBuilder MySqlEntityFrameworkCore<TContext>(this ConsumePipelineBuilder builder,
         string consumer, bool inbox = false, EntityFrameworkCoreOutboxOptions? options = null,

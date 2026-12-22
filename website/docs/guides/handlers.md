@@ -51,7 +51,7 @@ receive, failure handling and settlement. Invalid transaction ordering fails at 
 Single-message middleware is unsupported for batch handlers and fails at composition too. The one exception is the
 ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers),
 [SQL Server](../reference/sqlserver-store.md#batch-handlers) and [MySQL](../reference/mysql-store.md#batch-handlers), and the
-[EF Core boundary for PostgreSQL](../reference/ef-core-inbox.md#batch-handlers).
+[EF Core boundary](../reference/ef-core-inbox.md#batch-handlers) for the same databases.
 Consumer registrations freeze when the consumer callback returns; global registrations freeze when
 `AddRelayer` returns.
 
@@ -121,11 +121,10 @@ durable outbox transactions when partial success also produces messages. Do not
 retain the borrowed batch or its item contexts after handler completion.
 
 To write a batch to a database and skip messages that were already handled, add the transaction and inbox boundary for
-[EF Core on PostgreSQL](../reference/ef-core-inbox.md#batch-handlers), or for ADO.NET and Dapper on
+[EF Core](../reference/ef-core-inbox.md#batch-handlers), or for ADO.NET and Dapper on
 [PostgreSQL](../reference/postgres-outbox.md#batch-handlers),
 [SQL Server](../reference/sqlserver-store.md#batch-handlers) or [MySQL](../reference/mysql-store.md#batch-handlers). It commits your changes, the inbox
 records and the outgoing messages of one handler call together. One failed item then rolls back the whole batch.
-The EF Core inboxes on SQL Server and MySQL do not support batch handlers.
 
 Cancellation of any active delivery or the batch call cancels an in-flight
 buffered-send flush, including when the batch-call token is omitted. The batch

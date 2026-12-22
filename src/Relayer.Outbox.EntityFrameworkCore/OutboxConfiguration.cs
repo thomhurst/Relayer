@@ -123,18 +123,10 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
     internal abstract ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
         ulong marker, CancellationToken cancellationToken);
 
-    // Whether the consumer transaction can surround a batch handler call. Such a provider overrides the two members below.
-    internal virtual bool SupportsBatches => false;
+    // The batch belongs to one consumer, which reuses it. The insert receives a batch that this provider created.
+    internal abstract InboxBatch CreateInboxBatch(string consumer);
 
-    internal virtual InboxBatch CreateInboxBatch(string consumer)
-    {
-        throw new NotSupportedException();
-    }
-
-    internal virtual ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken)
-    {
-        throw new NotSupportedException();
-    }
+    internal abstract ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken);
 
     internal static EntityFrameworkCoreConsumerSettings ValidateConsumer(DbContext context, bool inbox,
         OutboxConfiguration fallback, bool explicitOptions, bool requireOutbox)
