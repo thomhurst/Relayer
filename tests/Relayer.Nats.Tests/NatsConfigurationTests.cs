@@ -159,6 +159,43 @@ public class NatsConfigurationTests
         await Assert.That(() => NatsConsumerWorker.Validate(config, "events", "worker")).Throws<InvalidOperationException>();
     }
 
+    [Test]
+    [Arguments(false, "DrainOnCancel")]
+    [Arguments(true, "RetryDelays")]
+    public async Task Unsupported_consumer_settings_fail_before_connecting(bool redeliver, string fix)
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.Nats("nats", nats =>
+        {
+            nats.Options.Configure(options =>
+            {
+                options.ConnectionOptions = new()
+                {
+                    Url = "nats://does-not-exist.invalid:4222"
+                };
+                options.Streams.Add(new("orders"));
+                options.Consumers.Add(new("orders", "worker"));
+            });
+            nats.Consume("worker", consumer =>
+            {
+                consumer.Handler<SampleHandler>();
+                consumer.Options.Stream = "orders";
+                consumer.Options.Settings = consumer.Options.Settings with
+                {
+                    DrainOnCancel = redeliver
+                };
+                consumer.Failures(new()
+                {
+                    RedeliveryDelays = redeliver ? [TimeSpan.FromSeconds(1)] : [],
+                    DeadLetterEndpoint = "orders.dead"
+                });
+            });
+        }));
+        await using var provider = services.BuildServiceProvider();
+
+        await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<NotSupportedException>().WithMessageContaining(fix);
+    }
+
     internal static ServiceProvider Provider(Action<NatsTransportOptions> configure)
     {
         var services = new ServiceCollection();
