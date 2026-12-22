@@ -3,10 +3,12 @@
   <ItemGroup>
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
     <PackageReference Include="Testcontainers" />
     <ProjectReference Include="../../src/Relayer.Nats/Relayer.Nats.csproj" />
     <ProjectReference Include="../../src/Relayer.Nats.HealthChecks/Relayer.Nats.HealthChecks.csproj" />
+    <ProjectReference Include="../../src/Relayer.AspNetCore/Relayer.AspNetCore.csproj" />
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
   </ItemGroup>

@@ -102,7 +102,9 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             }
 
             var nativeStream = await context.GetStreamAsync(stream, cancellationToken: token).ConfigureAwait(false);
-            var storedSubject = GetStoredDeadLetterSubject(subject, nativeStream.Info.Config.SubjectTransform);
+            var transform = nativeStream.Info.Config.SubjectTransform;
+            var storedSubject = GetStoredSubject(subject, transform)
+                ?? throw new InvalidOperationException($"NATS consumer '{stream}/{name}' cannot validate its dead-letter subject '{subject}' through the JetStream stream subject transform to '{transform!.Dest}'. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
 
             if (MatchesConsumerFilter(config, storedSubject))
             {
@@ -116,62 +118,163 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
         token.ThrowIfCancellationRequested();
     }
 
-    private string GetStoredDeadLetterSubject(string subject, SubjectTransform? transform)
+    // Null when the transform applies and its destination is a template.
+    internal static string? GetStoredSubject(string subject, SubjectTransform? transform)
     {
         if (transform?.Dest is not { Length: > 0 } destination ||
-            (transform.Src is { Length: > 0 } source && !MatchesSubjectFilter(subject, source)))
+            (transform.Src is { Length: > 0 } source && !SubjectsOverlap(subject, source)))
         {
             return subject;
         }
 
         // Leave wildcard substitution and mapping functions to JetStream.
-        if (destination.Split('.').Any(static token =>
-                token == ">" ||
-                (token.StartsWith("{{", StringComparison.Ordinal) && token.EndsWith("}}", StringComparison.Ordinal)) ||
-                (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))))
+        return destination.Split('.').Any(IsTemplate) ? null : destination;
+    }
+
+    // True when the stream can store another subject under the stored subject of this one.
+    internal static bool SharesStoredSubject(string subject, string storedSubject, StreamConfig config)
+    {
+        if (config.SubjectTransform is not { Dest: { Length: > 0 } destination } transform || config.Subjects is not { } captured)
         {
-            throw new InvalidOperationException($"NATS consumer '{stream}/{name}' cannot validate its dead-letter subject '{subject}' through the JetStream stream subject transform to '{destination}'. Choose a DeadLetterEndpoint outside this transform, or configure a literal destination.");
+            return false;
         }
 
-        return destination;
+        var source = transform.Src is { Length: > 0 } pattern ? pattern : ">";
+
+        // The stored subject can also be published directly when the transform does not apply to it.
+        if (storedSubject != subject && !SubjectsOverlap(storedSubject, source) && captured.Any(item => SubjectsOverlap(storedSubject, item)))
+        {
+            return true;
+        }
+
+        // Two patterns can both be wider than the subject and still have only the subject in common, such as orders.* and *.dead.
+        return SubjectsOverlap(storedSubject, GetProducedPattern(destination)) &&
+            captured.Any(item => IntersectSubjects(item, source) is { } common && common != subject);
+    }
+
+    // The first source that can add messages under the stored subject, or null. Its messages do not pass the stream's subjects.
+    // A source that keeps the subject counts too, because its origin can already have stored another subject under it.
+    internal static StreamSource? FindSourceOf(string storedSubject, StreamConfig config)
+    {
+        return config.Sources?.FirstOrDefault(origin => GetDeliveredPatterns(origin).Any(delivered =>
+            SubjectsOverlap(storedSubject, delivered) ||
+            (config.SubjectTransform is { Dest: { Length: > 0 } destination } transform &&
+                (transform.Src is not { Length: > 0 } source || SubjectsOverlap(delivered, source)) &&
+                SubjectsOverlap(storedSubject, GetProducedPattern(destination)))));
+    }
+
+    // The subjects that a source delivers. Its transforms are also its filters, and one without a destination only filters.
+    private static IEnumerable<string> GetDeliveredPatterns(StreamSource origin)
+    {
+        if (origin.SubjectTransforms is { Count: > 0 } transforms)
+        {
+            return transforms.Select(static item => item.Dest is { Length: > 0 } destination ? GetProducedPattern(destination)
+                : item.Src is { Length: > 0 } source ? source : ">");
+        }
+
+        return [origin.FilterSubject is { Length: > 0 } filter ? filter : ">"];
+    }
+
+    // A mapping function can produce several tokens, so it is treated as matching the rest of the subject.
+    private static string GetProducedPattern(string destination)
+    {
+        return string.Join('.', destination.Split('.').Select(static token =>
+            !IsTemplate(token) ? token : token.StartsWith('$') ? "*" : ">"));
+    }
+
+    private static bool IsTemplate(string token)
+    {
+        return token == ">" ||
+            (token.StartsWith("{{", StringComparison.Ordinal) && token.EndsWith("}}", StringComparison.Ordinal)) ||
+            (token.StartsWith('$') && long.TryParse(token.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _));
     }
 
     private static bool MatchesConsumerFilter(ConsumerConfig config, string subject)
     {
         if (config.FilterSubject is { Length: > 0 } filter)
         {
-            return MatchesSubjectFilter(subject, filter);
+            return SubjectsOverlap(subject, filter);
         }
 
-        return config.FilterSubjects is not { Count: > 0 } filters || filters.Any(pattern => MatchesSubjectFilter(subject, pattern));
+        return config.FilterSubjects is not { Count: > 0 } filters || filters.Any(pattern => SubjectsOverlap(subject, pattern));
     }
 
-    private static bool MatchesSubjectFilter(string subject, string filter)
+    // True when the consumer can receive a message that is published to this literal subject.
+    internal static bool CanReceive(ConsumerConfig config, StreamConfig stream, string subject)
     {
-        var subjectTokens = subject.Split('.');
-        var filterTokens = filter.Split('.');
-
-        for (var i = 0; i < filterTokens.Length; i++)
+        // The consumer filters the subject that the stream stores, which can differ from the published one.
+        if (Captures(stream, subject))
         {
-            if (i == subjectTokens.Length)
-            {
-                return false;
-            }
-
-            var filterToken = filterTokens[i];
-
-            if (filterToken == ">")
-            {
-                return true;
-            }
-
-            if (filterToken != "*" && filterToken != subjectTokens[i])
-            {
-                return false;
-            }
+            return GetStoredSubject(subject, stream.SubjectTransform) is { } stored && MatchesConsumerFilter(config, stored);
         }
 
-        return filterTokens.Length == subjectTokens.Length;
+        // A mirror or an aggregate stream does not list the subjects of its origin, so only a specific consumer filter limits them.
+        IEnumerable<string> filters = config.FilterSubject is { Length: > 0 } filter ? [filter] : config.FilterSubjects ?? [];
+        return filters.Any(pattern => !pattern.StartsWith('*') && !pattern.StartsWith('>') && SubjectsOverlap(subject, pattern)) &&
+            GetOrigins(stream, subject).Any();
+    }
+
+    // The mirrored or sourced streams from which this stream copies the subject without a change.
+    internal static IEnumerable<StreamSource> GetOrigins(StreamConfig stream, string subject)
+    {
+        IEnumerable<StreamSource> origins = stream.Mirror is { } mirror ? [mirror] : stream.Sources ?? [];
+        return GetStoredSubject(subject, stream.SubjectTransform) == subject ? origins.Where(origin => KeepsSubject(origin, subject)) : [];
+    }
+
+    // Server subjects such as $JS.API.> need an explicit pattern, because a wildcard is not meant to include them.
+    internal static bool Captures(StreamConfig stream, string subject)
+    {
+        return stream.Subjects?.Any(pattern => SubjectsOverlap(subject, pattern) && (subject[0] != '$' || pattern.StartsWith('$'))) == true;
+    }
+
+    // True when a mirror or source copies the subject from its origin without a change. Its transforms are also its filters.
+    private static bool KeepsSubject(StreamSource origin, string subject)
+    {
+        if (origin.SubjectTransforms is { Count: > 0 } transforms)
+        {
+            var applied = transforms.FirstOrDefault(item => item.Src is not { Length: > 0 } source || SubjectsOverlap(subject, source));
+            return applied is not null && GetStoredSubject(subject, applied) == subject;
+        }
+
+        return origin.FilterSubject is not { Length: > 0 } filter || SubjectsOverlap(subject, filter);
+    }
+
+    private static bool SubjectsOverlap(string first, string second)
+    {
+        return IntersectSubjects(first, second) is not null;
+    }
+
+    // The subject or pattern that matches exactly what both sides match, or null when they have nothing in common.
+    private static string? IntersectSubjects(string first, string second)
+    {
+        var firstTokens = first.Split('.');
+        var secondTokens = second.Split('.');
+        var common = new List<string>(Math.Max(firstTokens.Length, secondTokens.Length));
+
+        for (var i = 0; i < Math.Min(firstTokens.Length, secondTokens.Length); i++)
+        {
+            var firstToken = firstTokens[i];
+            var secondToken = secondTokens[i];
+
+            if (firstToken == ">")
+            {
+                return string.Join('.', common.Concat(secondTokens.Skip(i)));
+            }
+
+            if (secondToken == ">")
+            {
+                return string.Join('.', common.Concat(firstTokens.Skip(i)));
+            }
+
+            if (firstToken != "*" && secondToken != "*" && firstToken != secondToken)
+            {
+                return null;
+            }
+
+            common.Add(firstToken == "*" ? secondToken : firstToken);
+        }
+
+        return firstTokens.Length == secondTokens.Length ? string.Join('.', common) : null;
     }
 
     private async Task RunAsync(INatsJSConsumer consumer, int loop, CancellationToken pull, CancellationToken processing)

@@ -36,6 +36,10 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
 
     internal NatsConnection? Connection => _connection;
 
+    internal NatsJSContext Context => _context ?? throw new InvalidOperationException("Start the NATS transport before using it.");
+
+    internal NatsJSPubOpts? PublishOptions => _publishOptions;
+
     // Set by the optional health package before the host registers its consumers.
     internal bool HealthTracking
     {
@@ -536,7 +540,7 @@ internal sealed class NatsNativeTransport : ITransport, ITransportSendTracing
         }
     }
 
-    private static void ValidateSubject(string subject)
+    internal static void ValidateSubject(string subject)
     {
         if (string.IsNullOrWhiteSpace(subject) || subject.AsSpan().ContainsAny("*> \t\r\n") ||
             subject[0] == '.' || subject[^1] == '.' || subject.Contains("..", StringComparison.Ordinal))

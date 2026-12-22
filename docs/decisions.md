@@ -124,6 +124,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
+| [D115](#d115-jetstream-dead-letter-management-reads-by-sequence-and-records-the-original-subject) | JetStream dead-letter management reads by sequence and records the original subject | Accepted |
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
 | [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) | RabbitMQ batch handlers collect copied deliveries | Accepted |
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
@@ -2657,6 +2658,26 @@ Implements `IDeadLetterManager` for Amazon SQS (#2262).
 **Consequences.** A peek hides messages from other receivers for a moment and raises their receive count. If the process stops during a call, the messages return within 60 seconds. A FIFO queue offers at most ten messages of one group while those are hidden, so peek and redrive reach no further in that group. Purge deletes each native batch before the next receive and has no such limit. Normal message handling does not change.
 
 **Alternative rejected.** A random deduplication ID for each redrive also avoids the five-minute window, but a repeated redrive after a failed delete would then deliver the message twice.
+
+## D115. JetStream dead-letter management reads by sequence and records the original subject
+
+Implements `IDeadLetterManager` for NATS JetStream (#2267).
+
+**Context.** A stream is a log that can be read without taking messages. NATS.Client.JetStream 3.4.1 provides `INatsJSStream.GetAsync` (the next message of a subject from a sequence), `DeleteMessageAsync` and `PurgeAsync` with a subject and an exclusive sequence. It has nothing that moves a message. A consumer can filter on wildcards or several subjects, so a failure copy alone does not say where its message came from.
+
+**Decision.** The manager uses those native calls on the transport's connection and adds no consumer.
+
+- **Sources.** A source is a configured `DeadLetterEndpoint` subject. Consumers can share one, unlike on Kafka and RabbitMQ, because each message names its own destination. `DeadLetterSource.Destination` therefore names the consumers' streams.
+- **Original subject.** Every failure copy carries the subject on which the consumer received the message, in the `relayer.failure.subject` header. Each new failure replaces it. For a copy without the header, redrive uses the consumer filter when it is one literal subject. Otherwise the message stays in place and the error says why. Any publisher to the dead-letter subject can write the header, so redrive accepts only a subject that a consumer of this source can receive: the consumer's stream must capture it, and the subject under which that stream stores it must match the consumer's filter. A wildcard does not include subjects that start with `$`. A mirror or a stream with sources does not list the subjects of its origin, so the consumer needs a filter whose first token is not a wildcard, and the transforms of the mirror or source and of the stream that captures the subject must leave it unchanged. The stream that captures the subject must also be an origin of the consumer's stream, directly or through other mirrors and sources. Redrive sends the name of the accepting stream as the native `Nats-Expected-Stream` header, so JetStream rejects the message if the subject has moved. An origin in another account or domain is not visible, so only that name is checked, and the call fails when there are several such origins. Without this check, a forged header could make the application publish to a subject that its sender may not use, such as the JetStream API.
+- **Stored subject.** The manager finds the stream that captures the subject and applies D91's rule for a stream subject transform. A template destination is an error, as at startup. So is a transform that can store another captured subject under the same stored subject, because a purge or redrive would also take that subject's messages. A source of that stream that can add messages under the stored subject is an error for the same reason. This includes a source that keeps the subject, because its origin can already have stored another subject under it, and an origin in another account or domain is not visible.
+- **Cursor and identity.** The stream sequence is the cursor and the message ID. Failure copies have no native message ID, and a malformed message can lack a CloudEvents ID.
+- **Redrive.** The message is published like a failure copy: creation context kept, publish controls removed, except for the new `Nats-Expected-Stream`. It is deleted after JetStream accepts the new message, and that delete is not cancelled. The call stops at the stream's last sequence when it started, so a message that fails again at once is not examined twice.
+- **Purge.** The manager reads up to the requested number of messages to find the last sequence, then sends one native purge for the subject up to it.
+- **Denied operations.** A stream with `DenyDelete`, `DenyPurge` or `Sealed` is rejected before anything changes. Otherwise each redrive would add a copy and keep the original.
+
+**Alternatives rejected.** A temporary consumer would also read the messages, but needs more permissions and leaves state on the server until it expires. `GetDirectAsync` needs `AllowDirect` on the stream, and a replica can return old data. A fixed `Nats-Msg-Id` for each redrive would suppress a deliberate second redrive as a duplicate.
+
+**Consequences.** Every consumer whose filter matches the subject receives a redriven message. A consumer's stream with a subject transform delivers the rewritten subject, so that is the subject which Relayer records. Publishing that subject applies the transform again. If the stream does not capture it, or the consumer's filter does not match the result, the redrive fails and the message stays. A template destination also fails, because Relayer leaves its evaluation to JetStream. The header is written only when a message fails, so normal message handling does not change.
 
 ## D116. NATS batch handlers take native fetches
 
