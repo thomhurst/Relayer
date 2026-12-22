@@ -496,6 +496,34 @@ public class SqsSendTests
     }
 
     [Test]
+    [Arguments(-1)]
+    [Arguments(901)]
+    public async Task Native_delay_outside_the_sqs_range_fails_without_native_sends(int delaySeconds)
+    {
+        using var client = new SqsTestClient();
+        await using var transport = Transport(client);
+        await transport.StartAsync(default);
+        var options = new SendOptions().AmazonSqs(request => request.DelaySeconds = delaySeconds);
+
+        await Assert.That(async () => await transport.SendAsync(new("orders", "{}"u8.ToArray(), options: options), default))
+            .Throws<ArgumentOutOfRangeException>().WithMessageContaining("between 0 and 900");
+        await Assert.That(client.Requests.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Native_delay_on_a_fifo_queue_fails_without_native_sends()
+    {
+        using var client = new SqsTestClient();
+        await using var transport = Transport(client);
+        await transport.StartAsync(default);
+        var options = new SendOptions().AmazonSqs(request => request.DelaySeconds = 5);
+
+        await Assert.That(async () => await transport.SendAsync(new("ordered.fifo", "{}"u8.ToArray(), orderingKey: new WireString("group"), options: options), default))
+            .Throws<InvalidOperationException>().WithMessageContaining("cannot specify per-message DelaySeconds");
+        await Assert.That(client.Requests.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Concurrent_sends_have_independent_borrowed_storage()
     {
         using var client = new SqsTestClient { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
@@ -565,6 +593,44 @@ public class SqsSendTests
         services.AddRelayer(builder => builder.AmazonSqs("test", sqs => sqs.Consume("orders", consumer => consumer.Handler<OrderHandler>())));
         await using var provider = services.BuildServiceProvider();
         await Assert.That(() => provider.GetServices<ITransport>().ToArray()).Throws<InvalidOperationException>().WithMessageContaining("CreateQueueRequest");
+    }
+
+    [Test]
+    [Arguments("orders", "orders", new[] { "orders" }, "must differ from its source")]
+    [Arguments("orders", "orders-dead", new[] { "orders" }, "Declare the SQS dead-letter queue")]
+    [Arguments("orders.fifo", "orders-dead", new[] { "orders.fifo", "orders-dead" }, "both be standard or both FIFO")]
+    [Arguments("orders", "orders-dead.fifo", new[] { "orders", "orders-dead.fifo" }, "both be standard or both FIFO")]
+    [Arguments("orders", "orders-dead", new[] { "orders", "orders-dead", "orders" }, "duplicate queue 'orders'")]
+    public async Task Invalid_dead_letter_and_duplicate_queue_declarations_fail_early(string source, string deadLetter, string[] queues, string error)
+    {
+        using var client = new SqsTestClient();
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.AmazonSqs("test", sqs =>
+        {
+            sqs.Options.Configure(options =>
+            {
+                options.SqsClient = client;
+
+                foreach (var queue in queues)
+                {
+                    options.Queues.Add(new(queue)
+                    {
+                        Attributes = queue.EndsWith(".fifo", StringComparison.Ordinal) ? new Dictionary<string, string> { ["FifoQueue"] = "true" } : []
+                    });
+                }
+            });
+            sqs.Consume(source, consumer =>
+            {
+                consumer.Handler<OrderHandler>();
+                consumer.Failures(new()
+                {
+                    DeadLetterEndpoint = deadLetter
+                });
+            });
+        }));
+        await using var provider = services.BuildServiceProvider();
+
+        await Assert.That(() => provider.GetServices<ITransport>().ToArray()).Throws<InvalidOperationException>().WithMessageContaining(error);
     }
 
     [Test]
