@@ -51,6 +51,12 @@ public sealed class FailurePipeline
         get; init;
     }
 
+    // Tests replace this to make jittered delays predictable. Implementations must support concurrent calls.
+    internal Random JitterSource
+    {
+        get; init;
+    } = Random.Shared;
+
     /// <summary>Validates native paths and available fallback executors for this consumer's complete policy.</summary>
     public FailurePipeline(IServiceProvider services, string transportName, string source, string consumer,
         FailureOptions? options = null, FailureMessageCopyDelegate? copy = null,
@@ -357,7 +363,7 @@ public sealed class FailurePipeline
     private TimeSpan Jitter(TimeSpan delay)
     {
         return _jitter == 0 || delay == TimeSpan.Zero ? delay
-                : TimeSpan.FromTicks((long)(delay.Ticks * (1 - Random.Shared.NextDouble() * _jitter)));
+                : TimeSpan.FromTicks((long)(delay.Ticks * (1 - JitterSource.NextDouble() * _jitter)));
     }
 
     [RuntimeAsyncMethodGeneration(false)]

@@ -725,16 +725,74 @@ public class FailurePipelineTests
         var pipeline = Pipeline(provider, new()
         {
             RetryDelays = new[] { TimeSpan.FromSeconds(10) },
-            Jitter = .2
-        }, time: time, recordMetrics: true);
+            Jitter = .5
+        }, time: time, recordMetrics: true, jitterSource: new FixedRandom(.5));
         var pending = pipeline.ProcessAsync(new(), cancellation.Token);
         await Assert.That(pending.IsCompleted).IsFalse();
-        await Assert.That(time.Delay >= TimeSpan.FromSeconds(8) && time.Delay <= TimeSpan.FromSeconds(10)).IsTrue();
+        await Assert.That(time.Delay).IsEqualTo(TimeSpan.FromSeconds(7.5));
         cancellation.Cancel();
         await Assert.That(async () => await pending).Throws<OperationCanceledException>();
         await Assert.That(metrics.Values.Any(value => value.Name == "relayer.retries")).IsFalse();
         await Assert.That(provider.GetRequiredService<Control>().Calls).IsEqualTo(1);
         await Assert.That(transport.Sends.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Redelivery_delay_is_jittered(bool native)
+    {
+        var delay = TimeSpan.FromSeconds(10);
+        var time = new SettableTime { Now = DateTimeOffset.UnixEpoch };
+        var transport = new Transport
+        {
+            Capabilities = new()
+            {
+                DeadLetter = true,
+                MaxRedeliveryDelay = native ? delay : null,
+                MaxDeliveryDelay = delay
+            }
+        };
+        using var provider = Provider(transport);
+        provider.GetRequiredService<Control>().Invoke = Throw;
+
+        var result = await Pipeline(provider, new()
+        {
+            RetryDelays = [],
+            RedeliveryDelays = [delay],
+            Jitter = .5
+        }, Copy, time: time, jitterSource: new FixedRandom(.5)).ProcessAsync(new());
+
+        if (native)
+        {
+            await Assert.That(result.Kind).IsEqualTo(DispositionKind.Redeliver);
+            await Assert.That(result.Delay).IsEqualTo(TimeSpan.FromSeconds(7.5));
+        }
+        else
+        {
+            await Assert.That(result.Kind).IsEqualTo(DispositionKind.Complete);
+            await Assert.That(transport.Sends.Single().DeliverAt).IsEqualTo(time.Now + TimeSpan.FromSeconds(7.5));
+        }
+    }
+
+    [Test]
+    public async Task Redelivery_delay_without_jitter_is_exact()
+    {
+        // A double cannot represent this tick count, so jitter arithmetic would change it even with a zero fraction.
+        var delay = TimeSpan.FromTicks((1L << 53) + 1);
+        var transport = new Transport { Capabilities = new() { DeadLetter = true, MaxRedeliveryDelay = delay } };
+        using var provider = Provider(transport);
+        provider.GetRequiredService<Control>().Invoke = Throw;
+
+        var result = await Pipeline(provider, new()
+        {
+            RetryDelays = [],
+            RedeliveryDelays = [delay],
+            Jitter = 0
+        }).ProcessAsync(new());
+
+        await Assert.That(result.Kind).IsEqualTo(DispositionKind.Redeliver);
+        await Assert.That(result.Delay).IsEqualTo(delay);
     }
 
     [Test]
@@ -2185,9 +2243,12 @@ public class FailurePipelineTests
 
     private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, FailureOptions? options = null,
         FailureMessageCopyDelegate? copy = null, IFailureScheduler? scheduler = null,
-        IFailureClassifier? classifier = null, TimeProvider? time = null, bool recordMetrics = false)
+        IFailureClassifier? classifier = null, TimeProvider? time = null, bool recordMetrics = false, Random? jitterSource = null)
     {
-        var failure = new FailurePipeline(provider, "test", "source", "consumer", options, copy, scheduler, time);
+        var failure = new FailurePipeline(provider, "test", "source", "consumer", options, copy, scheduler, time)
+        {
+            JitterSource = jitterSource ?? Random.Shared
+        };
         var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<Relayer.Serialization.IMessageSerializer>(), failure, classifier)
             .Handler(provider.GetRequiredService<HandlerRegistry>().GetHandler<Payload, Handler>());
@@ -2460,6 +2521,14 @@ public class FailurePipelineTests
             }
 
             Copies.Add(Snapshot.From(message));
+        }
+    }
+
+    private sealed class FixedRandom(double value) : Random
+    {
+        public override double NextDouble()
+        {
+            return value;
         }
     }
 
