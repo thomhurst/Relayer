@@ -39,6 +39,34 @@ internal sealed class MySqlInbox
         return $"INSERT IGNORE INTO {MySqlOutboxSchema.InboxTable(options)} (consumer, message_id) VALUES (@consumer, @id)";
     }
 
+    // Records a batch in one round trip and returns its new IDs. MySQL has no RETURNING clause, so the timestamp of the
+    // new rows identifies the attempt, as in the single insert for EF Core. LAST_INSERT_ID(value) keeps it for the
+    // next statements, because user variables need a connection string option.
+    // An existing row with the same timestamp moves by a microsecond, so it can never pass for a new one. Every other
+    // existing row stays unchanged. DISTINCT keeps a repeat inside the batch from moving its own new row.
+    // The update takes an exclusive lock on an existing row. The shared lock of INSERT IGNORE deadlocks more often when
+    // several batches wait for a transaction that rolls back. IGNORE would also hide other errors.
+    // All instances insert in key order, so overlapping batches wait for each other instead of deadlocking.
+    // The join reads single keys, and FOR SHARE does not start the transaction's snapshot before the handler.
+    internal static string InsertBatchSql(MySqlOutboxOptions options)
+    {
+        var table = MySqlOutboxSchema.InboxTable(options);
+        const string Batch = "JSON_TABLE(@ids, '$[*]' COLUMNS (id CHAR(32) PATH '$')) AS item";
+        const string Marker = "TIMESTAMPADD(MICROSECOND, LAST_INSERT_ID(), '1970-01-01')";
+        return $"""
+            DO LAST_INSERT_ID(TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) + FLOOR(RAND() * 16000000));
+            INSERT INTO {table} (consumer, message_id, processed_at)
+            SELECT @consumer, batch.id, {Marker} FROM (SELECT DISTINCT UNHEX(item.id) AS id FROM {Batch}) AS batch
+            ORDER BY batch.id
+            ON DUPLICATE KEY UPDATE processed_at = TIMESTAMPADD(MICROSECOND, {table}.processed_at = {Marker}, {table}.processed_at);
+            SELECT recorded.message_id FROM {Batch}
+            STRAIGHT_JOIN {table} AS recorded FORCE INDEX (PRIMARY)
+                ON recorded.consumer = @consumer AND recorded.message_id = UNHEX(item.id)
+            WHERE recorded.processed_at = {Marker}
+            FOR SHARE OF recorded
+            """;
+    }
+
     internal static byte[] EncodeConsumer(string consumer)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(consumer);

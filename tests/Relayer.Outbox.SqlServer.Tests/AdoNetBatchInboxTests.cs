@@ -157,7 +157,10 @@ public class AdoNetBatchInboxTests(SqlServerFixture server) : BatchInboxContract
         internal SqlServerOutboxOptions Options => new() { TablePrefix = _prefix };
 
         // SQL Server rolls the transaction back after a conversion error outside TRY.
-        public override string FatalStatement => "SELECT CONVERT(int, 'x')";
+        public override Task EndTransactionAsync(DbTransaction transaction)
+        {
+            return RunFailingAsync(transaction, "SELECT CONVERT(int, 'x')");
+        }
 
         public override string StockTable => Table("stock");
 
