@@ -428,7 +428,7 @@ Each benchmark creates and deletes its own topic. `Single` and `Batch` measure t
 
 `KafkaReceiveBenchmarks` replays a fixed 4096-record topic through Dekaf's `RunPartitionedAsync` twice: once with a raw record handler and once with the production Relayer processor. Both runs use the same key ordering, handler limit and periodic commit policy, deserialize the same source-generated JSON contract, resolve the same scoped handler in a fresh DI scope, and include the stop commit. `HealthEnabled` attaches a native monitor to both runs. Relayer composes the executable `FailurePipeline`, native dead-letter copy factory, tracing, telemetry and commit observer as the Kafka hosted service does. No tracing or metrics listener is attached (D25); `MemoryDiagnoser` reports total allocations, including application DI lifetime costs (D52). With the same broker environment variable set, run `--filter "*KafkaReceiveBenchmarks*"`. Results are local diagnostics, not a claim that the 5% receive budget has passed.
 
-`KafkaBatchReceiveBenchmarks` makes the same comparison for batch handlers through `RunPartitionedBatchesAsync`, with partition ordering and batches of up to 10 and 100 records. Results are per record. Run it with `--filter "*KafkaBatchReceiveBenchmarks*"`.
+`KafkaBatchReceiveBenchmarks` makes the same comparison for batch handlers through `RunPartitionedBatchesAsync`, with partition ordering and batches of up to 10 and 100 records. `CircuitEnabled` adds a closed circuit breaker to the Relayer run. Results are per record. Run it with `--filter "*KafkaBatchReceiveBenchmarks*"`.
 
 ## Typed tombstones
 
