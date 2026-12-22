@@ -1,6 +1,7 @@
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using MySqlConnector;
 using Relayer.Pipeline;
 using Relayer.Tests;
@@ -263,14 +264,22 @@ public sealed class FailureClassificationTests
 
         if (mode == "ordered")
         {
-            services.AddRelayerMySqlOrderedDispatch("store", data.Source, new MySqlOrderedDispatchOptions
+            var options = new MySqlOrderedDispatchOptions
             {
                 Lanes = 1,
                 MaxDispatchAttempts = 1,
                 RetainSentMessages = true,
                 LeaseDuration = lease ?? new MySqlOrderedDispatchOptions().LeaseDuration,
                 PollInterval = TimeSpan.FromMilliseconds(100)
-            });
+            };
+            services.AddRelayerMySqlOrderedDispatch("store", data.Source, options);
+
+            if (lease is not null)
+            {
+                // The worker admits sends only in the first quarter of its lease. A stopped clock keeps a slow server from using that up.
+                services.AddKeyedSingleton<MySqlOrderedDispatcher>("store", (provider, _) => new(data.Source, options, [transport],
+                    NullLogger<MySqlOrderedDispatcher>.Instance, new StoppedClock(), scopes: provider.GetRequiredService<IServiceScopeFactory>()));
+            }
         }
         else if (mode == "maintenance")
         {
@@ -333,6 +342,14 @@ public sealed class FailureClassificationTests
     }
 
     private sealed class RejectedSendException : Exception;
+
+    private sealed class StoppedClock : TimeProvider
+    {
+        public override long GetTimestamp()
+        {
+            return 0;
+        }
+    }
 
     private sealed class Observation
     {
