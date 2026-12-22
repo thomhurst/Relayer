@@ -214,6 +214,73 @@ public sealed class SqsReceiveTests
     }
 
     [Test]
+    public async Task Health_reports_the_error_that_stopped_a_worker()
+    {
+        using var client = new ReceiveClient();
+        var failure = new InvalidOperationException("clock failed");
+        var consumer = new SqsConsumer(Declaration(), client, "url", static (_, _) => default, new FailingClock(failure))
+        {
+            TrackHealth = true
+        };
+
+        try
+        {
+            await consumer.StartAsync(default);
+            var error = await Assert.That(() => consumer.GetHealthState()).Throws<InvalidOperationException>()
+                .WithMessageContaining("SQS receive worker stopped.");
+            await Assert.That(error!.InnerException!.GetBaseException()).IsSameReferenceAs(failure);
+        }
+        finally
+        {
+            // Closing the consumer reports the worker error again.
+            var closed = await Assert.That(async () => await consumer.DisposeAsync()).Throws<InvalidOperationException>();
+            await Assert.That(closed).IsSameReferenceAs(failure);
+        }
+    }
+
+    [Test]
+    public async Task Failed_startup_logs_a_consumer_that_cannot_stop_and_keeps_the_startup_error()
+    {
+        using var client = new ReceiveClient();
+        using var logs = new LogCapture();
+        using var logging = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        var failure = new InvalidOperationException("clock failed");
+        var startupFailure = new InvalidOperationException("receive configuration failed");
+        var invalid = new ConsumerDefinition<AmazonSqsConsumerOptions>("invalid", new()
+        {
+            ConfigureReceive = _ => throw startupFailure
+        }, [], 1, 1, default);
+        var transport = new SqsSendTransport("sqs-main", client, false, new(), logging: logging);
+        // The first worker stops with an error at once, so stopping its consumer fails.
+        transport.Consumers.Add(new(Declaration(), client, "url", static (_, _) => default, new FailingClock(failure)));
+        transport.Consumers.Add(new(invalid, client, "url", static (_, _) => default));
+
+        try
+        {
+            var error = await Assert.That(() => transport.StartAsync(default)).Throws<InvalidOperationException>();
+            await Assert.That(error).IsSameReferenceAs(startupFailure);
+            var entry = logs.Take("StartupRollbackFailed").Single();
+            await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+            await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+            await Assert.That(entry.Message).Contains("sqs-main");
+        }
+        finally
+        {
+            var closed = await Assert.That(async () => await transport.DisposeAsync()).Throws<InvalidOperationException>();
+            await Assert.That(closed).IsSameReferenceAs(failure);
+        }
+    }
+
+    // A worker reads the clock before each poll, outside its error handling, so this error stops it.
+    private sealed class FailingClock(Exception failure) : TimeProvider
+    {
+        public override long GetTimestamp()
+        {
+            throw failure;
+        }
+    }
+
+    [Test]
     public async Task Visibility_uses_original_monotonic_receive_deadline_and_never_deletes_on_failed_retry()
     {
         using var client = new ReceiveClient();
