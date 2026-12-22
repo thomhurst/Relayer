@@ -95,9 +95,16 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
 
     protected virtual bool CheckCancellationBeforeRetry => true;
 
-    protected virtual object? EnterGroup(TBatch batch, int offset, ITransport transport, out bool admitted)
+    // A provider can raise the transport's limit for local rows that it claims together but runs separately.
+    protected virtual int GroupLimit(TBatch batch, int offset, ITransport transport, int limit, int batchSize, bool background)
     {
-        admitted = true;
+        return limit;
+    }
+
+    // Reserves one slot per row and reports how many of the prepared rows may be claimed.
+    protected virtual object? EnterGroup(TBatch batch, int offset, int count, ITransport transport, out int admitted)
+    {
+        admitted = count;
         return null;
     }
 
@@ -124,11 +131,17 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
         throw new InvalidOperationException("This dispatcher has no transactional local transport.");
     }
 
-    // A provider that takes ownership of a claimed local row also owns its admission and settlement.
-    protected virtual bool TryDispatchLocalInBackground(TBatch batch, int offset, ITransport transport,
-        object admission, CancellationToken cancellationToken)
+    protected virtual bool RunsLocalInBackground(object admission)
     {
         return false;
+    }
+
+    // Takes ownership of one claimed local row, its reserved slot and its settlement. The offset is the row to
+    // search from, and moves past the started row.
+    protected virtual void StartLocal(TBatch batch, ref int offset, int index, ITransport transport,
+        object admission, CancellationToken cancellationToken)
+    {
+        throw new InvalidOperationException("This dispatcher has no background local transport.");
     }
 
     protected virtual Task DrainLocalDispatchAsync()
@@ -136,7 +149,7 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
         return Task.CompletedTask;
     }
 
-    protected virtual void ExitGroup(object? admission)
+    protected virtual void ExitGroup(object admission, int slots)
     {
     }
 
@@ -336,7 +349,8 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                     throw new InvalidOperationException($"Outbox row references unregistered transport '{endpoint.Transport}'. Register its named ITransport.");
                 }
 
-                limit = Math.Min(_batchSize, _capabilities.Get(transport, endpoint.Destination).MaxBatchSize);
+                limit = GroupLimit(batch, offset, transport,
+                    Math.Min(_batchSize, _capabilities.Get(transport, endpoint.Destination).MaxBatchSize), _batchSize, background);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -351,15 +365,19 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
 
             var count = 0;
             object? admission = null;
+            var slots = 0;
 
             try
             {
                 var first = offset;
                 PrepareGroup(batch, ref offset, limit, ref count);
-                admission = EnterGroup(batch, first, transport, out var admitted);
+                admission = EnterGroup(batch, first, count, transport, out var admitted);
 
-                if (!admitted)
+                if (admitted == 0)
                 {
+                    // Reject one row. Another worker can release a slot before the next row is considered.
+                    offset = first + 1;
+
                     if (background)
                     {
                         DeferGroup(batch, first, transport);
@@ -367,6 +385,17 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
 
                     continue;
                 }
+
+                if (admitted < count)
+                {
+                    // Another worker took a slot after the group was sized. The next group retries the remaining rows.
+                    offset = first + admitted;
+                    Array.Clear(_messages, admitted, count - admitted);
+                    Array.Clear(_claims, admitted, count - admitted);
+                    count = admitted;
+                }
+
+                slots = admission is null ? 0 : admitted;
 
                 var now = DateTimeOffset.UtcNow;
                 var expires = now + _claimDuration;
@@ -376,16 +405,25 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                 var live = CompactClaims(_messages.AsSpan(0, count), _claims.AsSpan(0, count), _claimed.AsSpan(0, count),
                     _created.AsSpan(0, count));
 
+                if (admission is not null && live < slots)
+                {
+                    // Rows claimed elsewhere must not hold slots while this group's handlers run.
+                    ExitGroup(admission, slots - live);
+                    slots = live;
+                }
+
                 if (live == 0)
                 {
                     continue;
                 }
 
-                if (_leaseTime is null ? expires <= DateTimeOffset.UtcNow : _leaseTime.GetElapsedTime(claimStarted) >= _claimDuration)
+                if (ClaimExpired(expires, claimStarted))
                 {
                     OutboxDirectDispatchLog.ClaimExpired(_logger, live);
                     continue;
                 }
+
+                var running = 0;
 
                 try
                 {
@@ -401,9 +439,26 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
 
                     if (admission is not null)
                     {
-                        if (background && TryDispatchLocalInBackground(batch, first, transport, admission, cancellationToken))
+                        if (background && RunsLocalInBackground(admission))
                         {
-                            admission = null;
+                            var row = first;
+
+                            while (running < live)
+                            {
+                                // A handler runs on this reader until its first await, so recheck before each start.
+                                cancellationToken.ThrowIfCancellationRequested();
+
+                                if (running != 0 && ClaimExpired(expires, claimStarted))
+                                {
+                                    OutboxDirectDispatchLog.ClaimExpired(_logger, live - running);
+                                    break;
+                                }
+
+                                StartLocal(batch, ref row, running, transport, admission, cancellationToken);
+                                running++;
+                                slots--;
+                            }
+
                             continue;
                         }
 
@@ -434,7 +489,8 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                         LogFailure(error);
                     }
 
-                    for (var i = 0; i < live; i++)
+                    // Started local rows settle themselves.
+                    for (var i = running; i < live; i++)
                     {
                         try
                         {
@@ -451,7 +507,7 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                                     cancellationToken.ThrowIfCancellationRequested();
                                 }
 
-                                if (_leaseTime is null ? expires <= DateTimeOffset.UtcNow : _leaseTime.GetElapsedTime(claimStarted) >= _claimDuration)
+                                if (ClaimExpired(expires, claimStarted))
                                 {
                                     continue;
                                 }
@@ -528,11 +584,20 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
             }
             finally
             {
-                ExitGroup(admission);
+                if (slots != 0)
+                {
+                    ExitGroup(admission!, slots);
+                }
+
                 Array.Clear(_messages, 0, count);
                 Array.Clear(_claims, 0, count);
             }
         }
+    }
+
+    private bool ClaimExpired(DateTimeOffset expires, long claimStarted)
+    {
+        return _leaseTime is null ? expires <= DateTimeOffset.UtcNow : _leaseTime.GetElapsedTime(claimStarted) >= _claimDuration;
     }
 
     internal static int CompactClaims(Span<OutgoingMessage> messages, Span<OutboxClaim> claims, ReadOnlySpan<bool> claimed,

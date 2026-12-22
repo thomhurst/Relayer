@@ -7,7 +7,7 @@ using Relayer.Transports;
 
 namespace Relayer.Benchmarks;
 
-/// <summary>Measures hosted handoff, claims and fenced completion for a pair of independently committed local rows.</summary>
+/// <summary>Measures hosted handoff, claims and fenced completion for a pair of local rows, committed independently or together.</summary>
 [MemoryDiagnoser]
 public class PostgreSqlLocalDirectDispatchBenchmarks
 {
@@ -29,6 +29,14 @@ public class PostgreSqlLocalDirectDispatchBenchmarks
 
     [Params(false, true)]
     public bool Saturated
+    {
+        get;
+        set;
+    }
+
+    /// <summary>Hands both rows over in one commit, so a concurrent consumer can claim them in one statement.</summary>
+    [Params(false, true)]
+    public bool SingleCommit
     {
         get;
         set;
@@ -125,6 +133,12 @@ public class PostgreSqlLocalDirectDispatchBenchmarks
 
     private void CommitPair()
     {
+        if (SingleCommit)
+        {
+            _worker.Committed(_rows, 2);
+            return;
+        }
+
         _worker.Committed(_rows, 1);
         // Take swaps the first row in place. Hand off the second independently.
         _rows.Reverse();

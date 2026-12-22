@@ -11,6 +11,7 @@ public sealed class PostgreSqlDirectDispatchOptions
     } = 256;
 
     /// <summary>Maximum messages claimed and sent together, also bounded by the native endpoint limit.</summary>
+    /// <remarks>Also bounds the rows claimed together for a concurrent at-least-once local consumer. Each of those rows runs on its own.</remarks>
     public int BatchSize
     {
         get; init;
