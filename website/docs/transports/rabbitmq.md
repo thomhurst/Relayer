@@ -264,10 +264,11 @@ When the host stops, running batches finish within the stop deadline. Messages t
 
 RabbitMQ closes the channel when a message stays unacknowledged longer than the broker's [delivery acknowledgement timeout](https://www.rabbitmq.com/docs/consumers#acknowledgement-timeout), which is 30 minutes by default. That fails the consumer, and its unacknowledged messages return to the queue. Keep the wait plus the handling time well below it.
 
+A batch consumer can use a [circuit breaker](#consumer-failure-circuit), which counts each message of a batch.
+
 Startup rejects combinations that batches do not support:
 
 - a `PrefetchCount` that is too small, or a `ConsumerDispatchConcurrency` other than 1
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings

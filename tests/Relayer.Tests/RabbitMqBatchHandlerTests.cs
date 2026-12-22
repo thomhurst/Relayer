@@ -311,7 +311,7 @@ public class RabbitMqBatchHandlerTests
         await fixture.AssertQueuesAsync(source: 0, deadLetters: 0);
     }
 
-    private sealed class Fixture : IAsyncDisposable
+    internal sealed class Fixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromMinutes(2));
         private readonly RabbitMqBatchControl _control = new();
@@ -367,7 +367,8 @@ public class RabbitMqBatchHandlerTests
             return Channel.QueueDeclareAsync("orders.dead-letter", true, false, false, cancellationToken: Token);
         }
 
-        internal async Task<IHost> StartAsync(Action<ConsumerBuilder<RabbitMqConsumerOptions>> configure, ushort prefetch, TimeSpan? recoveryInterval = null)
+        internal async Task<IHost> StartAsync(Action<ConsumerBuilder<RabbitMqConsumerOptions>> configure, ushort prefetch, TimeSpan? recoveryInterval = null,
+            TimeProvider? clock = null)
         {
             var factory = _broker.Factory();
 
@@ -384,6 +385,12 @@ public class RabbitMqBatchHandlerTests
             var host = new HostBuilder().ConfigureServices(services =>
             {
                 services.AddSingleton(_control);
+
+                if (clock is not null)
+                {
+                    services.AddSingleton(clock);
+                }
+
                 services.AddRelayer(builder =>
                 {
                     builder.Infrastructure().MessageTypes.Add<RabbitMqBatchPayload>("rabbit.batch");

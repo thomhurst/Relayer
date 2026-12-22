@@ -87,8 +87,8 @@ public sealed class RabbitMqConsumerOptions
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
     /// <remarks>Opening cancels the native consumer, so the queue keeps its messages. After the break, one message tests recovery.
-    /// Only failures classified as retryable count. Startup rejects a queue declared with AutoDelete, because the broker deletes it on cancel,
-    /// and a batch handler.</remarks>
+    /// Counts each message, also those of a batch handler. Only failures classified as retryable count.
+    /// Startup rejects a queue declared with AutoDelete, because the broker deletes it on cancel.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;

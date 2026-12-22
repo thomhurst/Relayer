@@ -219,9 +219,10 @@ public sealed class CreateInvoices(PostgreSqlOutbox outbox, ISender sender) : IB
 - **Overlapping batches.** If another instance is handling some of the same messages, the batch waits for that transaction.
   Relayer records IDs in a fixed order, so overlapping batches do not deadlock on them. Your own statements can still
   deadlock. PostgreSQL then ends one transaction, and that batch follows the failure policy.
-- **Circuit breaker.** On Amazon SQS, a [circuit breaker](../guides/failure-handling.md#amazon-sqs) counts every message that
-  rolled back as a failure, so one bad message can count for its whole batch. If the circuit opens, those messages return to
-  the queue without a dead-letter copy. Messages that were already handled still complete.
+- **Circuit breaker.** On [Amazon SQS](../guides/failure-handling.md#amazon-sqs) and
+  [RabbitMQ](../guides/failure-handling.md#rabbitmq), a circuit breaker counts every message that rolled back
+  as a failure, so one bad message can count for its whole batch. If the circuit opens, those messages return to the queue
+  without a dead-letter copy. Messages that were already handled still complete.
 - **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Durability and recovery
