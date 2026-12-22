@@ -8,7 +8,7 @@ internal sealed class LogCapture : ILoggerProvider, ILogger
 {
     private readonly Channel<Entry> _entries = Channel.CreateUnbounded<Entry>();
 
-    internal sealed record Entry(LogLevel Level, string? Event, string Message, Exception? Exception);
+    internal sealed record Entry(LogLevel Level, int Id, string? Event, string Message, Exception? Exception);
 
     /// <summary>Returns the next entry of a <c>LoggerMessage</c> method, and drops the entries before it.</summary>
     internal async Task<Entry> NextAsync(string method, CancellationToken token)
@@ -57,7 +57,7 @@ internal sealed class LogCapture : ILoggerProvider, ILogger
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
-        _entries.Writer.TryWrite(new(logLevel, eventId.Name, formatter(state, exception), exception));
+        _entries.Writer.TryWrite(new(logLevel, eventId.Id, eventId.Name, formatter(state, exception), exception));
     }
 
     public void Dispose()

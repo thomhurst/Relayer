@@ -545,8 +545,14 @@ public sealed class MaintenanceTests
             stop.Cancel();
             stop.Token.ThrowIfCancellationRequested();
         });
-        using var worker = Worker(data, transport);
+        using var logs = new LogCapture();
+        using var logging = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        using var worker = Worker(data, transport, logging.CreateLogger<MySqlMaintenanceWorker>());
         await Assert.That(async () => await worker.SweepAsync(stop.Token)).Throws<OperationCanceledException>();
+        var warning = logs.Take("ReleaseFailed").Single();
+        await Assert.That(warning.Id).IsEqualTo(3);
+        await Assert.That(warning.Level).IsEqualTo(LogLevel.Warning);
+        await Assert.That(warning.Exception).IsNotNull();
         await Assert.That(await Scalar(data, "SELECT COUNT(*) FROM relayer_outbox WHERE attempts=0")).IsEqualTo(1L);
         await data.Execute("UPDATE relayer_outbox SET claim_expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND; UPDATE relayer_leases SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND");
         var replacementTransport = new Transport();
