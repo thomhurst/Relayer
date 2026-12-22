@@ -68,7 +68,10 @@ internal sealed class GooglePubSubTransport : ITransport, ITransportSendTracing,
                 throw new ArgumentException($"Pub/Sub transport '{name}': Subscriptions[{i}].Name is '{subscription.Name}'. Use 'projects/{{project}}/subscriptions/{{subscription}}'.");
             }
 
-            subscriptions.Add(subscriptionName.ToString(), subscription.Clone());
+            if (!subscriptions.TryAdd(subscriptionName.ToString(), subscription.Clone()))
+            {
+                throw new InvalidOperationException($"Pub/Sub transport '{name}': duplicate subscription '{subscriptionName}'.");
+            }
         }
 
         _subscriptions = subscriptions.ToFrozenDictionary(StringComparer.Ordinal);
