@@ -368,6 +368,55 @@ public class KafkaDeadLetterTests
 
     [Test]
     [ClassDataSource<KafkaHeaderSnapshotBroker>(Shared = SharedType.PerTestSession)]
+    public async Task Redrive_does_not_commit_a_message_whose_partition_moved_to_another_consumer(KafkaHeaderSnapshotBroker broker)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        using var tracing = new MessageTracing(Options.Create(new TracingOptions()), []);
+        await broker.Started.WaitAsync(token);
+        await using var fixture = await KafkaFixture.CreateAsync(tracing, broker.Bootstrap, Topic(), token);
+        var source = fixture.Destination + ".dead-letter";
+        await using var producer = await new ProducerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap).BuildAsync(token);
+        await producer.ProduceAsync(source, null!, "body"u8.ToArray(), token);
+        // A filter that outlasts this interval makes Dekaf leave the group, so the only partition moves to the competitor.
+        await using var slow = Provider(fixture.Bootstrap, fixture.Destination,
+            configureConsumer: native => native.WithMaxPollInterval(TimeSpan.FromSeconds(1)));
+
+        await using (var competitor = new ConsumerBuilder<byte[], byte[]>().WithBootstrapServers(fixture.Bootstrap)
+            .WithGroupId($"relayer.deadletters.6.events.{source}").WithOffsetCommitMode(OffsetCommitMode.Manual)
+            .WithAutoOffsetReset(AutoOffsetReset.Earliest).Build())
+        {
+            competitor.Subscribe(source);
+            string? movedId = null;
+
+            // The filter runs between the read and the copy, and it is synchronous, so it has to block. The competitor
+            // can read the message only once it owns the partition, so its read proves the move.
+            await Assert.That(async () => await slow.GetRequiredKeyedService<IDeadLetterManager>("events").RedriveAsync(source, _ =>
+            {
+                var moved = Task.Run(async () =>
+                {
+                    await competitor.InitializeAsync(token);
+                    return await competitor.ConsumeOneAsync(Timeout.InfiniteTimeSpan, token);
+                }, token).GetAwaiter().GetResult();
+                movedId = $"{moved!.Value.Topic}:{moved.Value.Partition}:{moved.Value.Offset}";
+                return true;
+            }, cancellationToken: token)).Throws<InvalidOperationException>().WithMessageContaining("assignment changed");
+            await Assert.That(movedId).IsEqualTo($"{source}:0:0");
+        }
+
+        // The competitor commits nothing, so a later redrive returns the message only if the failed one did not commit it.
+        await using var provider = Provider(fixture.Bootstrap, fixture.Destination);
+        string? redrivenId = null;
+        await Assert.That(await provider.GetRequiredKeyedService<IDeadLetterManager>("events").RedriveAsync(source, message =>
+        {
+            redrivenId = message.MessageId;
+            return true;
+        }, cancellationToken: token)).IsEqualTo(1);
+        await Assert.That(redrivenId).IsEqualTo($"{source}:0:0");
+    }
+
+    [Test]
+    [ClassDataSource<KafkaHeaderSnapshotBroker>(Shared = SharedType.PerTestSession)]
     public async Task Slow_native_fetch_does_not_end_peek_or_purge_before_a_record_arrives(KafkaHeaderSnapshotBroker broker)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
