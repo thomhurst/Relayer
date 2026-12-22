@@ -198,21 +198,13 @@ internal sealed partial class KafkaHostedService(IServiceProvider provider, stri
             {
                 // Transactional copies follow the same redirect as handler sends so offsets and outputs commit together.
                 CopyTransport = exactlyOnce ? null : copyTransport,
-                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
-                EnlistDeadLetterCount = sends is not null ? sends.EnlistDeadLetterCount
-                    : batched ? () => telemetry.RecordDeadLettered() : null,
+                EnlistDeadLetterCount = sends is null ? null : sends.EnlistDeadLetterCount,
                 RedeliveryUnavailableHint = "Kafka does not support manual redelivery. Use RetryDelays for in-process retries and configure the dead-letter policy for failed messages.",
             };
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-            pipeline.Tracing(tracing, endpoint);
-
-            if (!batched)
-            {
-                pipeline.Telemetry(telemetry);
-            }
-
+            pipeline.Tracing(tracing, endpoint).Telemetry(telemetry);
             pipeline.ConfigureConsumer(provider, consumer);
             // The inbox row commits before the Kafka transaction, so after an abort the replay would skip the
             // handler and its aborted output would never be produced.

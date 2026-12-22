@@ -64,26 +64,13 @@ internal sealed class SqsHostedService(IServiceProvider provider, string name)
                     nativeRedeliveryOnly: false, consumer.Failure,
                     (context, destination) => Copy(context, consumer.Options.HeaderNames.Id, _transport.GetIdentityHeader(destination),
                         deadLetter: destination != consumer.Source),
-                    provider.GetService<IFailureScheduler>(), timeProvider: null)
-                {
-                    // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
-                    EnlistDeadLetterCount = batched ? () => telemetry.RecordDeadLettered() : null,
-                };
+                    provider.GetService<IFailureScheduler>(), timeProvider: null);
                 await _transport.ValidateRedriveAsync(consumer.Source, failures.GetLongestNativeRedeliveryRun(), cancellationToken).ConfigureAwait(false);
                 var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                     provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                     consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>());
-                pipeline.Tracing(tracing, endpoint);
-
-                if (batched)
-                {
-                    pipeline.Settle(settlement.SettleBatchItemAsync);
-                }
-                else
-                {
-                    pipeline.Telemetry(telemetry).Settle(settlement.SettleAsync);
-                }
-
+                pipeline.Tracing(tracing, endpoint).Telemetry(telemetry)
+                    .Settle(batched ? settlement.SettleBatchItemAsync : settlement.SettleAsync);
                 pipeline.ConfigureConsumer(provider, consumer);
 
                 ConsumePipeline composed;

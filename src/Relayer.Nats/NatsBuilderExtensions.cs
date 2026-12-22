@@ -122,24 +122,14 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                 ServerAddress = endpoint.ServerAddress,
                 ServerPort = endpoint.ServerPort
             });
-            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy)
-            {
-                // A batch pipeline has no endpoint recorder, so its dead letters are counted here.
-                EnlistDeadLetterCount = batchHandler is null ? null : () => telemetry.RecordDeadLettered(),
-            };
+            var failures = new FailurePipeline(provider, name, consumer.Source, consumer.Source, consumer.Failure, Copy);
             var pipeline = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<MessageTypeRegistry>(), provider.GetMessageSerializer(name), failures,
                 consumer.FailureClassifier ?? provider.GetService<IFailureClassifier>())
-                .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint);
+                .Tracing(provider.GetRequiredService<MessageTracing>(), endpoint).Telemetry(telemetry);
             var worker = transport.CreateConsumer(consumer.Options.Stream, consumer.Source, consumer.Options.Settings,
                 consumer.Concurrency, consumer.Failure.DeadLetterEndpoint);
             pipeline.Settle(worker.SettleContextAsync);
-
-            if (batchHandler is null)
-            {
-                pipeline.Telemetry(telemetry);
-            }
-
             pipeline.ConfigureConsumer(provider, consumer);
 
             if (batchHandler is not null)

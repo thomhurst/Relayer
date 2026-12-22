@@ -183,21 +183,105 @@ public class BatchPipelineTests
     }
 
     [Test]
-    public async Task Batch_composition_rejects_single_message_metrics()
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task Native_dead_letters_are_counted_once_after_their_settlement_succeeds(bool concurrent, bool failSettlement)
     {
         await using var provider = Provider();
+        provider.GetRequiredService<Control>().Invoke = static (batch, _) =>
+        {
+            batch.Items[0].Fail(new InvalidOperationException("failed"));
+            batch.Items[2].Context.Features.GetRequired<ISettlementFeature>().DeadLetter("manual");
+            return new(BatchResult.Success);
+        };
         using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        var countedBeforeSettlement = 0;
+        ConsumeDelegate settle = async context =>
+        {
+            await Task.Yield();
+            var native = context.Features.GetRequired<NativeMessage<Incoming>>();
+
+            if (native.Message.Id == "0")
+            {
+                countedBeforeSettlement = metrics.Values.Count;
+            }
+
+            if (failSettlement && native.Message.Id == "2")
+            {
+                throw new ApplicationException("settlement");
+            }
+
+            // Transports mark the delivery during settlement, so the count cannot depend on the native disposition.
+            native.Disposition = Disposition.SettledByHandler;
+        };
+        var receive = CountedPipeline(provider, instrumentation, new()
+        {
+            RetryDelays = []
+        }, builder => _ = concurrent ? builder.SettleBatchConcurrently(settle, static _ =>
+        {
+        }) : builder.Settle(settle));
+
+        if (failSettlement)
+        {
+            await Assert.That(async () => await receive.ProcessBatchAsync(Input(3), new Disposition[3])).Throws<ApplicationException>();
+        }
+        else
+        {
+            await receive.ProcessBatchAsync(Input(3), new Disposition[3]);
+        }
+
+        await Assert.That(countedBeforeSettlement).IsEqualTo(0);
+        await Assert.That(metrics.Values.All(static value => value.Name == "relayer.dead_lettered")).IsTrue();
+        await Assert.That(metrics.Values.Sum(static value => value.Number)).IsEqualTo(failSettlement ? 1 : 2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Dead_letter_copies_are_counted_once_without_the_per_message_metrics(bool settle)
+    {
+        await using var provider = Provider();
+        provider.GetRequiredService<Transport>().NativeDeadLetter = false;
+        provider.GetRequiredService<Control>().Invoke = static (batch, _) =>
+            new(Fail(batch.Items[^1], new InvalidOperationException("failed")));
+        using var instrumentation = new RelayerInstrumentation();
+        using var metrics = new TelemetryTests.Capture(instrumentation);
+        var receive = CountedPipeline(provider, instrumentation, new()
+        {
+            DeadLetterEndpoint = "dead",
+            RetryDelays = [TimeSpan.Zero]
+        }, builder =>
+        {
+            if (settle)
+            {
+                builder.Settle(static _ => default);
+            }
+        });
+
+        await receive.ProcessBatchAsync(Input(3), new Disposition[3]);
+
+        await Assert.That(provider.GetRequiredService<Transport>().Sends).IsEqualTo(1);
+        await Assert.That(metrics.Values.Count).IsEqualTo(1);
+        await Assert.That(metrics.Values.Single().Name).IsEqualTo("relayer.dead_lettered");
+        await Assert.That(metrics.Values.Single().Number).IsEqualTo(1);
+    }
+
+    private static ReceivePipeline<Incoming, Binding> CountedPipeline(ServiceProvider provider, RelayerInstrumentation instrumentation,
+        FailureOptions options, Action<ConsumePipelineBuilder> configure)
+    {
+        var failures = new FailurePipeline(provider, "test", "source", "consumer", options, static _ => new("source", new byte[] { 1 }));
         var builder = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(),
-            static (_, error, _) => ValueTask.FromException(error));
+            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures);
         builder.Telemetry(instrumentation.CreateEndpoint(new()
         {
             System = "test"
         }));
-
-        await Assert.That(() => builder.BuildBatch(
-            provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider)))
-            .Throws<InvalidOperationException>();
+        configure(builder);
+        var consumer = builder.BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
+        return new(consumer, new HeaderNames(), 8);
     }
 
     [Test]

@@ -37,17 +37,9 @@ internal sealed class ServiceBusSettlement : IConsumeMiddleware
     }
 
     // Marks the message, so that a failure of another message in the batch does not settle this one again.
-    // A batch pipeline has no endpoint recorder, so native dead-lettering is counted here.
-    internal static void BatchItemSettled(MessageContext context, EndpointTelemetry telemetry)
+    internal static void BatchItemSettled(MessageContext context)
     {
-        var delivery = ServiceBusDelivery.From(context);
-
-        if (delivery.Disposition.Kind == DispositionKind.DeadLetter)
-        {
-            telemetry.RecordDeadLettered();
-        }
-
-        delivery.MarkSettled();
+        ServiceBusDelivery.From(context).MarkSettled();
     }
 
     internal ValueTask SettleAsync(ProcessMessageEventArgs args, Disposition disposition, CancellationToken cancellationToken)

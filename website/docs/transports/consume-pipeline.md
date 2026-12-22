@@ -162,7 +162,8 @@ await receive.ProcessBatchAsync(deliveries[..count], dispositions[..count], canc
 ```
 
 `BuildBatch` uses one fresh async scope per batch attempt. It rejects mixing
-single-message middleware, dispatch, or endpoint metrics into that composition.
+single-message middleware or dispatch into that composition. `Telemetry` counts
+dead-lettered messages there and records no per-message process metrics.
 `Tracing` supplies the shared source and native endpoint metadata. The optional
 `Settle` callback runs for each context after all durable work and scope disposal,
 inside the batch process span. It reads the resolved native disposition and skips
