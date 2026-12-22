@@ -119,7 +119,7 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
 
     protected override void ReportFailure(string job, Exception error)
     {
-        Failed(_logger, error);
+        Failed(_logger, job, error);
     }
 
     internal ValueTask<int> SweepAsync(CancellationToken cancellationToken = default)
@@ -334,6 +334,6 @@ internal sealed partial class SqlServerMaintenanceWorker : OutboxMaintenanceWork
     [LoggerMessage(2, LogLevel.Error, "SQL Server outbox row {MessageId} moved to dead storage: {Error}")]
     private static partial void Quarantined(ILogger logger, Guid messageId, string error);
 
-    [LoggerMessage(1, LogLevel.Error, "SQL Server outbox maintenance failed. Durable rows remain available for the next pass.")]
-    private static partial void Failed(ILogger logger, Exception exception);
+    [LoggerMessage(1, LogLevel.Error, "SQL Server outbox {Job} failed. Durable rows remain available for the next pass.")]
+    private static partial void Failed(ILogger logger, string job, Exception exception);
 }

@@ -497,7 +497,7 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                         {
                             if ((live > 1 || HonorConfirmedSingle) && error is IBatchSendFailure result && result.IsConfirmed(i))
                             {
-                                Completed(await CompleteAsync(i, 1, cancellationToken).ConfigureAwait(false), recovery, single: true);
+                                await CompleteSingleAsync(i, recovery, propagateDatabaseFailures, cancellationToken).ConfigureAwait(false);
                                 continue;
                             }
 
@@ -531,7 +531,7 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                                 if (singleError is null)
                                 {
                                     // Completion failures must never be classified as failed sends.
-                                    Completed(await CompleteAsync(i, 1, cancellationToken).ConfigureAwait(false), recovery, single: true);
+                                    await CompleteSingleAsync(i, recovery, propagateDatabaseFailures, cancellationToken).ConfigureAwait(false);
                                     continue;
                                 }
 
@@ -597,6 +597,30 @@ internal abstract class OutboxDirectDispatchWorker<TBatch> : BackgroundService w
                 Array.Clear(_messages, 0, count);
                 Array.Clear(_claims, 0, count);
             }
+        }
+    }
+
+    // Settles one message of a failed batch that the broker accepted. Only the failure path pays for this state machine.
+    private async ValueTask CompleteSingleAsync(int index, bool recovery, bool propagateDatabaseFailures,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var completed = await CompleteAsync(index, 1, cancellationToken).ConfigureAwait(false);
+            Completed(completed, recovery, single: true);
+
+            if (completed != 1)
+            {
+                OutboxDirectDispatchLog.Incomplete(_logger, completed, 1);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (!propagateDatabaseFailures)
+        {
+            OutboxDirectDispatchLog.CompletionFailed(_logger, error);
         }
     }
 

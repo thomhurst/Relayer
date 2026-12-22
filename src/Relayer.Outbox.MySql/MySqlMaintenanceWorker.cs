@@ -106,7 +106,7 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
 
     protected override void ReportFailure(string job, Exception error)
     {
-        Failed(_logger, error);
+        Failed(_logger, job, error);
     }
 
     internal ValueTask<int> SweepAsync(CancellationToken cancellationToken = default)
@@ -340,6 +340,6 @@ internal sealed partial class MySqlMaintenanceWorker : OutboxMaintenanceWorker
     [LoggerMessage(3, LogLevel.Warning, "MySQL maintenance admission release failed. The original pass outcome is preserved.")]
     private static partial void ReleaseFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(1, LogLevel.Error, "MySQL outbox maintenance failed. Durable rows remain available for the next pass.")]
-    private static partial void Failed(ILogger logger, Exception exception);
+    [LoggerMessage(1, LogLevel.Error, "MySQL outbox {Job} failed. Durable rows remain available for the next pass.")]
+    private static partial void Failed(ILogger logger, string job, Exception exception);
 }

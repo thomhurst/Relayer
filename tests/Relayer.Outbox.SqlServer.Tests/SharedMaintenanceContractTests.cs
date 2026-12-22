@@ -47,7 +47,7 @@ public sealed class SharedMaintenanceContractTests(SqlServerFixture database) : 
         private string Inbox => SqlServerOutboxSchema.InboxTable(data.Options);
 
         public override MaintenanceWorker Worker(RecordingTransport transport, int batchSize = 1,
-            bool deadRetention = true, bool inboxRetention = true, int cleanupBatchLimit = 10, Action? failure = null, TimeProvider? idleTimeProvider = null,
+            bool deadRetention = true, bool inboxRetention = true, int cleanupBatchLimit = 10, Action<string, Exception>? failure = null, TimeProvider? idleTimeProvider = null,
             RelayerInstrumentation? instrumentation = null, TimeSpan? sweepInterval = null, TimeSpan? cleanupInterval = null)
         {
             return new WorkerAdapter(new(connectionString, new()
