@@ -223,6 +223,98 @@ public class TopologyTests
     }
 
     [Test]
+    public async Task Export_writes_the_complete_documented_schema()
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.AddTransport<BuilderTests.BrokerOptions, BuilderTests.ConsumerOptions>("events", transport =>
+            {
+                transport.Send<OrderPlaced>("placed-topic", route => route.OrderingKey(static message => message.OrderId));
+                transport.Send<OrderCancelled>("cancelled-topic");
+                // Both handlers accept OrderPlaced, which the export lists once.
+                transport.Consume("orders-queue", consumer =>
+                    consumer.Handler<BuilderTests.OrderHandler>().Handler<AuditHandler>().Concurrency(4));
+            });
+            builder.AddTransport<BuilderTests.BrokerOptions, BuilderTests.ConsumerOptions>("commands", transport =>
+            {
+                transport.TopologyMode = TopologyMode.Provision;
+                transport.Consume("cancelled-queue", consumer =>
+                    consumer.Handler<CancelledBatchHandler>().Concurrency(3).Batch(25, TimeSpan.FromMilliseconds(20)));
+            });
+        });
+        await using var provider = services.BuildServiceProvider();
+        using var stream = new MemoryStream();
+        provider.GetRequiredService<ITopology>().ExportJson(stream);
+
+        await Assert.That(Encoding.UTF8.GetString(stream.ToArray()).ReplaceLineEndings("\n")).IsEqualTo("""
+            {
+              "schemaVersion": 1,
+              "transports": [
+                {
+                  "name": "events",
+                  "mode": "Validate",
+                  "routes": [
+                    {
+                      "destination": "placed-topic",
+                      "hasOrderingKey": true,
+                      "message": {
+                        "name": "tests.order-placed",
+                        "version": 2
+                      }
+                    },
+                    {
+                      "destination": "cancelled-topic",
+                      "hasOrderingKey": false,
+                      "message": {
+                        "name": "tests.order-cancelled",
+                        "version": 1
+                      }
+                    }
+                  ],
+                  "consumers": [
+                    {
+                      "source": "orders-queue",
+                      "concurrency": 4,
+                      "batchSize": 1,
+                      "messages": [
+                        {
+                          "name": "tests.order-placed",
+                          "version": 2
+                        },
+                        {
+                          "name": "tests.order-cancelled",
+                          "version": 1
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "commands",
+                  "mode": "Provision",
+                  "routes": [],
+                  "consumers": [
+                    {
+                      "source": "cancelled-queue",
+                      "concurrency": 3,
+                      "batchSize": 25,
+                      "messages": [
+                        {
+                          "name": "tests.order-cancelled",
+                          "version": 1
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """.ReplaceLineEndings("\n"));
+    }
+
+    [Test]
     public async Task Report_snapshots_native_diff()
     {
         var differences = new List<string> { "orders: expected 3 partitions, actual 1" };
@@ -327,6 +419,27 @@ public class TopologyTests
         catch (OptionsValidationException error)
         {
             return error;
+        }
+    }
+
+    public sealed class AuditHandler : IHandler<OrderPlaced>, IHandler<OrderCancelled>
+    {
+        public ValueTask HandleAsync(OrderPlaced message, MessageContext context, CancellationToken cancellationToken)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask HandleAsync(OrderCancelled message, MessageContext context, CancellationToken cancellationToken)
+        {
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    public sealed class CancelledBatchHandler : IBatchHandler<OrderCancelled>
+    {
+        public ValueTask<BatchResult> HandleAsync(Batch<OrderCancelled> batch, CancellationToken cancellationToken)
+        {
+            return ValueTask.FromResult(BatchResult.Success);
         }
     }
 
