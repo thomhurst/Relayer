@@ -2173,6 +2173,90 @@ public class InMemoryTransportTests
     }
 
     [Test]
+    [Arguments("undeclared endpoint", typeof(InvalidOperationException), "has options but no route or consumer declaration")]
+    [Arguments("capability value", typeof(ArgumentException), "invalid TransportCapabilities values")]
+    [Arguments("unordered partitions", typeof(ArgumentException), "unordered queues require Partitions = 1")]
+    [Arguments("ordered concurrency", typeof(InvalidOperationException), "one receiver per partition")]
+    [Arguments("duplicate group", typeof(InvalidOperationException), "already has receivers")]
+    [Arguments("queue group", typeof(InvalidOperationException), "Group is available only for ConsumptionModel.Log")]
+    [Arguments("second ordered consumer", typeof(InvalidOperationException), "declare one ordered queue consumer")]
+    public async Task Hosted_startup_rejects_an_invalid_endpoint_declaration(string mistake, Type exceptionType, string message)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddSingleton(Channel.CreateUnbounded<int>());
+        builder.Services.AddRelayer(relayer =>
+        {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.InMemory("local", local =>
+            {
+                switch (mistake)
+                {
+                    case "undeclared endpoint":
+                        Configure("missing");
+                        Consume();
+                        break;
+                    case "capability value":
+                        Configure("orders", batchSize: 0);
+                        Consume();
+                        break;
+                    case "unordered partitions":
+                        Configure("orders", partitions: 2);
+                        Consume();
+                        break;
+                    case "ordered concurrency":
+                        Configure("orders", partitions: 2, ordered: true);
+                        Consume();
+                        break;
+                    case "duplicate group":
+                        Configure("orders", model: ConsumptionModel.Log);
+                        Consume("billing");
+                        Consume("billing");
+                        break;
+                    case "queue group":
+                        Consume("billing");
+                        break;
+                    case "second ordered consumer":
+                        Configure("orders", ordered: true);
+                        Consume();
+                        Consume();
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(mistake), mistake, null);
+                }
+
+                void Configure(string endpoint, int partitions = 1, int batchSize = 1, bool ordered = false,
+                    ConsumptionModel model = ConsumptionModel.Queue)
+                {
+                    local.Options.Configure(options => options.Endpoints.Add(endpoint, new()
+                    {
+                        Partitions = partitions,
+                        Capabilities = new()
+                        {
+                            DeadLetter = true,
+                            MaxBatchSize = batchSize,
+                            OrderedByKey = ordered,
+                            ConsumptionModel = model,
+                        },
+                    }));
+                }
+
+                void Consume(string? group = null)
+                {
+                    local.Consume("orders", consumer =>
+                    {
+                        consumer.Options.Group = group;
+                        consumer.Handler<InMemoryOrderHandler>();
+                    });
+                }
+            });
+        });
+        using IHost host = builder.Build();
+
+        var error = await Assert.That(() => host.StartAsync()).Throws<Exception>().WithMessageContaining(message);
+        await Assert.That(error!.GetType()).IsEqualTo(exceptionType);
+    }
+
+    [Test]
     public async Task Hosted_default_failure_executor_honors_explicit_discard_classification()
     {
         var received = Channel.CreateUnbounded<int>();
