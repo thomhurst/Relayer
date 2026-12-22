@@ -17,7 +17,7 @@ var record = context.Kafka().ConsumeResult;
 Console.WriteLine($"{message.OrderId} at {record.Partition}/{record.Offset}");
 ```
 
-[Run the native producer and Relayer consumer](https://relayer.tomlonghurst.dev/docs/intro#try-one-kafka-consumer) with Relayer.Kafka 0.3.1 and Dekaf 1.31.0. The example retries once before dead-lettering and shows how to collect traces. For producers without CloudEvents headers, see [existing JSON producers](https://relayer.tomlonghurst.dev/docs/transports/envelopes#existing-json-producers) on `main` (unavailable in 0.3.1).
+[Run the native producer and Relayer consumer](https://relayer.tomlonghurst.dev/docs/intro#try-one-kafka-consumer) with Relayer.Kafka 0.6.0 and Dekaf 1.35.0. The example retries once before dead-lettering and shows how to collect traces. For producers without CloudEvents headers, see [existing JSON producers](https://relayer.tomlonghurst.dev/docs/transports/envelopes#existing-json-producers).
 
 ## Decide what to adopt
 

@@ -252,11 +252,11 @@ function CallSite() {
           <ul className={styles.points}>
             <li>Configure Dekaf directly and inspect the original record in your handler.</li>
             <li>Retry once, then send a dead-letter copy. <Link to="/docs/guides/reliability">See when to add an outbox</Link>.</li>
-            <li>For plain JSON on main, see <Link to="/docs/transports/envelopes#existing-json-producers">headerless messages</Link>.</li>
+            <li>For plain JSON, see <Link to="/docs/transports/envelopes#existing-json-producers">headerless messages</Link>.</li>
           </ul>
           <Link to="/docs/intro#try-one-kafka-consumer">Run both programs</Link>
         </div>
-        <CodeBlock language="csharp" title="Relayer.Kafka 0.3.1 excerpts">
+        <CodeBlock language="csharp" title="Relayer.Kafka 0.6.0 excerpts">
           {callSite}
         </CodeBlock>
       </div>
