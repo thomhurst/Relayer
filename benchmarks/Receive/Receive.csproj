@@ -12,8 +12,8 @@
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="MassTransit.RabbitMQ" VersionOverride="8.5.13" />
     <PackageReference Include="Rebus.RabbitMq" VersionOverride="11.0.0" />
-    <PackageReference Include="WolverineFx.RuntimeCompilation" VersionOverride="7.2.0" />
-    <PackageReference Include="WolverineFx.RabbitMQ" VersionOverride="7.2.0" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" VersionOverride="7.3.0" />
+    <PackageReference Include="WolverineFx.RabbitMQ" VersionOverride="7.3.0" />
     <PackageReference Include="Paramore.Brighter.MessagingGateway.RMQ.Async" VersionOverride="10.8.2" />
   </ItemGroup>
 </Project>
