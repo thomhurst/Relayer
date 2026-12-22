@@ -1568,6 +1568,53 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments(2)]
+    [Arguments(10)]
+    public async Task History_keeps_the_time_of_each_failure_across_a_redelivery(int attemptsPerDelivery)
+    {
+        using var provider = Provider(new Transport { Capabilities = new() { DeadLetter = true, MaxRedeliveryDelay = TimeSpan.Zero } });
+        var start = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var clock = new SettableTime
+        {
+            Now = start
+        };
+        // Attempt n fails n minutes after the start.
+        provider.GetRequiredService<Control>().Invoke = context =>
+        {
+            clock.Now += TimeSpan.FromMinutes(1);
+            return Throw(context);
+        };
+        var pipeline = Pipeline(provider, new()
+        {
+            RetryDelays = new TimeSpan[attemptsPerDelivery - 1],
+            RedeliveryDelays = new[] { TimeSpan.Zero }
+        }, time: clock);
+        var first = await pipeline.ProcessAsync(new());
+        var next = new Incoming();
+
+        foreach (var pair in first.Headers.Span)
+        {
+            next.Headers[pair.Key] = pair.Value.ToString();
+        }
+
+        var final = await pipeline.ProcessAsync(next);
+        using var history = JsonDocument.Parse(final.DeadLetter.Headers.ToArray().Single(p => p.Key == FailureHeaders.History).Value.ToString());
+        var root = history.RootElement;
+        var total = attemptsPerDelivery * 2;
+        await Assert.That(root.GetProperty("AttemptCount").GetInt32()).IsEqualTo(total);
+        await Assert.That(root.GetProperty("Truncated").GetBoolean()).IsEqualTo(total > FailureMetadata.MaxAttempts);
+        await Assert.That(root.GetProperty("FirstFailureTime").GetDateTimeOffset()).IsEqualTo(start.AddMinutes(1));
+        await Assert.That(root.GetProperty("LastFailureTime").GetDateTimeOffset()).IsEqualTo(start.AddMinutes(total));
+        await Assert.That(root.GetProperty("Attempts").GetArrayLength()).IsGreaterThan(1);
+
+        foreach (var attempt in root.GetProperty("Attempts").EnumerateArray())
+        {
+            await Assert.That(attempt.GetProperty("Time").GetDateTimeOffset())
+                .IsEqualTo(start.AddMinutes(attempt.GetProperty("Attempt").GetInt32()));
+        }
+    }
+
+    [Test]
     [Arguments(2048)]
     [Arguments(256)]
     public async Task Poison_with_large_exceptions_reaches_size_limited_dead_letter_destination(int maximum)
@@ -2254,6 +2301,19 @@ public class FailurePipelineTests
             }
 
             Copies.Add(Snapshot.From(message));
+        }
+    }
+
+    private sealed class SettableTime : TimeProvider
+    {
+        internal DateTimeOffset Now
+        {
+            get; set;
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            return Now;
         }
     }
 

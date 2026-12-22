@@ -113,6 +113,19 @@ internal sealed class ConsumerCircuit : IDisposable
             return failed;
         }
 
+        return Count(1, failed ? 1 : 0);
+    }
+
+    // Adds a batch that was not admitted as a probe, then compares the failure ratio once. The order of outcomes within
+    // the batch therefore cannot open the circuit. Returns true when the batch opens the circuit.
+    internal bool CompleteBatch(int count, int failed)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        return Count(count, failed);
+    }
+
+    private bool Count(int count, int failed)
+    {
         while (true)
         {
             var state = Volatile.Read(ref _state);
@@ -125,18 +138,14 @@ internal sealed class ConsumerCircuit : IDisposable
             var total = state & CountMask;
             var failures = (state >> FailureShift) & CountMask;
             // A window also ends at the bounded counter capacity (over one billion outcomes).
-            if (total == CountMask)
+            if (total > CountMask - count)
             {
                 total = 0;
                 failures = 0;
             }
 
-            total++;
-
-            if (failed)
-            {
-                failures++;
-            }
+            total += count;
+            failures += failed;
 
             var open = total >= _minimumThroughput && failures / (double)total >= _failureRatio;
             var next = open ? Open : total | (failures << FailureShift);

@@ -90,7 +90,7 @@ public sealed class AmazonSqsConsumerOptions
     }
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
-    /// <remarks>Requires single-message handlers. While the circuit is open, the consumer stops calling ReceiveMessage, so the queue keeps its messages. After the break,
+    /// <remarks>Counts each message, also those of a batch handler. While the circuit is open, the consumer stops calling ReceiveMessage, so the queue keeps its messages. After the break,
     /// one message tests recovery. Only failures classified as retryable count.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {

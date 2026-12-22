@@ -252,8 +252,88 @@ public sealed class SqsCircuitTests
         await host.StopAsync(token);
     }
 
+    [Test]
+    public async Task Failed_batch_pauses_every_worker_and_one_message_tests_recovery()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        var polls = new ConcurrentQueue<CancellationToken>();
+        using var client = new SqsReceiveTests.ReceiveClient(polls.Enqueue);
+        var clock = new ConsumerCircuitTests.Clock();
+        var control = new Control
+        {
+            Failing = true
+        };
+
+        for (var value = 1; value <= 5; value++)
+        {
+            await client.Deliveries.Writer.WriteAsync(Message(value), token);
+        }
+
+        // Only the last failure of the batch reaches the minimum, and still no message is copied.
+        using var host = Host(client, control, clock, concurrency: 2, size: 5, circuit: new()
+        {
+            MinimumThroughput = 5,
+            FailureRatio = 1
+        }, batch: true);
+        using var states = new CircuitStates(host);
+        await host.StartAsync(token);
+        await WaitAsync(() => client.Visibility.Count == 5, token);
+        await Assert.That(polls.All(poll => poll.IsCancellationRequested)).IsTrue();
+        await Assert.That(client.Visibility.All(static seconds => seconds == 0)).IsTrue();
+        var pollsBeforeBreak = client.Polls;
+
+        // A failed probe returns only its own message.
+        clock.Recovery.Fire();
+        await client.Deliveries.Writer.WriteAsync(Message(6), token);
+        await WaitAsync(() => client.Visibility.Count == 6, token);
+        await Assert.That(client.Polls).IsEqualTo(pollsBeforeBreak + 1);
+
+        control.Failing = false;
+        clock.Recovery.Fire();
+        await client.Deliveries.Writer.WriteAsync(Message(7), token);
+        await WaitAsync(() => client.Polls == pollsBeforeBreak + 4, token);
+        await host.StopAsync(token);
+
+        await Assert.That(client.PollSizes.Skip(pollsBeforeBreak).ToArray()).IsEquivalentTo(new[] { 1, 1, 5, 5 }, CollectionOrdering.Matching);
+        await Assert.That(states.Values.ToArray()).IsEquivalentTo(new[] { 0, 1, 2, 1, 2, 0 }, CollectionOrdering.Matching);
+        await Assert.That(client.Deletes).IsEqualTo(1);
+        await Assert.That(client.Sends).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Batch_that_opens_the_circuit_deletes_its_completed_messages()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        using var client = new SqsReceiveTests.ReceiveClient();
+        var control = new Control
+        {
+            Handle = static (value, _) => value > 2 ? throw new TimeoutException("dependency unavailable") : default
+        };
+
+        for (var value = 1; value <= 5; value++)
+        {
+            await client.Deliveries.Writer.WriteAsync(Message(value), token);
+        }
+
+        using var host = Host(client, control, new(), size: 5, circuit: new()
+        {
+            MinimumThroughput = 5,
+            FailureRatio = 0.6
+        }, batch: true);
+        await host.StartAsync(token);
+        await WaitAsync(() => client.Deletes == 2, token);
+        await host.StopAsync(token);
+
+        await Assert.That(client.Visibility.ToArray()).IsEquivalentTo(new[] { 0, 0, 0 });
+        await Assert.That(client.Deletes).IsEqualTo(2);
+        await Assert.That(client.Sends).IsEqualTo(0);
+        await Assert.That(client.Polls).IsEqualTo(1);
+    }
+
     internal static IHost Host(AmazonSQSClient client, Control control, ConsumerCircuitTests.Clock clock, int concurrency = 1,
-        int size = 1, ConsumerCircuitOptions? circuit = null, string source = "orders", string dead = "dead", TopologyMode topology = TopologyMode.None)
+        int size = 1, ConsumerCircuitOptions? circuit = null, string source = "orders", string dead = "dead", TopologyMode topology = TopologyMode.None, bool batch = false)
     {
         var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Services.AddSingleton(control);
@@ -274,7 +354,16 @@ public sealed class SqsCircuitTests
                 });
                 sqs.Consume(source, consumer =>
                 {
-                    consumer.Handler<Handler>();
+                    if (batch)
+                    {
+                        consumer.Handler<BatchHandler>();
+                        consumer.Batch(size, TimeSpan.Zero);
+                    }
+                    else
+                    {
+                        consumer.Handler<Handler>();
+                    }
+
                     consumer.Concurrency(concurrency);
                     consumer.Options.CircuitBreaker = circuit ?? s_firstFailureOpens;
                     consumer.Options.ConfigureReceive = request => request.MaxNumberOfMessages = size;
@@ -353,6 +442,28 @@ public sealed class SqsCircuitTests
             }
 
             return control.Handle?.Invoke(message.Value, context) ?? default;
+        }
+    }
+
+    internal sealed class BatchHandler(Control control) : IBatchHandler<SqsReceiveFlociTests.Payload>
+    {
+        public async ValueTask<BatchResult> HandleAsync(Batch<SqsReceiveFlociTests.Payload> batch, CancellationToken cancellationToken)
+        {
+            foreach (var item in batch)
+            {
+                control.Values.Writer.TryWrite(item.Message.Value);
+
+                try
+                {
+                    await (control.Handle?.Invoke(item.Message.Value, item.Context) ?? default);
+                }
+                catch (TimeoutException error)
+                {
+                    item.Fail(error);
+                }
+            }
+
+            return control.Failing ? throw new TimeoutException("dependency unavailable") : BatchResult.Success;
         }
     }
 

@@ -83,6 +83,10 @@ internal sealed class BatchExecution
         var unrecovered = false;
         var pendingFailure = false;
         Exception? loggedFailure = null;
+        var circuit = owner.Circuit;
+        var admitted = true;
+        var probe = false;
+        var outcomesPending = false;
 
         try
         {
@@ -91,10 +95,26 @@ internal sealed class BatchExecution
                 contexts.Span[begun].BeginProcessing(owner);
             }
 
-            activity = StartActivity(contexts, state);
+            if (circuit is not null)
+            {
+                admitted = outcomesPending = circuit.TryEnter(out probe);
+            }
+
             var count = 0;
 
-            for (var i = 0; i < contexts.Length; i++)
+            if (admitted)
+            {
+                activity = StartActivity(contexts, state);
+            }
+            else
+            {
+                for (var i = 0; i < contexts.Length; i++)
+                {
+                    contexts.Span[i].FailureDisposition = Disposition.Redeliver(TimeSpan.Zero);
+                }
+            }
+
+            for (var i = 0; admitted && i < contexts.Length; i++)
             {
                 var context = contexts.Span[i];
                 Exception? error = null;
@@ -134,7 +154,7 @@ internal sealed class BatchExecution
                     unrecovered = true;
                     owner.LogFailure(context, error);
                     loggedFailure = error;
-                    await HandleFailureAsync(context, error).ConfigureAwait(false);
+                    await HandleFailureAsync(owner, state, context, error).ConfigureAwait(false);
                 }
             }
 
@@ -288,7 +308,15 @@ internal sealed class BatchExecution
                         }
 
                         unrecovered = true;
-                        await _failures.HandleAsync(context, error, action).ConfigureAwait(false);
+
+                        if (owner.CircuitCounts(action))
+                        {
+                            state.CircuitFailures.Add((context, error, action));
+                        }
+                        else
+                        {
+                            await _failures.HandleAsync(context, error, action).ConfigureAwait(false);
+                        }
                     }
                     else
                     {
@@ -302,6 +330,24 @@ internal sealed class BatchExecution
                 if (count > 0)
                 {
                     await _failures!.WaitRetryAsync(retry++, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            if (outcomesPending)
+            {
+                outcomesPending = false;
+                RecordCircuitOutcomes(owner, circuit!, probe, contexts, state.CircuitFailures.Count);
+
+                foreach (var (context, error, action) in state.CircuitFailures)
+                {
+                    if (circuit!.State != 0)
+                    {
+                        context.FailureDisposition = Disposition.Redeliver(TimeSpan.Zero);
+                    }
+                    else
+                    {
+                        await _failures!.HandleAsync(context, error, action).ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -361,6 +407,12 @@ internal sealed class BatchExecution
         {
             try
             {
+                if (outcomesPending)
+                {
+                    // The batch did not reach a decision, so the broker redelivers every message.
+                    RecordCircuitOutcomes(owner, circuit!, probe, contexts, contexts.Length);
+                }
+
                 if (unrecovered || pendingFailure)
                 {
                     MessageOperationTracing.Fail(activity, "_OTHER");
@@ -379,8 +431,38 @@ internal sealed class BatchExecution
                 Array.Clear(state.Active);
                 Array.Clear(state.Errors);
                 state.Links.Clear();
+                state.CircuitFailures.Clear();
                 _states.TryReturn(state);
             }
+        }
+    }
+
+    // Counts every message once, in one step for the whole batch.
+    private static void RecordCircuitOutcomes(ConsumePipeline owner, ConsumerCircuit circuit, bool probe,
+        ReadOnlyMemory<DefaultMessageContext> contexts, int failures)
+    {
+        bool opened;
+
+        if (probe)
+        {
+            var failed = failures != 0;
+
+            for (var i = 0; !failed && i < contexts.Length; i++)
+            {
+                // As for a single message, a handler that requests another delivery has not shown recovery.
+                failed = contexts.Span[i].Settlement.Request is { Kind: DispositionKind.Redeliver };
+            }
+
+            opened = circuit.Complete(probe: true, failed);
+        }
+        else
+        {
+            opened = circuit.CompleteBatch(contexts.Length, failures);
+        }
+
+        if (opened || probe)
+        {
+            owner.CircuitChanged?.Invoke(opened);
         }
     }
 
@@ -450,7 +532,7 @@ internal sealed class BatchExecution
         }
     }
 
-    private async ValueTask HandleFailureAsync(DefaultMessageContext context, Exception error)
+    private async ValueTask HandleFailureAsync(ConsumePipeline owner, State state, DefaultMessageContext context, Exception error)
     {
         var action = _classifier.Classify(error, context);
 
@@ -461,7 +543,15 @@ internal sealed class BatchExecution
         else
         {
             action = _failures.RecordFailure(context, error, action);
-            await _failures.HandleAsync(context, error, action).ConfigureAwait(false);
+
+            if (owner.CircuitCounts(action))
+            {
+                state.CircuitFailures.Add((context, error, action));
+            }
+            else
+            {
+                await _failures.HandleAsync(context, error, action).ConfigureAwait(false);
+            }
         }
     }
 
@@ -536,6 +626,8 @@ internal sealed class BatchExecution
         internal readonly Exception?[] Errors = new Exception[size];
         internal readonly ValueTask[] Settlements = settleConcurrently ? new ValueTask[size] : [];
         internal readonly List<ActivityLink> Links = new(size);
+        // Failures that wait until the circuit has counted the whole batch. Only with a circuit breaker.
+        internal readonly List<(DefaultMessageContext Context, Exception Error, FailureAction Action)> CircuitFailures = [];
         internal readonly KeyValuePair<string, object?>[] Tags = tracing?.CreateBatchTags() ??
         [
             new("messaging.operation.type", "process"), new("messaging.operation.name", "process"),

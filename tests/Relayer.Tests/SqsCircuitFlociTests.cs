@@ -9,10 +9,11 @@ namespace Relayer.Tests;
 public sealed class SqsCircuitFlociTests
 {
     [Test]
-    [Arguments(false, 1)]
-    [Arguments(false, 10)]
-    [Arguments(true, 1)]
-    public async Task Open_circuit_keeps_messages_in_the_queue_until_a_probe_succeeds(bool fifo, int size)
+    [Arguments(false, 1, false)]
+    [Arguments(false, 10, false)]
+    [Arguments(false, 10, true)]
+    [Arguments(true, 1, false)]
+    public async Task Open_circuit_keeps_messages_in_the_queue_until_a_probe_succeeds(bool fifo, int size, bool batch)
     {
         const int Count = 5;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
@@ -43,7 +44,7 @@ public sealed class SqsCircuitFlociTests
         {
             Failing = true
         };
-        using var host = SqsCircuitTests.Host(client, control, clock, size: size, source: source, dead: dead, topology: TopologyMode.Provision);
+        using var host = SqsCircuitTests.Host(client, control, clock, size: size, source: source, dead: dead, topology: TopologyMode.Provision, batch: batch);
         using var states = new SqsCircuitTests.CircuitStates(host);
         await host.StartAsync(token);
 
@@ -59,6 +60,13 @@ public sealed class SqsCircuitFlociTests
 
             await WaitForVisibleAsync(client, url, Count, token);
             await Assert.That(client.Receives.Count).IsEqualTo(attempt);
+
+            // A batch handler receives the whole first batch. Each probe has one message.
+            for (var other = 1; batch && attempt == 1 && other < Count; other++)
+            {
+                await Assert.That(control.Values.Reader.TryRead(out _)).IsTrue();
+            }
+
             await Assert.That(control.Values.Reader.TryRead(out _)).IsFalse();
             control.Failing = attempt < 3;
             clock.Recovery.Fire();

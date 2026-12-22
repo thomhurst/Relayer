@@ -115,11 +115,6 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
         {
             throw new NotSupportedException($"SQS consumer '{consumer.Source}': use Batch({consumer.BatchSize}, TimeSpan.Zero). SQS returns the messages that are ready and cannot wait for a fuller batch; WaitTimeSeconds only waits for the first message.");
         }
-
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw new NotSupportedException($"SQS consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
-        }
     }
 
     internal Task StartAsync(CancellationToken token)
@@ -321,7 +316,7 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                 continue;
             }
             // A poll that won the stop race still drains every returned message before clients close.
-            if (batch is not null && !probe)
+            if (batch is not null && (!probe || ReceiveBatch is not null))
             {
                 if (TrackHealth)
                 {
@@ -337,6 +332,11 @@ internal sealed partial class SqsConsumer : IAsyncDisposable
                     if (TrackHealth)
                     {
                         Volatile.Write(ref _active[slot], 0);
+                    }
+
+                    if (probe)
+                    {
+                        Volatile.Write(ref _probePolling, 0);
                     }
                 }
 

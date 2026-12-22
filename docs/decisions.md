@@ -130,6 +130,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
 | [D119](#d119-service-bus-batch-handlers-hold-native-callbacks-open) | Service Bus batch handlers hold native callbacks open | Accepted |
 | [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) | Pub/Sub batch handlers keep native callbacks open | Accepted |
+| [D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch) | The SQS circuit counts each message of a batch | Accepted |
 
 ---
 
@@ -2636,7 +2637,7 @@ Extends [D67](#d67-sqs-visibility-retries-retain-native-receive-semantics) to `I
 
 - `Batch(maxSize, TimeSpan.Zero)` sets `MaxNumberOfMessages`. Startup rejects sizes above ten, a different native value and any other wait, as Kafka does (D99).
 - FIFO queues are rejected. They receive one message at a time, so that SQS keeps the order of each group (D67).
-- A circuit breaker is rejected, because the core circuit admits and holds single deliveries.
+- A circuit breaker counts each message of a batch ([D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch)).
 - The pipeline settles a batch in order after every message has a durable outcome. Completed messages wait for the last settlement, which sends one `DeleteMessageBatch` inside the process span. A visibility change that fails does not stop that delete. Each error names its own message, because the pipeline attributes a settlement error to the message that it settled last.
 
 **Consequences.** The visibility timeout must cover the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, returns the whole batch. Single-message consumers keep the D67 path.
@@ -2783,3 +2784,21 @@ Implements `IBatchHandler<TMessage>` for Google Pub/Sub consumers (#2274).
 - **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
 
 **Consequences.** The native API needs one task for each open callback, so a batch consumer allocates one completion for each message. Code that batches directly on the client needs the same. Single-message consumers keep their path and its cost.
+
+## D121. The SQS circuit counts each message of a batch
+
+Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once) to the batch handlers of [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) (#2314).
+
+**Context.** The core circuit admitted single deliveries, so startup rejected it on every batch consumer. SQS pauses by not calling `ReceiveMessage`, so no batch has to be held while the circuit is open.
+
+**Decision.** The core batch pipeline (D28) enters the circuit once for a batch and records one outcome for each message after its in-process retries.
+
+- **Decide after the whole batch.** Retryable failures wait until every message of the batch is counted. If the circuit is then open, they return to the queue without a dead-letter copy. Otherwise they follow the failure policy. Deciding one failure at a time would copy the first messages of the batch that opens the circuit.
+- **Count the batch in one step.** The circuit adds all outcomes of the batch, then compares the failure ratio once. The order of messages in the batch then cannot open the circuit.
+- **Permanent failures** count as handled and are dead-lettered, as for single messages (D102).
+- **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
+- **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
+
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus, RabbitMQ, Pub/Sub and NATS still reject the combination, because each pauses and returns messages differently.
+
+**Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.

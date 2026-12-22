@@ -14,7 +14,6 @@ public sealed class SqsBatchHandlerTests
     [Arguments("large", "from 2 to 10")]
     [Arguments("wait", "Batch(5, TimeSpan.Zero)")]
     [Arguments("fifo", "use a standard queue")]
-    [Arguments("circuit", "remove CircuitBreaker")]
     [Arguments("single-handler", "exactly one IBatchHandler<TMessage>")]
     [Arguments("no-batch", "Add Batch(maxSize, TimeSpan.Zero)")]
     public async Task Unsupported_batch_declarations_fail_before_any_native_request_and_name_the_fix(string scenario, string fix)
@@ -61,11 +60,6 @@ public sealed class SqsBatchHandlerTests
                     if (scenario != "no-batch")
                     {
                         consumer.Batch(scenario == "large" ? 11 : 5, scenario == "wait" ? TimeSpan.FromMilliseconds(1) : TimeSpan.Zero);
-                    }
-
-                    if (scenario == "circuit")
-                    {
-                        consumer.Options.CircuitBreaker = new();
                     }
                 });
             });

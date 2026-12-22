@@ -1006,6 +1006,168 @@ public class BatchPipelineTests
     }
 
     [Test]
+    [Arguments(0.5, DispositionKind.DeadLetter)]
+    [Arguments(0.3, DispositionKind.Redeliver)]
+    public async Task Circuit_counts_the_whole_batch_before_it_handles_a_failure(double ratio, DispositionKind expected)
+    {
+        await using var provider = Provider();
+        // The first item fails, so counting in batch order would open the circuit for both ratios.
+        provider.GetRequiredService<Control>().Invoke = (batch, _) => new(Fail(batch.Items[0], new Exception("failed")));
+        using var circuit = Circuit(ratio);
+        var changes = new List<bool>();
+        var output = Sentinels(3);
+
+        await Pipeline(provider, circuit, changes).ProcessBatchAsync(Input(3), output);
+
+        await Assert.That(output[0].Kind).IsEqualTo(expected);
+        await Assert.That(output[1].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(output[2].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(changes.Count).IsEqualTo(expected == DispositionKind.Redeliver ? 1 : 0);
+    }
+
+    [Test]
+    [Arguments(4, false)]
+    [Arguments(3, true)]
+    public async Task Circuit_compares_the_failure_ratio_after_adding_the_whole_batch(int successes, bool opens)
+    {
+        await using var provider = Provider();
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = (_, _) => throw new Exception("failed");
+        using var circuit = Circuit(0.5, minimumThroughput: 4);
+        var changes = new List<bool>();
+        var pipeline = Pipeline(provider, circuit, changes);
+        await pipeline.ProcessBatchAsync(Input(3), Sentinels(3));
+        await Assert.That(circuit.State).IsEqualTo(0);
+
+        // The first success reaches the minimum throughput at 3/4 failures. The whole batch gives 3/7 or 3/6.
+        control.Invoke = (_, _) => new(BatchResult.Success);
+        await pipeline.ProcessBatchAsync(Input(successes), Sentinels(successes));
+
+        await Assert.That(circuit.State).IsEqualTo(opens ? 1 : 0);
+        await Assert.That(changes.Count).IsEqualTo(opens ? 1 : 0);
+    }
+
+    [Test]
+    public async Task Open_circuit_returns_a_batch_without_running_its_handler()
+    {
+        await using var provider = Provider();
+        var calls = 0;
+        provider.GetRequiredService<Control>().Invoke = (_, _) =>
+        {
+            calls++;
+            throw new Exception("failed");
+        };
+        using var circuit = Circuit(1);
+        var pipeline = Pipeline(provider, circuit, []);
+        var output = Sentinels(3);
+
+        for (var batch = 0; batch < 2; batch++)
+        {
+            await pipeline.ProcessBatchAsync(Input(3), output);
+            await Assert.That(output.All(item => item.Kind == DispositionKind.Redeliver && item.Delay == TimeSpan.Zero)).IsTrue();
+        }
+
+        await Assert.That(calls).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task Circuit_counts_messages_that_fail_before_the_handler_by_their_classification()
+    {
+        await using var provider = Provider();
+        var input = Input(2);
+        input[0] = input[0] with
+        {
+            Type = "unknown;v=1"
+        };
+        var output = Sentinels(2);
+
+        // A permanent failure is dead-lettered and counts as handled.
+        using var permanent = Circuit(0.1);
+        await Pipeline(provider, permanent, []).ProcessBatchAsync(input, output);
+        await Assert.That(output[0].Kind).IsEqualTo(DispositionKind.DeadLetter);
+        await Assert.That(permanent.State).IsEqualTo(0);
+
+        using var retryable = Circuit(0.1);
+        await Pipeline(provider, retryable, [], new RetryAll()).ProcessBatchAsync(input, output);
+        await Assert.That(output[0].Kind).IsEqualTo(DispositionKind.Redeliver);
+        await Assert.That(output[1].Kind).IsEqualTo(DispositionKind.Complete);
+        await Assert.That(retryable.State).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments("success", false)]
+    [Arguments("failure", true)]
+    [Arguments("retry", true)]
+    [Arguments("disposal", true)]
+    public async Task Batch_probe_closes_the_circuit_only_when_every_message_is_handled(string scenario, bool reopens)
+    {
+        await using var provider = Provider();
+        var control = provider.GetRequiredService<Control>();
+        control.Invoke = (batch, _) =>
+        {
+            if (scenario == "failure")
+            {
+                batch.Items[1].Fail(new Exception("failed"));
+            }
+            else if (scenario == "retry")
+            {
+                batch.Items[1].Context.Features.GetRequired<ISettlementFeature>().Retry(TimeSpan.Zero);
+            }
+
+            return new(BatchResult.Success);
+        };
+        control.Disposal = scenario == "disposal" ? Task.FromException(new Exception("disposal")) : null;
+        var clock = new ConsumerCircuitTests.Clock();
+        using var circuit = Circuit(1, clock);
+        circuit.TryEnter(out var probe);
+        circuit.Complete(probe, true);
+        clock.Recovery.Fire();
+        var changes = new List<bool>();
+        var pipeline = Pipeline(provider, circuit, changes);
+
+        if (scenario == "disposal")
+        {
+            await Assert.That(async () => await pipeline.ProcessBatchAsync(Input(2), Sentinels(2))).Throws<Exception>().WithMessage("disposal");
+        }
+        else
+        {
+            await pipeline.ProcessBatchAsync(Input(2), Sentinels(2));
+        }
+
+        await Assert.That(changes).IsEquivalentTo([reopens]);
+        await Assert.That(circuit.State).IsEqualTo(reopens ? 1 : 0);
+    }
+
+    private static ConsumerCircuit Circuit(double ratio, ConsumerCircuitTests.Clock? clock = null, int minimumThroughput = 1)
+    {
+        return new(ratio, minimumThroughput, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), clock ?? new());
+    }
+
+    private static ReceivePipeline<Incoming, Binding> Pipeline(ServiceProvider provider, ConsumerCircuit circuit, List<bool> changes,
+        IFailureClassifier? classifier = null)
+    {
+        var failures = new FailurePipeline(provider, "test", "source", "batch", new()
+        {
+            RetryDelays = []
+        });
+        var consumer = new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
+                provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(), failures, classifier)
+            .BuildBatch(provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Payload, Handler>(), Definition(provider));
+        consumer.Circuit = circuit;
+        consumer.CircuitChanged = changes.Add;
+        consumer.CircuitCountsRetryFailuresOnly = true;
+        return new(consumer, new HeaderNames(), 8);
+    }
+
+    private sealed class RetryAll : IFailureClassifier
+    {
+        public FailureAction Classify(Exception exception, MessageContext context)
+        {
+            return FailureAction.Retry;
+        }
+    }
+
+    [Test]
     public async Task Durable_copy_must_finish_before_any_batch_disposition_is_published()
     {
         await using var provider = Provider();

@@ -265,7 +265,7 @@ public sealed partial class ConsumePipeline
                                 throw new InvalidOperationException("IFailureClassifier returned an undefined FailureAction.");
                             }
 
-                            if (_owner.Circuit is { } failedCircuit && (_action == FailureAction.Retry || !_owner.CircuitCountsRetryFailuresOnly))
+                            if (_owner.Circuit is { } failedCircuit && _owner.CircuitCounts(_action))
                             {
                                 _outcomeRecorded = true;
 
