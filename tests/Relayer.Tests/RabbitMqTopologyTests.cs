@@ -109,7 +109,16 @@ public class RabbitMqTopologyTests
         }, cancellationToken: token);
 
         await host.StopAsync(token);
-        await Assert.That(await QueueErrorAsync(connection, "owned", token)).IsEqualTo((ushort)404);
+
+        // The native dispose does not wait for connection.close-ok, so the broker can still hold the exclusive queue here.
+        ushort ownedError;
+
+        while ((ownedError = await QueueErrorAsync(connection, "owned", token)) == 405)
+        {
+            await Task.Delay(10, token);
+        }
+
+        await Assert.That(ownedError).IsEqualTo((ushort)404);
         // Stop closes only the adapter's connection; a caller's independent connection stays usable.
         await channel.QueueDeclarePassiveAsync("orders", token);
     }

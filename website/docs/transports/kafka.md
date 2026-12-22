@@ -185,9 +185,10 @@ Failures are handled per record. Items marked with `item.Fail(error)`, unreadabl
 
 A retried item runs after the rest of its batch. If later records with the same key depend on it, stop at the first failure and mark that item and every later item with that key as failed, so they are retried in order. Items that still fail after the last retry are all copied to the dead-letter topic.
 
+A batch consumer can use a [circuit breaker](../guides/failure-handling.md#consumer-circuit-breaking), which counts each message and holds a batch until all of its records are finished. If a shutdown, revocation or seek releases a held batch, all of its records are delivered again, including the finished ones, so make the handler idempotent. The circuit breaker cannot be combined with exactly-once processing.
+
 Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once): sends and dead-letter copies commit with the batch's offsets. Startup rejects combinations that batches do not support:
 
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
@@ -427,7 +428,7 @@ Each benchmark creates and deletes its own topic. `Single` and `Batch` measure t
 
 `KafkaReceiveBenchmarks` replays a fixed 4096-record topic through Dekaf's `RunPartitionedAsync` twice: once with a raw record handler and once with the production Relayer processor. Both runs use the same key ordering, handler limit and periodic commit policy, deserialize the same source-generated JSON contract, resolve the same scoped handler in a fresh DI scope, and include the stop commit. `HealthEnabled` attaches a native monitor to both runs. Relayer composes the executable `FailurePipeline`, native dead-letter copy factory, tracing, telemetry and commit observer as the Kafka hosted service does. No tracing or metrics listener is attached (D25); `MemoryDiagnoser` reports total allocations, including application DI lifetime costs (D52). With the same broker environment variable set, run `--filter "*KafkaReceiveBenchmarks*"`. Results are local diagnostics, not a claim that the 5% receive budget has passed.
 
-`KafkaBatchReceiveBenchmarks` makes the same comparison for batch handlers through `RunPartitionedBatchesAsync`, with partition ordering and batches of up to 10 and 100 records. Results are per record. Run it with `--filter "*KafkaBatchReceiveBenchmarks*"`.
+`KafkaBatchReceiveBenchmarks` makes the same comparison for batch handlers through `RunPartitionedBatchesAsync`, with partition ordering and batches of up to 10 and 100 records. `CircuitEnabled` adds a closed circuit breaker to the Relayer run. Results are per record. Run it with `--filter "*KafkaBatchReceiveBenchmarks*"`.
 
 ## Typed tombstones
 

@@ -40,6 +40,13 @@ public class KafkaBatchReceiveBenchmarks
         get; set;
     }
 
+    /// <summary>Include the bookkeeping of a closed circuit in the Relayer path.</summary>
+    [Params(false, true)]
+    public bool CircuitEnabled
+    {
+        get; set;
+    }
+
     [GlobalSetup]
     public async Task Setup()
     {
@@ -115,6 +122,17 @@ public class KafkaBatchReceiveBenchmarks
             .BuildBatch(_provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<KafkaBenchmarkPayload, KafkaBatchBenchmarkHandler>(),
                 _provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0]);
         _receive = new ReceivePipeline<KafkaDelivery, KafkaMessageBinding>(pipeline, new(), BatchSize);
+
+        if (CircuitEnabled)
+        {
+            var telemetry = _provider.GetRequiredService<RelayerInstrumentation>().CreateEndpoint(new()
+            {
+                System = _adapter.Endpoint.System,
+                Destination = _adapter.Endpoint.Destination,
+                ConsumerGroup = _adapter.Endpoint.ConsumerGroup,
+            });
+            _adapter.ConfigureCircuit(new(), pipeline, telemetry, TimeProvider.System);
+        }
     }
 
     private async Task<IKafkaConsumer<byte[], byte[]>> BuildConsumer(string bootstrap, string suffix)

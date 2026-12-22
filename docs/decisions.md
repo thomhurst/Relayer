@@ -136,6 +136,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) | The NATS circuit lets native fetches end before it returns messages | Accepted |
 | [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
 | [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) | The Service Bus circuit tests recovery of a batch consumer with one call | Accepted |
+| [D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records) | The Kafka circuit holds a batch and retries its unfinished records | Accepted |
 
 ---
 
@@ -2401,7 +2402,7 @@ Refines [D8](#d8-systemtextjson-source-generation-by-default).
 - `TimeSpan.Zero` is now a valid batch wait and means "process what is ready". Kafka requires it and rejects any other wait at startup. The in-memory transport accepts it too, through the core receive executor, so a test can use the production declaration (#2246). The executor asks for the first delivery with `Timeout.InfiniteTimeSpan` and takes later ones only when they are ready. A native wait is requested in [Dekaf #5162](https://github.com/thomhurst/Dekaf/issues/5162); support positive waits by passing them through once it ships.
 - The batch size sets the native `MaxHandlerBatchSize`. Dekaf lowers the size when its buffer cannot hold a full batch for each handler, so Relayer's defaults size the buffer to fit and startup rejects supplied options that do not.
 - Dekaf marks a batch processed as a whole, so Relayer returns only after every record has a durable outcome. A failure that escapes the failure pipeline replays the whole batch.
-- Exactly-once processing is supported, because the batch attempt's sends and failure copies already use the consumer's send redirect. A circuit breaker is rejected, because the core circuit admits and holds single deliveries.
+- Exactly-once processing is supported, because the batch attempt's sends and failure copies already use the consumer's send redirect. A circuit breaker holds the batch and counts each message ([D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records)).
 
 **Consequences.** Key ordering stays the default, so a batch holds one key and topics with mostly unique keys get batches of one. Applications that want large batches choose the native partition ordering. A retried item runs after later items of its batch; handlers that need strict order also fail the later items with the same key.
 
@@ -2804,7 +2805,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
 
-**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka still rejects the combination, because it pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), NATS since [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages), Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) and Service Bus since [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call).
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), NATS since [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages), Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber), Service Bus since [D126](#d126-the-service-bus-circuit-tests-recovery-of-a-batch-consumer-with-one-call) and Kafka since [D127](#d127-the-kafka-circuit-holds-a-batch-and-retries-its-unfinished-records).
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
 
@@ -2891,3 +2892,20 @@ Extends the Service Bus consumer circuit to the batch handlers of [D119](#d119-s
 **Consequences.** Opening the circuit uses one attempt of each message that the consumer holds. The native stop does not take back a receive request that it has already sent, so a message can arrive at the stopped client and stay locked until its lock expires. A host stop has the same limit. Relayer does not change a native `PrefetchCount`, so prefetched messages can also lose their locks during a pause. Consumers without a circuit breaker make the same native calls and allocate nothing extra.
 
 **Alternatives rejected.** Holding the other messages during a test with full concurrency would keep them ready for a success, but a failed test would use an attempt of each one. Closing the processor and creating a new one for each start would take back open receive requests, but the native client already supports restarting and changing the concurrency.
+
+## D127. The Kafka circuit holds a batch and retries its unfinished records
+
+Extends the Kafka consumer circuit to the batch handlers of [D99](#d99-kafka-batch-handlers-take-the-batches-dekaf-has-ready) (#2331). The batch pipeline counts messages and decides after the whole batch, as for SQS (D121).
+
+**Context.** Kafka cannot return a record, so the circuit holds failed and rejected records in their lanes. Dekaf 1.36.1 marks a batch processed as a whole, when the callback returns. `PartitionBatchProcessorContext` has no `MarkProcessed`, unlike the context for single records ([Dekaf #5282](https://github.com/thomhurst/Dekaf/issues/5282)).
+
+**Decision.** Hold the native callback of a batch until each of its records is handled or dead-lettered.
+
+- **Outcomes are kept per record.** After each attempt, only the records without an outcome stay in the held batch. The handler does not get the others again, and the circuit does not count them again.
+- **The recovery test uses the unfinished part of one held batch.** The first batch that enters the half-open circuit is the test. It passes only if none of its records has a retryable failure. Records that succeed in a failed test are finished too.
+- **A stop releases the batch.** The wait observes the native `StopRequestedToken`, as for single records. A revoke, a seek or a host stop therefore does not wait for `StopTimeout`.
+- **Exactly-once processing** still rejects a circuit breaker, because a held batch would stall every transaction commit.
+
+**Consequences.** The next batch of a lane starts only after the held batch is finished, so ordering is the same as without a circuit. Releasing a held batch replays all of its records, including the finished ones, because Dekaf has marked none of them. Consumers without a circuit breaker make the same native calls and allocate nothing extra. With one, the bookkeeping is pooled per handler.
+
+**Alternative rejected.** Testing recovery with one record is right for transports that limit delivery attempts. Kafka has no such limit, so a failed test with several records brings none of them closer to the dead-letter topic. One record would also split the batch into more handler calls, and a record that always fails would keep the healthy records behind it from being tested.

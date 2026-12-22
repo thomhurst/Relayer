@@ -31,7 +31,9 @@ internal sealed class KafkaConsumer : IAsyncDisposable
     private KafkaTransactionalSends? _transactionalSends;
     private ConsumerCircuit? _circuit;
     private EndpointTelemetry? _circuitTelemetry;
-    // Completed and replaced on every circuit transition. A held record captures it before each attempt.
+    // Only for a batch handler with a circuit breaker.
+    private SlotPool<KafkaUnfinishedRecords>? _unfinished;
+    // Completed and replaced on every circuit transition. A held record or batch captures it before each attempt.
     private TaskCompletionSource _circuitChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Benchmarks run the composed native processor directly.
@@ -117,6 +119,12 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         pipeline.CircuitChanged = _ => CircuitChanged();
         // Kafka has no native delivery limit, so permanent failures dead-letter and count as successful outcomes.
         pipeline.CircuitCountsRetryFailuresOnly = true;
+
+        if (ReceiveBatch is not null)
+        {
+            _unfinished = new(_concurrency, _concurrency);
+        }
+
         telemetry.RecordCircuitState(0);
     }
 
@@ -284,7 +292,40 @@ internal sealed class KafkaConsumer : IAsyncDisposable
         IReadOnlyList<ConsumeResult<byte[], byte[]>> records, CancellationToken cancellationToken)
     {
         // A native batch never spans partitions.
-        return ReceiveBatch!(new(records, GetPartitionId(records[0].Partition)), cancellationToken);
+        var partitionId = GetPartitionId(records[0].Partition);
+        return _unfinished is null
+            ? ReceiveBatch!(new(records, partitionId), cancellationToken)
+            : ProcessBatchWithCircuitAsync(records, partitionId, context.StopRequestedToken, cancellationToken);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ProcessBatchWithCircuitAsync(IReadOnlyList<ConsumeResult<byte[], byte[]>> records, string partitionId,
+        CancellationToken stopRequested, CancellationToken cancellationToken)
+    {
+        var unfinished = _unfinished!.TryRent() ?? new(_options.MaxHandlerBatchSize);
+        unfinished.Reset(records.Count);
+
+        try
+        {
+            while (true)
+            {
+                var changed = Volatile.Read(ref _circuitChanged);
+                await ReceiveBatch!(new(records, partitionId, unfinished), cancellationToken).ConfigureAwait(false);
+
+                if (!unfinished.EndAttempt())
+                {
+                    return;
+                }
+
+                // Hold the batch as ProcessWithCircuitAsync holds a record. The next attempt gets only its unfinished records.
+                await changed.Task.WaitAsync(stopRequested).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _unfinished.TryReturn(unfinished);
+        }
     }
 
     [RuntimeAsyncMethodGeneration(false)]
@@ -385,18 +426,27 @@ internal sealed class KafkaConsumer : IAsyncDisposable
 }
 
 // Borrows Dekaf's batch, so no record is copied before the pipeline binds it.
-internal readonly struct KafkaBatch(IReadOnlyList<ConsumeResult<byte[], byte[]>> records, string partitionId) : IIncomingBatch<KafkaDelivery>
+// With a circuit breaker, it exposes only the records without a durable outcome.
+internal readonly struct KafkaBatch(IReadOnlyList<ConsumeResult<byte[], byte[]>> records, string partitionId,
+    KafkaUnfinishedRecords? unfinished = null) : IIncomingBatch<KafkaDelivery>
 {
-    public int Count => records.Count;
+    public int Count => unfinished?.Count ?? records.Count;
 
     public KafkaDelivery Get(int index)
     {
-        return new(records[index], partitionId);
+        return new(records[unfinished?.GetPosition(index) ?? index], partitionId);
     }
 
     public void Settle(int index, in Disposition disposition)
     {
-        KafkaConsumer.EnsureComplete(in disposition);
+        if (unfinished is null)
+        {
+            KafkaConsumer.EnsureComplete(in disposition);
+        }
+        else
+        {
+            unfinished.Settle(index, in disposition);
+        }
     }
 }
 
