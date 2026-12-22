@@ -34,6 +34,7 @@ public sealed class SqlServerOutboxStore : IOutboxStore
     private readonly string _fail;
     private readonly string _failOutcome;
     private readonly string _retry;
+    private readonly string _discard;
     private readonly string _count;
     private readonly string _boundedCount;
     private readonly string _batchComplete;
@@ -77,6 +78,7 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         // Reports whether an unordered row moved to dead storage instead of whether the claim was current.
         _failOutcome = DatabaseClock + _fail.Replace("SELECT CAST(@changed AS bit);", "SELECT CAST(@removed AS bit);", StringComparison.Ordinal);
         _retry = DatabaseClock + SqlServerDispatchSql.Retry(table, fenced, "@now");
+        _discard = DatabaseClock + SqlServerDispatchSql.Discard(table, fenced);
         _count = $"SELECT COUNT_BIG(*) FROM {table} WHERE {Pending}";
         _boundedCount = $"SELECT COUNT_BIG(*) FROM (SELECT TOP (@countLimit) 1 AS value FROM {table} WHERE {Pending}) AS pending";
     }
@@ -296,6 +298,13 @@ public sealed class SqlServerOutboxStore : IOutboxStore
         Validate(claim);
         ArgumentNullException.ThrowIfNull(error);
         return MutateAsync(_retry, claim, null, null, error, cancellationToken);
+    }
+
+    /// <summary>Deletes a claimed row whose failed send was discarded, without recording it as sent.</summary>
+    internal ValueTask<bool> DiscardAsync(OutboxClaim claim, CancellationToken cancellationToken)
+    {
+        Validate(claim);
+        return MutateAsync(_discard, claim, null, null, null, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]

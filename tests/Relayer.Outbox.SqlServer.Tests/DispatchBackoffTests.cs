@@ -11,17 +11,16 @@ namespace Relayer.Outbox.SqlServer.Tests;
 public sealed class DispatchBackoffTests(SqlServerFixture database)
 {
     [Test]
-    [Arguments("direct")]
-    [Arguments("maintenance")]
-    [Arguments("ordered")]
-    public async Task Native_outage_beyond_poison_budget_retains_deadlines_and_recovers_after_worker_replacement(string mode)
+    [MatrixDataSource]
+    public async Task Native_outage_beyond_poison_budget_retains_deadlines_and_recovers_after_worker_replacement(
+        [Matrix("direct", "maintenance", "ordered")] string mode, [Matrix(true, false)] bool configured)
     {
         var data = new StoreData(database, new()
         {
             TablePrefix = TestContext.Current!.Isolation.GetIsolatedName("backoff") + "_",
             Lanes = 1,
             MaxDispatchAttempts = 2,
-            RetrySendFailure = static error => error is IOException
+            RetrySendFailure = configured ? static error => error is IOException : null
         });
         await data.Create();
         var id = Guid.CreateVersion7();
@@ -85,14 +84,14 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
     [Arguments("direct", true)]
     [Arguments("maintenance", true)]
     [Arguments("ordered", true)]
-    public async Task Unclassified_native_rejection_exhausts_poison_budget(string mode, bool throwingClassifier)
+    public async Task Send_failure_that_RetrySendFailure_does_not_retry_exhausts_poison_budget(string mode, bool throwing)
     {
         var data = new StoreData(database, new()
         {
             TablePrefix = TestContext.Current!.Isolation.GetIsolatedName("rejected") + "_",
             Lanes = 1,
             MaxDispatchAttempts = 2,
-            RetrySendFailure = throwingClassifier ? static _ => throw new InvalidOperationException("classifier failed") : null
+            RetrySendFailure = throwing ? static _ => throw new InvalidOperationException("predicate failed") : static _ => false
         });
         await data.Create();
         await data.Insert(Guid.CreateVersion7(), DateTimeOffset.UtcNow.AddDays(-1), mode == "ordered" ? 0 : null, orderedHeaders: true);
@@ -121,7 +120,8 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
         var data = new StoreData(database, new()
         {
             TablePrefix = TestContext.Current!.Isolation.GetIsolatedName("poison") + "_",
-            MaxDispatchAttempts = 1
+            MaxDispatchAttempts = 1,
+            RetrySendFailure = static _ => false
         });
         await data.Create();
         await data.Insert(Guid.CreateVersion7(), DateTimeOffset.UtcNow.AddDays(-1));
@@ -147,7 +147,8 @@ public sealed class DispatchBackoffTests(SqlServerFixture database)
                 {
                     TablePrefix = data.Options.TablePrefix,
                     RecoveryDelay = TimeSpan.Zero,
-                    MaxDispatchAttempts = 1
+                    MaxDispatchAttempts = 1,
+                    RetrySendFailure = data.Options.RetrySendFailure
                 },
                 [transport], NullLogger<SqlServerMaintenanceWorker>.Instance, instrumentation: instrumentation);
 

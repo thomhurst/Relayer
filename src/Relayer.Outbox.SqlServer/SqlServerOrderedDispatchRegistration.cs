@@ -47,7 +47,8 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             new(connectionString, provider.GetRequiredService<IOptionsMonitor<SqlServerOrderedDispatchOptions>>().Get(name),
                 provider.GetServices<ITransport>(), provider.GetRequiredService<ILogger<SqlServerOrderedDispatcher>>(),
                 instrumentation: provider.GetService<RelayerInstrumentation>(),
-                hostLifetime: provider.GetService<IHostApplicationLifetime>()));
+                hostLifetime: provider.GetService<IHostApplicationLifetime>(),
+                scopes: provider.GetRequiredService<IServiceScopeFactory>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqlServerOrderedDispatcher>(name));
         services.AddSingleton<OutboxSchedulingWorker<SqlConnection>>(provider =>
         {

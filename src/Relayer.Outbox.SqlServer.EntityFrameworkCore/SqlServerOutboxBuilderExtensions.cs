@@ -16,7 +16,8 @@ public static class SqlServerOutboxBuilderExtensions
     /// Deploy the outbox schema before starting the host. For independent worker deployment, use the individual registrations instead.
     /// The worker options tune direct dispatch, ordered dispatch and maintenance. Schema, table prefix, lanes, the ordered
     /// lease duration and the attempt limit come from <paramref name="options"/>; leave them unset on the worker options.
-    /// Set RetrySendFailure to the same delegate on the ordered dispatch and maintenance options; direct dispatch uses it too.
+    /// Failed sends follow the registered IFailureClassifier. To override it, set RetrySendFailure to the same delegate on the
+    /// ordered dispatch and maintenance options; direct dispatch uses it too.
     /// RetainSentMessages must also match on those options, and it then applies to direct dispatch.
     /// </remarks>
     [RequiresUnreferencedCode("SqlClient runtime trimming is unsupported; see https://github.com/dotnet/SqlClient/issues/1947.")]

@@ -45,7 +45,7 @@ public static partial class SqlServerOutboxServiceCollectionExtensions
             provider.GetRequiredService<IOptionsMonitor<SqlServerMaintenanceOptions>>().Get(name), provider.GetServices<ITransport>(),
             provider.GetRequiredService<ILogger<SqlServerMaintenanceWorker>>(), provider.GetRequiredService<ILogger<SqlServerDirectDispatcher>>(),
             provider.GetService<RelayerInstrumentation>(), storeName: name,
-            hostLifetime: provider.GetService<IHostApplicationLifetime>()));
+            hostLifetime: provider.GetService<IHostApplicationLifetime>(), scopes: provider.GetRequiredService<IServiceScopeFactory>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredKeyedService<SqlServerMaintenanceWorker>(name));
         services.AddSingleton<OutboxSchedulingWorker<SqlConnection>>(provider =>
         {

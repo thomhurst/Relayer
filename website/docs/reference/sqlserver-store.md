@@ -329,7 +329,7 @@ No activity or scoped service travels with the queued buffers. Native endpoint c
 tokens. SQL Server UTC determines when a stored schedule is due and whether a claim is still live.
 Completion deletes only rows still owned by the live token. An expired claim leaves the row available
 for later recovery, even if the broker accepted the message. Delivery remains at least once.
-Explicitly retryable native send failures record the error, increment a diagnostic attempt count
+Failed sends follow the [failure classifier](#failed-sends). By default they record the error, increment a diagnostic attempt count
 (saturating at 30), and release live claims with a durable `deliver_at` deadline based on SQL Server UTC.
 Retry delays start at one second, double after each failed send and stop growing at five minutes.
 Native clients still own retries within each send. See batch failure isolation below. A completion
@@ -416,25 +416,59 @@ actionable `last_error`, and logged as an error with the message ID and that rea
 Recovery can quarantine these rows and dispatch other eligible rows in the
 same pass when the outbox table has `AFTER UPDATE` or `AFTER DELETE` audit triggers that do not return
 result sets. Recovery records missing transports and invalid endpoint capabilities as failed
-attempts without stalling unrelated groups. Preparation and unclassified native send failures use
+attempts without stalling unrelated groups. These preparation failures use
 `MaxDispatchAttempts` (default 10). Unordered rows that exhaust this budget leave the outbox.
 
-Set `RetrySendFailure` on `SqlServerOutboxOptions`, `SqlServerMaintenanceOptions` and
-`SqlServerOrderedDispatchOptions` to the same predicate to identify known retryable native failures.
-For example, with Azure Service Bus use:
+### Failed sends
+
+When a send fails after the native client's own retries, direct dispatch, recovery and ordered dispatch ask the
+registered `IFailureClassifier` what to do:
+
+| Action | Unordered message | Ordered message |
+| --- | --- | --- |
+| `Retry` | Stays pending and is sent again after a stored delay | The same, and its lane waits |
+| `DeadLetter` | Moves to `outbox_dead` | Is parked and copied to `outbox_dead`. Later messages with its key wait until you [redrive or purge it](#inspect-redrive-and-purge-dead-rows) |
+| `Discard` | Is deleted without a dead copy or a `sent` record | The same, and the next message is sent |
+
+The delay starts at one second and doubles up to five minutes. Retried sends never use up `MaxDispatchAttempts`, also after a
+worker is replaced.
+
+Register rules that tell permanent broker rejections from outages. For example, with Azure Service Bus:
 
 ```csharp
-RetrySendFailure = static error =>
-    error is Azure.Messaging.ServiceBus.ServiceBusException { IsTransient: true }
+using Microsoft.Extensions.DependencyInjection;
+using Relayer;
+
+services.AddSingleton<IFailureClassifier>(new FailureClassifierBuilder()
+    .On<Azure.Messaging.ServiceBus.ServiceBusException>(FailureAction.DeadLetter,
+        static (error, _) => !error.IsTransient)
+    .Build());
 ```
 
-If the predicate throws, Relayer logs the classification error and records the original send failure
-against the poison budget.
+Failures that match no rule, and all failures without a registered classifier, use `DefaultFailureClassifier`: contract
+failures are dead-lettered and everything else is retried until it succeeds. A broker outage therefore recovers by
+itself, but a permanent rejection without a rule is retried forever and, for an ordered message, blocks its lane.
 
-Only true opts into indefinite durable retries, with one-second exponential delays capped at five
-minutes. Classified sends remain eligible beyond `MaxDispatchAttempts`, including after worker
-replacement. Null (the default) or false preserves bounded poison handling for permanently rejected
-or unclassified sends. Use native exception information; do not classify permanent rejections as retryable.
+:::note Changed default
+Earlier versions ignored the classifier and counted every failed send against `MaxDispatchAttempts` unless
+`RetrySendFailure` was set. To keep that limit, set `RetrySendFailure = static _ => false`.
+:::
+
+The same registration also classifies handler failures of consumers that have no classifier of their own, so check that its
+rules suit failed sends too.
+
+The classifier is resolved in a new DI scope for each failure. It receives the message ID, stable type, headers and
+attempt, and the scope's `TenantContext` has the message's tenant. If the classifier throws, cannot be created or returns
+an undefined action, the worker logs an error and `DefaultFailureClassifier` decides on the original send failure. If the
+claim expires before the decision is stored, the message stays pending and can be sent again.
+
+The ordered and recovery workers call the classifier inside their database transaction. Keep it fast, and do not query the
+outbox tables from it: the transaction holds locks on them.
+
+`RetrySendFailure` on `SqlServerOutboxOptions`, `SqlServerMaintenanceOptions` and `SqlServerOrderedDispatchOptions` replaces
+the classifier for that worker. If it returns true, the send is retried as above. If it returns false or throws, the failure
+counts towards `MaxDispatchAttempts`, and the message is then dead-lettered or parked. Set the same predicate on every worker.
+
 After a batch fails, direct and recovery dispatch try each unconfirmed row once with native
 `SendAsync` under its original live claim. Confirmed native successes (including SQS/SNS response
 entries) complete without another send. Only a failed single send is classified against that row;
@@ -445,6 +479,8 @@ Explicit low-level `RecordFailureAsync` calls retain the poison transition. Comp
 success do not consume send attempts.
 Grant the store's database principal `INSERT` and `UPDATE` permissions on the dead table for
 terminal failure recording.
+
+### Retention cleanup
 
 Dead rows expire from their failure time and inbox records from their processing time.
 Pending and parked outbox rows never expire; dead payloads referenced by parked rows are protected.
@@ -587,10 +623,9 @@ otherwise they expire. A disconnected or cancellation-insensitive native send ma
 remains at least once. Up to `BatchSize` accepted sends can replay after a rollback.
 
 Lanes read by database `seq`, including scheduled and claimed heads. Future or live-claimed heads block
-the lane; the worker never skips them. Explicitly retryable native send failures persist the same one-second-to-five-minute
-backoff as unordered dispatch. The head holds the lane until its deadline, then retries automatically;
-classified broker outages never park its key. Exhausting `MaxDispatchAttempts` on preparation or
-unclassified send failures parks the
+the lane; the worker never skips them. Failed sends follow the same [failure classifier](#failed-sends) as unordered dispatch.
+A retried head holds the lane until its deadline, then retries automatically, so a broker outage never parks its key.
+`DeadLetter`, or exhausting `MaxDispatchAttempts` on preparation failures, parks the
 original row, preserving its sequence and error. Later rows with exactly the same key remain behind that barrier, while other keys
 in the lane can proceed. After committing a park, the worker scans again immediately for other ready keys.
 The same transaction copies the row to `outbox_dead`, where you can
@@ -666,8 +701,8 @@ broker accepted the message and the worker completed the row, not that a consume
 table is missing, the lookup fails and says how to create it. When an application reuses a message ID, a current outbox or
 dead row comes first, then the latest send.
 
-`not present` means that the message was never committed, or that it was sent and has no record: history is disabled, was
-not requested in this lookup, or has expired. Receipts are returned even when the outbox row is gone, until
+`not present` means that the message was never committed, that the [failure classifier](#failed-sends) discarded it, or that
+it was sent and has no record: history is disabled, was not requested in this lookup, or has expired. Receipts are returned even when the outbox row is gone, until
 [inbox retention](#recovery-poison-rows-and-retention) deletes them. Each lookup scans the inbox, because its key starts
 with the consumer name.
 
@@ -690,7 +725,7 @@ access before you expose them.
 
 ## Inspect, redrive and purge dead rows
 
-A row that exhausts `MaxDispatchAttempts` is copied to `outbox_dead` with its error, attempt count and
+A row that the [failure classifier](#failed-sends) dead-letters, or that exhausts `MaxDispatchAttempts`, is copied to `outbox_dead` with its error, attempt count and
 failure time. An unordered row leaves the outbox. An ordered row stays there as `parked`, at its original
 sequence, and later rows with the same key wait behind it. The copy and the change to the outbox row commit together.
 

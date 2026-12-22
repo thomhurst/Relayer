@@ -2061,16 +2061,24 @@ broker outage require manual recovery of otherwise healthy messages.
 **Decision.** Reuse the existing fenced mutation and `deliver_at` column for one-second exponential
 backoff capped at five minutes after an explicitly retryable native send fails. Retryable sends never enter the poison-budget
 transition; their diagnostic attempt count saturates at 30. Preparation failures and explicit low-level
-`RecordFailureAsync` calls retain poison handling. Each dispatcher exposes an optional `RetrySendFailure`
-predicate over the native exception. Null (the default) or false keeps bounded `MaxDispatchAttempts`
-poison handling; only true opts into indefinite durable recovery. Applications reuse native exception
-classification (for example Service Bus `ServiceBusException.IsTransient`) and configure the same policy
-across direct, maintenance and ordered workers. No broker exception types are guessed. The consume-only
-classifier requires a consume context and is not reused for outbox sends. Native
+`RecordFailureAsync` calls retain poison handling.
+
+Ask the registered `IFailureClassifier` about each failed send, through the `OutboxDispatchFailures` code that PostgreSQL
+(D73) and MySQL (D70) use (#2409). `DeadLetter` runs the existing poison transition with a limit of one. `Discard` deletes
+the fenced row and writes no sent history, because a `sent` record says that the broker accepted the message. Without a
+registered classifier, or when it fails, `DefaultFailureClassifier` decides, so an outage is retried until it ends.
+Originally the classifier was not used, because it needs a consume context, and unclassified sends used the poison
+budget; D73 has since built that context for a failed send.
+
+Each dispatcher keeps its optional `RetrySendFailure` predicate over the native exception, so existing configurations do
+not change. When it is set, it replaces the classifier: true retries durably, and false or an exception uses the poison
+budget. Configure the same policy across direct, maintenance and ordered workers. No broker exception types are guessed. Native
 clients retain their in-operation retries; no extra in-process send loop or broker scheduler is added.
 
-**Consequences.** Explicitly classified retryable sends recover automatically after the durable deadline, including after
-worker replacement. Ordered heads retain their existing due-time lane barrier. The schema and low-level
+**Consequences.** Broker outages recover automatically after the durable deadline, including after
+worker replacement. A permanent rejection without a classifier rule is now retried until an operator repairs it, instead of
+being dead-lettered after `MaxDispatchAttempts`. The classifier runs while the ordered lane or recovery transaction is
+held, so a slow one delays other messages. Ordered heads retain their existing due-time lane barrier. The schema and low-level
 store contract remain unchanged; callers using `RecordFailureAsync` directly still own permanent-failure
 classification. See [SQL Server recovery](https://relayer.tomlonghurst.dev/docs/reference/sqlserver-store#recovery-poison-rows-and-retention).
 
@@ -2200,7 +2208,7 @@ is the source of truth for available combinations.
 
 ## D78. Isolate failed outbox batches using native single sends and confirmed receipts
 
-**Status:** Accepted. Qualifies D70, D71 and D73's batch-failure handling; durable retry and poison policies remain unchanged. MySQL later gained per-row classification (D70).
+**Status:** Accepted. Qualifies D70, D71 and D73's batch-failure handling; durable retry and poison policies remain unchanged. MySQL and SQL Server later gained per-row classification (D70, D71).
 
 **Context.** #647 remains possible when a failed batch outcome is assigned to every row. Even D73's
 stop after the first single-send `Retry` can indefinitely hold healthy neighbours behind an unclassified

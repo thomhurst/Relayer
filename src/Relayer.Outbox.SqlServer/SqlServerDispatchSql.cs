@@ -10,6 +10,12 @@ internal static class SqlServerDispatchSql
         return $"DELETE FROM {SqlServerOutboxSchema.Table(options)}{output} WHERE {fenced}";
     }
 
+    // The broker did not accept a discarded message, so sent history must not record it.
+    internal static string Discard(string table, string fenced)
+    {
+        return $"DELETE FROM {table} WHERE {fenced}; SELECT CAST(@@ROWCOUNT AS bit)";
+    }
+
     // Native clients own retries within a send. Persist the next eligible time after they fail,
     // using the existing claim fence and due-time barrier rather than an in-process retry loop.
     // Guard POWER itself: SQL may evaluate it before selecting the outer CASE branch.

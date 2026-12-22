@@ -337,8 +337,9 @@ send exactly as shown in [Save without an explicit transaction](#save-without-an
 Pass `EntityFrameworkCoreOutboxOptions` to set the store name, schema, table prefix, lanes, ordered lease duration
 and attempt limit. Without a `Schema`, the tables are in `dbo`. `SqlServerDirectDispatchOptions`,
 `SqlServerOrderedDispatchOptions` and `SqlServerMaintenanceOptions` tune the workers; leave their store settings
-unset. To classify retryable send failures, set `RetrySendFailure` to the same delegate on the ordered dispatch and
-maintenance options. Direct dispatch then uses it too. `RetainSentMessages` works the same way; see
+unset. Failed sends follow the registered `IFailureClassifier`; without one, they are retried until the broker accepts them.
+See [failed sends](sqlserver-store.md#failed-sends). If you override it with `RetrySendFailure`, set the same delegate on the
+ordered dispatch and maintenance options. Direct dispatch then uses it too. `RetainSentMessages` works the same way; see
 [sent-message history](sqlserver-store.md#sent-message-history). Call `UseSqlServerOutbox` once per context to share one store between several contexts.
 
 For separate writer and worker deployments, use the individual registrations. Enlistment alone stores messages

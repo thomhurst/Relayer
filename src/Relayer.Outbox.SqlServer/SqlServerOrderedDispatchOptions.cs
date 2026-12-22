@@ -33,15 +33,15 @@ public sealed class SqlServerOrderedDispatchOptions
         get; init;
     } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Unclassified send or preparation failures before the original row is parked. Explicitly retryable sends retry durably. Must match other dispatchers for this store.</summary>
+    /// <summary>Preparation failures before the original row is parked. Failed sends follow the registered IFailureClassifier and do not use this limit, unless RetrySendFailure is set. Must match other dispatchers for this store.</summary>
     public int MaxDispatchAttempts
     {
         get; init;
     } = 10;
 
-    /// <summary>Returns true for send failures that should retry indefinitely with durable backoff.
-    /// Null preserves bounded poison handling for all send failures. Use native exception classification
-    /// and configure the same policy on every dispatcher for this store.</summary>
+    /// <summary>Optional override of the registered IFailureClassifier for failed sends. Null, the default, uses the classifier.
+    /// When set, true retries the send with durable backoff and false counts it against MaxDispatchAttempts.
+    /// Configure the same policy on every dispatcher for this store.</summary>
     public Func<Exception, bool>? RetrySendFailure
     {
         get; init;
