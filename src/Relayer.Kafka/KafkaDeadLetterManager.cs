@@ -2,6 +2,8 @@ using System.Globalization;
 using Dekaf;
 using Dekaf.Admin;
 using Dekaf.Consumer;
+using Dekaf.Errors;
+using Dekaf.Protocol;
 using Dekaf.Protocol.Messages;
 using Dekaf.Serialization;
 using Relayer.Transports;
@@ -109,9 +111,7 @@ internal sealed class KafkaDeadLetterManager : IDeadLetterManager
         int maxMessages = 20, CancellationToken cancellationToken = default)
     {
         var destination = Validate(source, maxMessages);
-        var ownership = new KafkaOwnership();
-        var native = ReaderBuilder().WithGroupId("relayer.deadletters." + _name.Length.ToString(CultureInfo.InvariantCulture) + "." + _name + "." + source)
-            .AddRebalanceListener(ownership);
+        var native = ReaderBuilder().WithGroupId("relayer.deadletters." + _name.Length.ToString(CultureInfo.InvariantCulture) + "." + _name + "." + source);
         await using var reader = native.Build();
         reader.Subscribe(source);
         var producerBuilder = new ProducerBuilder<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?>()
@@ -150,7 +150,6 @@ internal sealed class KafkaDeadLetterManager : IDeadLetterManager
                 continue;
             }
 
-            var version = ownership.Version;
             var snapshot = Snapshot(value);
 
             if (filter is not null && !filter(snapshot))
@@ -185,12 +184,17 @@ internal sealed class KafkaDeadLetterManager : IDeadLetterManager
                 PreserveTraceHeaders = true,
             }, cancellationToken).ConfigureAwait(false);
 
-            if (version != ownership.Version || !reader.Assignment.Contains(partition))
+            try
             {
-                throw new InvalidOperationException("Kafka dead-letter assignment changed after redrive. The acknowledged copy may be delivered again; retry the operation.");
+                await reader.CommitAsync([new(source, value.Partition, checked(value.Offset + 1))], cancellationToken).ConfigureAwait(false);
+            }
+            catch (GroupException exception) when (exception.ErrorCode is ErrorCode.FencedMemberEpoch or ErrorCode.UnknownMemberId)
+            {
+                // Dekaf runs rebalance callbacks only inside a read, so a listener cannot see a change since this record's
+                // read. The native commit does: it is rejected once the group has given the partition away.
+                throw new InvalidOperationException("Kafka dead-letter assignment changed after redrive. The acknowledged copy may be delivered again; retry the operation.", exception);
             }
 
-            await reader.CommitAsync([new(source, value.Partition, checked(value.Offset + 1))], cancellationToken).ConfigureAwait(false);
             changed++;
         }
 
@@ -315,31 +319,5 @@ internal sealed class KafkaDeadLetterManager : IDeadLetterManager
         var snapshot = new DeadLetterMessage { Body = value ?? [], MessageId = record.Topic + ":" + record.Partition.ToString(CultureInfo.InvariantCulture) + ":" + record.Offset.ToString(CultureInfo.InvariantCulture) };
         snapshot.Features.Set(new KafkaDeadLetterFeature(owned));
         return snapshot;
-    }
-}
-
-// Detects assignment changes around a redrive copy so the original is not committed by a former owner.
-internal sealed class KafkaOwnership : IRebalanceListener
-{
-    private int _version;
-
-    internal int Version => Volatile.Read(ref _version);
-
-    public ValueTask OnPartitionsAssignedAsync(IEnumerable<TopicPartition> partitions, CancellationToken cancellationToken)
-    {
-        Interlocked.Increment(ref _version);
-        return default;
-    }
-
-    public ValueTask OnPartitionsRevokedAsync(IEnumerable<TopicPartition> partitions, CancellationToken cancellationToken)
-    {
-        Interlocked.Increment(ref _version);
-        return default;
-    }
-
-    public ValueTask OnPartitionsLostAsync(IEnumerable<TopicPartition> partitions, CancellationToken cancellationToken)
-    {
-        Interlocked.Increment(ref _version);
-        return default;
     }
 }
