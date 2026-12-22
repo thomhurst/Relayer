@@ -76,6 +76,7 @@ public class PostgreSqlBatchInboxBenchmarks
     }
 
     [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> NativeInsert()
     {
@@ -107,6 +108,7 @@ public class PostgreSqlBatchInboxBenchmarks
     }
 
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask RelayerBatchInbox()
     {

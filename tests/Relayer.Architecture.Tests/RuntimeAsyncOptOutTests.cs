@@ -19,7 +19,7 @@ public class RuntimeAsyncOptOutTests
         var missing = new List<string>();
         var pooled = 0;
 
-        foreach (var directory in new[] { "src" })
+        foreach (var directory in new[] { "src", "benchmarks", "tests" })
         {
             foreach (var file in Directory.EnumerateFiles(Path.Combine(root!.FullName, directory), "*.cs", SearchOption.AllDirectories))
             {
@@ -34,7 +34,7 @@ public class RuntimeAsyncOptOutTests
 
                 for (var i = 0; i < lines.Length; i++)
                 {
-                    if (!lines[i].Contains("[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder"))
+                    if (!lines[i].TrimStart().StartsWith("[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder", StringComparison.Ordinal))
                     {
                         continue;
                     }

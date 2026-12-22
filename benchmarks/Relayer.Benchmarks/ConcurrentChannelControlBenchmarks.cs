@@ -45,6 +45,7 @@ public class ConcurrentChannelControlBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = ConcurrentMessages)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ConcurrentChannelControl()
     {

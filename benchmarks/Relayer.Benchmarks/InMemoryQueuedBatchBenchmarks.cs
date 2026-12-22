@@ -93,6 +93,7 @@ public class InMemoryQueuedBatchBenchmarks
     }
 
     // Attribution control for the original fixture's extra pooled async continuation.
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Disposition> ReceiveWithPooledCallback(InMemoryDelivery delivery, CancellationToken cancellationToken)
     {
@@ -111,6 +112,7 @@ public class InMemoryQueuedBatchBenchmarks
         return RoundTrip();
     }
 
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> RoundTrip()
     {
@@ -126,6 +128,7 @@ public class InMemoryQueuedBatchBenchmarks
 
     // Same gated 64-item channel drain, without native admission, copying, pooling or settlement.
     [Benchmark(Description = "Channel control (64 items/batch)")]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ChannelBatchControl()
     {

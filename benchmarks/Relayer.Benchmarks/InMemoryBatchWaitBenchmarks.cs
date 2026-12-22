@@ -53,6 +53,7 @@ public class InMemoryBatchWaitBenchmarks
     }
 
     [Benchmark(Description = "Partial batch wait (2 messages/batch)")]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> PartialBatchRoundTrip()
     {

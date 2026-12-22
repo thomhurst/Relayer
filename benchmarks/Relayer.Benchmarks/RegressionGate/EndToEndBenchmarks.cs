@@ -78,6 +78,7 @@ public class EndToEndBenchmarks
     }
 
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> SynchronousRoundTrip()
     {
@@ -86,6 +87,7 @@ public class EndToEndBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = ConcurrentMessages)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ConcurrentRoundTrip()
     {
@@ -177,6 +179,7 @@ public sealed class EndToEndHandler(EndToEndSignals signals) : IHandler<EndToEnd
 
 public sealed class ConcurrentHandler(EndToEndSignals signals) : IHandler<ConcurrentOrder>
 {
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask HandleAsync(ConcurrentOrder message, MessageContext context, CancellationToken cancellationToken)
     {

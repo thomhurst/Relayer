@@ -59,6 +59,7 @@ public class MySqlInboxBenchmarks
     }
 
     [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask NativeInsert()
     {
@@ -79,6 +80,7 @@ public class MySqlInboxBenchmarks
     }
 
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask RelayerInbox()
     {

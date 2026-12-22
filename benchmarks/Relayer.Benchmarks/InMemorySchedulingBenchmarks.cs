@@ -70,6 +70,7 @@ public class InMemorySchedulingBenchmarks
     // Force the future-deadline path on every invocation, without a wall-clock delivery delay.
     // The same manual timer/acknowledgement work runs against both baseline and changed builds.
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> FutureDeadlineRoundTrip()
     {
@@ -88,6 +89,7 @@ public class InMemorySchedulingBenchmarks
 
     // One invocation is one ordered batch, including heap comparisons for equal due times.
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> EqualDueBatchRoundTrip()
     {
@@ -110,6 +112,7 @@ public class InMemorySchedulingBenchmarks
         return total;
     }
 
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> RoundTrip(bool scheduled)
     {

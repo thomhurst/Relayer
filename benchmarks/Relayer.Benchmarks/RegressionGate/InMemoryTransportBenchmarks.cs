@@ -90,6 +90,7 @@ public class InMemoryTransportBenchmarks
 
     // Isolates native adapter ownership, channels and settlement without serializer allocations.
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> NativeOpaqueRoundTrip()
     {
@@ -109,6 +110,7 @@ public class InMemoryTransportBenchmarks
         return RoundTrip(_composed);
     }
 
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> RoundTrip(InMemoryTransport transport)
     {
