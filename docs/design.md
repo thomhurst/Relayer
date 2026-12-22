@@ -497,8 +497,8 @@ A consumer declares its database boundary explicitly: an EF Core context (Postgr
 ADO.NET transaction (PostgreSQL, SQL Server, MySQL). The boundary owns the transaction around the whole
 handler attempt and inserts the inbox key before dispatch. The database's unique constraint
 coordinates overlapping instances, and a waiting delivery runs if the first one rolls back.
-Native settlement follows the commit. The ADO.NET boundaries can also own the transaction around a batch handler call and record the
-whole batch in one round trip (D122, D130, D131).
+Native settlement follows the commit. The ADO.NET boundaries, and the EF Core boundary on PostgreSQL, can also own the
+transaction around a batch handler call and record the whole batch in one round trip (D122, D130, D131, D132).
 
 D36, D51, D58, D59, D103, D104, D106 and D109 record isolation levels, conflict replay and provider specifics. See
 [the EF Core inbox](https://relayer.tomlonghurst.dev/docs/reference/ef-core-inbox) and the ADO.NET boundaries for

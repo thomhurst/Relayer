@@ -3,7 +3,7 @@ title: EF Core consumer inbox
 description: "Deduplicate deliveries and commit handler changes and outgoing messages in one PostgreSQL, SQL Server or MySQL transaction."
 ---
 
-`Relayer.Outbox.PostgreSql.EntityFrameworkCore` supplies a database boundary for single-message consumers using
+`Relayer.Outbox.PostgreSql.EntityFrameworkCore` supplies a database boundary for consumers using
 the Npgsql EF Core provider. Each handling attempt owns one transaction. An inbox insert claims
 `(consumer, message_id)` before the handler runs. The insert, saved business changes and any outgoing
 outbox rows commit together after the handler and all inner middleware finish. Native settlement
@@ -11,7 +11,7 @@ still runs through the consume pipeline after commit and asynchronous scope disp
 
 `Relayer.Outbox.SqlServer.EntityFrameworkCore` supplies the same boundary for the SQL Server provider, and
 `Relayer.Outbox.MySql.EntityFrameworkCore` supplies it for providers that use MySqlConnector. The examples on this page
-use PostgreSQL. See [SQL Server](#sql-server) and [MySQL](#mysql) for the registrations and the differences.
+use PostgreSQL. [Batch handlers](#batch-handlers) need PostgreSQL. See [SQL Server](#sql-server) and [MySQL](#mysql) for the registrations and the differences.
 
 Create the [PostgreSQL schema](postgres-schema.md) first. Register an ordinary scoped DbContext and
 the [EF Core outbox](ef-core-outbox.md), using the same scoped provider as the handler's `ISender`.
@@ -70,6 +70,54 @@ An optional `EntityFrameworkCoreOutboxOptions` argument selects the schema and p
 inbox-only context. With an outbox, configure those options on `AddRelayerOutbox` instead; its
 scoped configuration is authoritative, including configuration reloads for newly created scopes.
 
+## Batch handlers
+
+On PostgreSQL, the same boundary works on a consumer with a [batch handler](../guides/handlers.md#batch-handlers). One
+transaction then surrounds each handler call:
+
+```csharp
+kafka.Consume("orders", consumer =>
+{
+    consumer.Options.Group = "billing";
+    consumer.Batch(100, TimeSpan.Zero);
+    consumer.EntityFrameworkCore<OrdersDbContext>("orders.billing");
+    consumer.Handler<CreateInvoices>();
+});
+
+public sealed class CreateInvoices(OrdersDbContext database, ISender sender) : IBatchHandler<OrderPlaced>
+{
+    public async ValueTask<BatchResult> HandleAsync(Batch<OrderPlaced> batch, CancellationToken cancellationToken)
+    {
+        foreach (var item in batch)
+        {
+            database.Invoices.Add(new Invoice(item.Message.OrderId));
+            await sender.SendAsync(new InvoiceCreated(item.Message.OrderId), cancellationToken: cancellationToken);
+        }
+
+        await database.SaveChangesAsync(cancellationToken);
+        return BatchResult.Success;
+    }
+}
+```
+
+The saved changes, the inbox records and the outgoing messages of the batch commit together. Duplicates, failed items,
+unreadable messages, overlapping batches and the circuit breaker follow the same rules as
+[batches with ADO.NET and Dapper](postgres-outbox.md#batch-handlers). In short, the handler gets only the messages that
+were not handled before, and one failed message rolls back the whole batch.
+
+These rules are specific to EF Core:
+
+- **Retries.** The [failure policy](../guides/failure-handling.md) runs a failed batch again in a new scope, with a new
+  `DbContext` and transaction. The next attempt does not see tracked entities of the failed one. If a
+  commit succeeds but its response is lost, the next attempt finds the inbox records and skips the handler. Direct sends
+  of the first attempt are then lost, so send through the outbox.
+- **`EnableRetryOnFailure` is not supported.** A context with a retrying execution strategy fails at startup. Give the
+  batch consumer its own context type without that option. The failure policy also retries connection errors.
+- **Isolation level.** You can pass `isolationLevel`. A serialization failure or deadlock then follows the failure
+  policy. The immediate conflict retries of [single messages](#transaction-isolation) do not apply.
+- **Unsupported.** SQL Server and MySQL contexts, sagas and `AddRelayerTenancy` fail at startup with a batch handler. So
+  does any other middleware, including global middleware.
+
 ## Transaction isolation
 
 Omitting `isolationLevel` keeps the provider default (normally Read Committed on PostgreSQL).
@@ -80,7 +128,7 @@ consumer.EntityFrameworkCore<OrdersDbContext>("orders.billing",
     isolationLevel: System.Data.IsolationLevel.Serializable);
 ```
 
-With an explicit isolation level and no configured retrying EF execution strategy, Relayer uses
+For single messages, with an explicit isolation level and no configured retrying EF execution strategy, Relayer uses
 EF Core's native execution strategy to retry PostgreSQL serialization failures (`40001`) and
 deadlocks (`40P01`) immediately, up to three retries per handling attempt. These conflicts can
 originate in the inbox insert, handler, save or commit. Each replay runs the complete handler and
@@ -240,8 +288,8 @@ with the stable consumer name under `relayer.consumer`. Message IDs are never me
 
 ## EF Core connection retries
 
-Contexts configured with `EnableRetryOnFailure` are supported, including contexts shared with HTTP
-request handlers. Relayer runs the complete handler and inner middleware through EF Core's native
+Contexts configured with `EnableRetryOnFailure` are supported for single-message handlers, including contexts shared with HTTP
+request handlers. [Batch handlers](#batch-handlers) reject them. Relayer runs the complete handler and inner middleware through EF Core's native
 execution strategy. Each transient-fault retry uses a fresh DI scope, DbContext and transaction;
 failed-attempt business writes, inbox rows and outgoing rows roll back together. Configure the native
 provider's retry count and delays as usual. Non-transient handler errors still follow
@@ -291,7 +339,7 @@ their durable work, or settle the native message themselves. Save changes in the
 Relayer does not call `SaveChanges` on your behalf. External HTTP calls and direct broker sends are
 outside the database transaction and need their own idempotency.
 
-Context pooling, ambient transactions and batch consumers are unsupported. Composition rejects
+Context pooling and ambient transactions are unsupported. [Batch handlers](#batch-handlers) need PostgreSQL. Composition rejects
 pooled contexts and other providers for fixed stores. With `AddRelayerTenancy`, composition does not
 resolve a DbContext; the same validation runs against the selected context in each delivery/retry scope,
 before opening its transaction. Authorize incoming tenants in the scoped factory before selecting resources;

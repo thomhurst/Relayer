@@ -9,9 +9,17 @@ namespace Relayer.Outbox.EntityFrameworkCore;
 
 // Fixed stores select this at composition. Tenant stores select the native strategy in their delivery scope.
 internal sealed class RetryingEntityFrameworkCoreConsumer<TContext>(EntityFrameworkCoreConsumer<TContext> boundary,
-    string consumer, bool conflictRetries = false) : IConsumeTransactionMiddleware, IConsumeInbox where TContext : DbContext
+    string consumer, bool conflictRetries = false) : IConsumeTransactionMiddleware, IConsumeInbox, IConsumeBatchTransaction where TContext : DbContext
 {
     public bool Inbox => boundary.Inbox;
+
+    string? IConsumeBatchTransaction.BatchRejection => boundary.BatchRejection;
+
+    // The failure policy already runs a failed batch again in a new scope, so conflicts need no second retry budget here.
+    ValueTask IConsumeBatchTransaction.InvokeBatchAsync(ConsumeBatchAttempt attempt)
+    {
+        return boundary.InvokeBatchAsync(attempt);
+    }
 
     private readonly EntityFrameworkCoreConsumeOperation?[] _operations = new EntityFrameworkCoreConsumeOperation[16];
 

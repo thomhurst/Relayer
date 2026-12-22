@@ -141,6 +141,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D129](#d129-the-service-bus-circuit-tests-recovery-of-single-message-consumers-with-one-call) | The Service Bus circuit tests recovery of single-message consumers with one call | Accepted |
 | [D130](#d130-sql-server-records-a-batch-with-one-insert-that-repeats-after-a-duplicate-key) | SQL Server records a batch with one insert that repeats after a duplicate key | Accepted |
 | [D131](#d131-mysql-records-a-batch-with-one-insert-and-finds-its-new-rows-by-timestamp) | MySQL records a batch with one insert and finds its new rows by timestamp | Accepted |
+| [D132](#d132-the-ef-core-consumer-transaction-surrounds-batches-on-postgresql-without-its-own-retries) | The EF Core consumer transaction surrounds batches on PostgreSQL without its own retries | Accepted |
 
 ---
 
@@ -2997,3 +2998,20 @@ Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-
 A column for the attempt would need a schema change. Reading the existing rows before the insert would take gap locks at the default isolation level, and could miss a row that another transaction commits in between.
 
 **Consequences.** A deadlock after a rollback is still possible. It goes to the failure policy, as D58 decides for every native error. A handler that catches a deadlock and sends no messages has the defect that D110 describes, for its whole batch; #2253 tracks it.
+
+## D132. The EF Core consumer transaction surrounds batches on PostgreSQL without its own retries
+
+Extends [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) to the EF Core boundary on PostgreSQL (#2350).
+
+**Context.** The EF Core boundary for single messages can repeat an attempt itself: through the retrying execution strategy of the application, or through a conflict strategy when the application passes an isolation level. Each of these attempts needs a new scope and `DbContext`. A batch attempt gets one scope from the batch pipeline, which also creates a new one for every retry of the failure policy.
+
+**Decision.** `consumer.EntityFrameworkCore<TContext>(consumer)` also works on a batch consumer, with the rules of D122 for failed items, unreadable messages, requested outcomes and repeats. It uses the insert of D122 and the `InboxBatch` bookkeeping of D130. The failure policy is the only retry loop.
+
+- **Retrying execution strategies fail at startup.** EF Core does not let the boundary begin a transaction outside such a strategy. The error names the fix: a `DbContext` without `EnableRetryOnFailure`, and the retries of the failure policy.
+- **An isolation level is allowed.** A serialization failure or deadlock rolls the batch back and follows the failure policy, as in the ADO.NET boundary. The three immediate conflict retries of single messages do not apply.
+- **An unknown commit needs no verification.** When a commit fails after PostgreSQL applied it, the retry or redelivery finds the inbox records and completes the messages. As in the ADO.NET boundary, direct sends of that attempt are lost, because they are not part of the transaction. Without an inbox, the retry can repeat the work, as it can for single messages.
+- **Other EF Core boundaries fail at startup.** SQL Server, MySQL and sagas share the boundary type. `BatchRejection` on `IConsumeBatchTransaction` gives each of them its own message.
+
+**Alternatives rejected.** Running the batch pipeline inside the native strategy would add a second retry loop that creates scopes, resets the items of the batch and verifies commits. The failure policy already does the first two, and the inbox makes the third unnecessary. Hiding the retrying strategy from the boundary would ignore a setting of the application without telling it. Rejecting an isolation level would leave batches without Serializable transactions.
+
+**Consequences.** An application that shares a context with `EnableRetryOnFailure` between HTTP requests and a batch consumer needs a second context type for the consumer. At Serializable, a duplicate of a batch that is still open costs one retry.

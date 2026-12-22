@@ -166,7 +166,7 @@ Startup rejects combinations that batches do not support:
 
 - a `MaxConcurrentCalls` that does not match
 - `SessionProcessorOptions`, because several open callbacks in one session would lose its order
-- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers), [SQL Server](../reference/sqlserver-store.md#batch-handlers) and [MySQL](../reference/mysql-store.md#batch-handlers)
+- consumer and global middleware, including database inboxes and transactions. The one exception is the ADO.NET and Dapper boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers), [SQL Server](../reference/sqlserver-store.md#batch-handlers) and [MySQL](../reference/mysql-store.md#batch-handlers), and the [EF Core boundary for PostgreSQL](../reference/ef-core-inbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

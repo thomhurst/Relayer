@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure.Internal;
 using Relayer.Outbox.PostgreSql;
+using Relayer.Pipeline;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -203,6 +204,18 @@ internal sealed class PostgreSqlOutboxConfiguration : OutboxConfiguration
         DbTransaction transaction, string consumer, Guid id, bool captureMarker, CancellationToken cancellationToken)
     {
         return _inbox.TryInsertAsync(commands, (NpgsqlTransaction)transaction, consumer, id, captureMarker, cancellationToken);
+    }
+
+    internal override bool SupportsBatches => true;
+
+    internal override InboxBatch CreateInboxBatch(string consumer)
+    {
+        return new PostgreSqlInboxBatch(consumer);
+    }
+
+    internal override ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken)
+    {
+        return _inbox.InsertBatchAsync((PostgreSqlInboxBatch)batch, (NpgsqlTransaction)transaction, cancellationToken);
     }
 
     internal override Task PrepareConsumerCommitAsync(DbTransaction transaction, CancellationToken cancellationToken)

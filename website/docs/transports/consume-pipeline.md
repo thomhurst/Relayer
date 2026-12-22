@@ -164,7 +164,8 @@ await receive.ProcessBatchAsync(deliveries[..count], dispositions[..count], canc
 `BuildBatch` uses one fresh async scope per batch attempt. It rejects mixing
 single-message middleware or dispatch into that composition. The
 ADO.NET boundary for [PostgreSQL](../reference/postgres-outbox.md#batch-handlers),
-[SQL Server](../reference/sqlserver-store.md#batch-handlers) or [MySQL](../reference/mysql-store.md#batch-handlers) is allowed as the only middleware.
+[SQL Server](../reference/sqlserver-store.md#batch-handlers) or [MySQL](../reference/mysql-store.md#batch-handlers), or the
+[EF Core boundary for PostgreSQL](../reference/ef-core-inbox.md#batch-handlers), is allowed as the only middleware.
 `Telemetry` records the [batch metrics](../guides/telemetry.md#batch-metrics) there.
 `Tracing` supplies the shared source and native endpoint metadata. The optional
 `Settle` callback runs for each context after all durable work and scope disposal,

@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Relayer.Pipeline;
 
 namespace Relayer.Outbox.EntityFrameworkCore;
 
@@ -121,6 +122,19 @@ internal abstract class OutboxConfiguration : IDbContextOptionsExtension
 
     internal abstract ValueTask<bool> InboxCommitVerifiedAsync(DbConnection connection, string consumer, Guid id,
         ulong marker, CancellationToken cancellationToken);
+
+    // Whether the consumer transaction can surround a batch handler call. Such a provider overrides the two members below.
+    internal virtual bool SupportsBatches => false;
+
+    internal virtual InboxBatch CreateInboxBatch(string consumer)
+    {
+        throw new NotSupportedException();
+    }
+
+    internal virtual ValueTask InsertInboxBatchAsync(InboxBatch batch, DbTransaction transaction, CancellationToken cancellationToken)
+    {
+        throw new NotSupportedException();
+    }
 
     internal static EntityFrameworkCoreConsumerSettings ValidateConsumer(DbContext context, bool inbox,
         OutboxConfiguration fallback, bool explicitOptions, bool requireOutbox)
