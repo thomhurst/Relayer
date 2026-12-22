@@ -1,0 +1,80 @@
+name: Publish benchmark results
+
+# Called by each benchmark workflow after it measures `main`. Commits the results to
+# website/docs/benchmarks/, and that push deploys the documentation through docs.yml.
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: Result kind, as named in .github/scripts/benchmark_docs.py
+        type: string
+        required: true
+      artifact:
+        description: Artifact of the calling run that holds the measurements
+        type: string
+        required: true
+    secrets:
+      BENCHMARK_DOCS_PAT:
+        description: Token that can push to main. GITHUB_TOKEN cannot, and its pushes do not start docs.yml.
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.kind }} results
+    # Never publish, or expose the token to, anything but main.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-benchmarks-${{ inputs.kind }}
+      cancel-in-progress: false
+    env:
+      KIND: ${{ inputs.kind }}
+    steps:
+      - name: Require the publishing token
+        env:
+          TOKEN: ${{ secrets.BENCHMARK_DOCS_PAT }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Add the BENCHMARK_DOCS_PAT repository secret: a token with contents write access that may push to main."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          token: ${{ secrets.BENCHMARK_DOCS_PAT }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/results
+
+      - name: Generate the results
+        run: >-
+          python3 .github/scripts/benchmark_docs.py "$KIND"
+          --results "$RUNNER_TEMP/results"
+          --commit "$GITHUB_SHA"
+          --date "$(date -u +%F)"
+          --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Commit the results
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "website/docs/benchmarks/_$KIND.md"
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update $KIND benchmark results"
+          # Each kind owns one file, so rebasing over other pushes does not conflict.
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+          done
+          exit 1

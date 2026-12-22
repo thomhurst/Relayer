@@ -65,6 +65,7 @@ const sidebars = {
       label: 'Migration',
       items: ['migration/outbox-sends', 'migration/masstransit', 'migration/rebus', 'migration/cap'],
     },
+    'benchmarks',
     'roadmap',
     'contributing/documentation',
     'contributing/testing',

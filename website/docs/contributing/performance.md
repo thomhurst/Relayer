@@ -17,7 +17,7 @@ The gate is the advisory `Performance` workflow
 blocks a merge. It runs:
 
 - nightly on `main`, comparing with the commit that the previous nightly run
-  measured. A night without new commits is skipped;
+  measured. A night without new commits, other than published benchmark results, is skipped;
 - on demand from the Actions tab (`workflow_dispatch`);
 - on ready pull requests labelled `performance`. Add the label when a change can
   move per-message cost, or changes the gate itself (`RegressionGate/`,
@@ -34,6 +34,20 @@ failed, cancelled and pending runs. They still enforce required CI, reviews and
 conflict checks. A failure in another workflow remains blocking even if its job
 has the same name as the performance job. Keep the reports and investigate the
 measurement; an advisory result does not establish compliance with D18.
+
+## Published results
+
+Every benchmark workflow that measures `main` calls `publish-benchmarks.yml`. It
+runs `.github/scripts/benchmark_docs.py`, commits one generated file per workflow
+under `website/docs/benchmarks/`, and that push deploys the site. Runs on other
+branches and pull requests do not publish. A regression gate that fails still
+publishes what it measured.
+
+The push needs the `BENCHMARK_DOCS_PAT` repository secret: a token with contents
+write access that can push to `main`. Without it, the publish job fails and the
+measurements stay in the run's artifact. To publish a new benchmark workflow,
+add its kind to the script, call `publish-benchmarks.yml`, and import the
+generated file on the [Benchmarks](../benchmarks.md) page.
 
 ## Run locally
 
@@ -329,7 +343,8 @@ regressions fail. The comparison prints mean timings as throughput changes and
 allocation totals in the job summary. When a benchmark run fails, the job
 prints the end of its log. Inspect BenchmarkDotNet error and variation columns
 when timings are noisy. Local numbers are diagnostic only. Do not commit
-benchmark reports, logs or evidence Markdown.
+benchmark reports, logs or evidence Markdown. CI publishes the results on the
+[Benchmarks](../benchmarks.md) page (see [Published results](#published-results)).
 
 ## Raw native-client comparisons
 

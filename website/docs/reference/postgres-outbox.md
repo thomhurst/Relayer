@@ -3,6 +3,8 @@ title: PostgreSQL transactions and Dapper
 description: "Commit business changes, buffered messages and the inbox record atomically with ADO.NET or Dapper on PostgreSQL."
 ---
 
+import OutboxResults from '../benchmarks/_rabbitmq-outbox.md';
+
 `Relayer.Outbox.PostgreSql` registers a scoped `PostgreSqlOutbox` and `IOutboxEnlistment`.
 Messages sent in its active transaction are copied into owned buffers. `Commit` or `CommitAsync` writes
 all messages in one PostgreSQL insert, then commits the native transaction containing your business changes.
@@ -270,6 +272,12 @@ native store factory. Relayer validates scope/header agreement and populates dur
 see [durable tenant binding](tenant-stores.md#durable-tenant-binding).
 
 ## Compare commit and RabbitMQ delivery
+
+### Latest results
+
+<OutboxResults />
+
+### Method
 
 How soon can the caller return, and when can another application see the order? Download
 `rabbitmq-outbox-<sha>` from a successful [transactional outbox run](https://github.com/thomhurst/Relayer/actions/workflows/rabbitmq-outbox.yml).

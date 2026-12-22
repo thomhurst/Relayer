@@ -3,6 +3,9 @@ title: RabbitMQ
 description: "Native RabbitMQ consumers, confirmed publishing, optional health and explicit topology validation."
 ---
 
+import ReceiveResults from '../benchmarks/_rabbitmq-receive.md';
+import SendResults from '../benchmarks/_confirmed-send.md';
+
 `Relayer.RabbitMQ` wraps RabbitMQ.Client 7. Named connection lifecycle and exchange, queue and queue-binding declarations are implemented. Confirmed outgoing sends, binary CloudEvents headers, send telemetry and verified delayed-exchange scheduling are implemented. Native consumers, durable failure handling, acknowledgement telemetry and optional connectivity/liveness adapters are implemented. The real-broker conformance suite covers restart, requeue, tracing, broker recovery, outage sends and graceful drain; absent native capabilities are explicitly skipped.
 
 ## Provision native topology
@@ -437,6 +440,12 @@ establish whole-path throughput parity.
 
 ## Compare receive throughput
 
+### Latest receive results
+
+<ReceiveResults />
+
+### Receive method
+
 Open [RabbitMQ receive comparison](https://github.com/thomhurst/Relayer/actions/workflows/rabbitmq-receive.yml) and download `rabbitmq-receive-<sha>` from a successful run while signed in. Compare receivers from the **same run**. This measures how quickly one consumer drains a backlog with one delivery in flight. It cannot predict throughput with higher prefetch or concurrent handlers.
 
 | Receiver | Manual acknowledgement after processing |
@@ -471,6 +480,12 @@ docker stop receive-test
 The hosted job uses Ubuntu 24.04 and RabbitMQ 4.1.4 with default broker settings. Runner hardware varies. Match the commit, CPU, memory, runtime, broker configuration and packages in `host.txt`, `broker.txt` and `packages.txt` before comparing runs.
 
 ## Compare confirmed direct sends
+
+### Latest send results
+
+<SendResults />
+
+### Send method
 
 Open [Confirmed RabbitMQ sends](https://github.com/thomhurst/Relayer/actions/workflows/confirmed-send.yml), select a successful run on the revision you want, and download the `confirmed-send-<sha>` artifact while signed in. Compare rows from the **same run**. The 5% throughput budget is a target. This experiment measures one synchronous sequence of publisher confirms and cannot establish a general ranking.
 

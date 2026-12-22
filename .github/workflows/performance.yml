@@ -45,8 +45,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       sha: ${{ steps.previous.outputs.sha }}
+      changed: ${{ steps.previous.outputs.changed }}
     steps:
       # A cancelled run measured nothing, so the next one still covers its commits.
       - name: Find the previous nightly commit
@@ -58,6 +60,14 @@ jobs:
             --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].head_sha // ""')"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Previous nightly commit: ${sha:-none}"
+          # Commits that only publish benchmark results leave nothing new to measure. Without this
+          # check, each nightly publication would cause the next night's run.
+          changed=true
+          if [ -n "$sha" ]; then
+            changed="$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" \
+              --jq '[.files[].filename | select(startswith("website/docs/benchmarks/") | not)] | length > 0')"
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
   performance:
     name: Performance regression gate
@@ -67,13 +77,16 @@ jobs:
     if: >-
       !cancelled() && inputs.nats_native != true
       && (github.event_name != 'schedule'
-          || (needs.previous-nightly.result == 'success' && needs.previous-nightly.outputs.sha != github.sha))
+          || (needs.previous-nightly.result == 'success' && needs.previous-nightly.outputs.changed == 'true'))
       && (github.event_name != 'pull_request'
           || (github.event.pull_request.draft == false
               && contains(github.event.pull_request.labels.*.name, 'performance')
               && (github.event.action != 'labeled' || github.event.label.name == 'performance')))
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      measured: ${{ steps.candidate.outcome == 'success' }}
+      artifact: performance-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -254,6 +267,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.nats_native == true
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      measured: ${{ steps.measure.outcome == 'success' }}
+      artifact: nats-performance-${{ github.run_id }}-${{ github.run_attempt }}
     env:
       NATS_URL: nats://127.0.0.1:4222
     steps:
@@ -274,6 +290,7 @@ jobs:
       # Compare native and Relayer in the same build. This transport did not execute
       # messages on main, so copying these classes onto main cannot form a baseline.
       - name: Measure JSON sends, buffered dispatch and pull receive with confirmed ACK
+        id: measure
         run: |
           dotnet run -c Release --project benchmarks/Relayer.Benchmarks -- \
             --filter '*NatsSendBenchmarks*' '*NatsAsyncSendBenchmarks*' '*NatsReceiveBenchmarks*' '*NatsWireReceiveBenchmarks*' \
@@ -335,3 +352,29 @@ jobs:
       - name: Stop owned server
         if: always()
         run: docker rm -f nats-benchmarks
+
+  publish-performance:
+    needs: performance
+    # A failed gate still measured main, so its results are published too.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.performance.outputs.measured == 'true'
+    uses: ./.github/workflows/publish-benchmarks.yml
+    with:
+      kind: performance
+      artifact: ${{ needs.performance.outputs.artifact }}
+    secrets:
+      BENCHMARK_DOCS_PAT: ${{ secrets.BENCHMARK_DOCS_PAT }}
+
+  publish-nats:
+    needs: nats-native
+    # Later evidence steps can fail after the measurements succeed.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.nats-native.outputs.measured == 'true'
+    uses: ./.github/workflows/publish-benchmarks.yml
+    with:
+      kind: nats
+      artifact: ${{ needs.nats-native.outputs.artifact }}
+    secrets:
+      BENCHMARK_DOCS_PAT: ${{ secrets.BENCHMARK_DOCS_PAT }}

@@ -54,3 +54,13 @@ jobs:
           name: rabbitmq-outbox-${{ github.sha }}
           path: comparison/
           if-no-files-found: error
+
+  publish:
+    needs: compare
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/publish-benchmarks.yml
+    with:
+      kind: rabbitmq-outbox
+      artifact: rabbitmq-outbox-${{ github.sha }}
+    secrets:
+      BENCHMARK_DOCS_PAT: ${{ secrets.BENCHMARK_DOCS_PAT }}
