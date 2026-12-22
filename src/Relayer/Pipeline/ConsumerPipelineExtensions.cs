@@ -7,7 +7,7 @@ namespace Relayer.Pipeline;
 public static class ConsumerPipelineExtensions
 {
     /// <summary>Applies a declaration and global middleware once during transport startup, before Build or BuildBatch.</summary>
-    /// <remarks>Consumer configuration runs first so its transaction boundary surrounds global middleware. Batch composition rejects single-message middleware.</remarks>
+    /// <remarks>Consumer configuration runs first so its transaction boundary surrounds global middleware. Batch composition rejects middleware other than one boundary that supports batches.</remarks>
     public static ConsumePipelineBuilder ConfigureConsumer(this ConsumePipelineBuilder pipeline, IServiceProvider services, IConsumerDefinition consumer)
     {
         ArgumentNullException.ThrowIfNull(pipeline);

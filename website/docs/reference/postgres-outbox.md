@@ -167,10 +167,62 @@ conflict (`40001`) for some concurrent duplicates and application changes. The b
 configure retries in the failure policy, which reruns the whole handler in a new transaction. If the connection fails during
 commit, the outcome is unknown. Redelivery is safe, because the inbox record shows whether the commit succeeded.
 
-The boundary supports consumers that handle one message at a time, not batch consumers. Deleting inbox records ends their
+Deleting inbox records ends their
 protection, so set [inbox retention](postgres-maintenance.md) longer than your redelivery window. With
 [tenancy](tenant-stores.md), each delivery uses the schema and prefix of its tenant's outbox options in the one
 database of this data source.
+
+### Batch handlers
+
+The same boundary works on a consumer with a [batch handler](../guides/handlers.md#batch-handlers). One transaction then
+surrounds each handler call:
+
+```csharp
+kafka.Consume("orders", consumer =>
+{
+    consumer.Options.Group = "billing";
+    consumer.Batch(100, TimeSpan.Zero);
+    consumer.ConfigurePipeline(pipeline => pipeline.PostgreSql(dataSource, "billing", inbox: true));
+    consumer.Handler<CreateInvoices>();
+});
+
+public sealed class CreateInvoices(PostgreSqlOutbox outbox, ISender sender) : IBatchHandler<OrderPlaced>
+{
+    public async ValueTask<BatchResult> HandleAsync(Batch<OrderPlaced> batch, CancellationToken cancellationToken)
+    {
+        var orderIds = batch.Items.Select(item => item.Message.OrderId).ToArray();
+        await outbox.CurrentTransaction!.Connection!.ExecuteAsync(new CommandDefinition(
+            "INSERT INTO invoices (order_id) SELECT unnest(@orderIds)", new { orderIds },
+            cancellationToken: cancellationToken));
+
+        foreach (var item in batch)
+        {
+            await sender.SendAsync(new InvoiceCreated(item.Message.OrderId), cancellationToken: cancellationToken);
+        }
+
+        return BatchResult.Success;
+    }
+}
+```
+
+- **Duplicates.** Relayer records all message IDs in one round trip. The handler gets only the messages that were not
+  handled before, so its batch can be smaller than the received one. A message that appears twice in a batch reaches the
+  handler once. If nothing is left, the handler does not run.
+- **Failures.** One transaction cannot keep the work of some messages and discard the rest. When you call `item.Fail`, or
+  request a retry or dead-letter for one message, the whole batch rolls back. A requested outcome still applies to its own
+  message. Every other message follows the [failure policy](../guides/failure-handling.md), including those that your
+  handler finished. Configure in-process retries, so that a batch gets another chance after one bad message. When the
+  retries are used up, the policy moves on all messages of the batch, for example to the dead-letter queue. Use smaller
+  batches, or a single-message handler, when single messages fail often.
+- **Unreadable messages.** A message that cannot be deserialized, or has no UUIDv7 ID, fails alone before the handler
+  runs. The rest of the batch continues.
+- **Overlapping batches.** If another instance is handling some of the same messages, the batch waits for that transaction.
+  Relayer records IDs in a fixed order, so overlapping batches do not deadlock on them. Your own statements can still
+  deadlock. PostgreSQL then ends one transaction, and that batch follows the failure policy.
+- **Circuit breaker.** On Amazon SQS, a [circuit breaker](../guides/failure-handling.md#amazon-sqs) counts every message that
+  rolled back as a failure, so one bad message can count for its whole batch. If the circuit opens, those messages return to
+  the queue without a dead-letter copy. Messages that were already handled still complete.
+- **Other middleware.** The boundary must be the only middleware of a batch consumer, including global middleware.
 
 ## Durability and recovery
 

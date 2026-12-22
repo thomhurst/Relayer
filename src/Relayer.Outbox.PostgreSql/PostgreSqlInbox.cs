@@ -12,6 +12,7 @@ internal sealed class PostgreSqlInbox
     private readonly string? _schema;
     private readonly string _tablePrefix;
     private readonly string _insertWithTransactionId;
+    private readonly string _insertBatch;
     private readonly string _verifyCommit;
 
     internal PostgreSqlInbox(string? schema, string tablePrefix)
@@ -22,6 +23,9 @@ internal sealed class PostgreSqlInbox
         // The unique key makes an overlapping delivery wait for the first transaction to end.
         InsertSql = $"INSERT INTO {table} (consumer, message_id, processed_at) VALUES (@consumer, @id, clock_timestamp()) ON CONFLICT (consumer, message_id) DO NOTHING";
         _insertWithTransactionId = InsertSql + " RETURNING pg_catalog.pg_current_xact_id()";
+        // Every instance locks the keys in the same order, so overlapping batches wait for each other instead of deadlocking here.
+        _insertBatch = $"INSERT INTO {table} (consumer, message_id, processed_at) SELECT @consumer, batch.id, clock_timestamp() " +
+            "FROM unnest(@ids) AS batch(id) ORDER BY batch.id ON CONFLICT (consumer, message_id) DO NOTHING RETURNING message_id";
         // Check the full transaction ID so a reused 32-bit xmin cannot verify an old attempt.
         _verifyCommit = $"SELECT EXISTS (SELECT 1 FROM {table} WHERE consumer = @consumer AND message_id = @id " +
             "AND xmin = CAST(@transaction_id AS xid) AND pg_catalog.pg_xact_status(@transaction_id) = 'committed')";
@@ -73,6 +77,12 @@ internal sealed class PostgreSqlInbox
             command.Connection = null;
             commands.TryReturn(command);
         }
+    }
+
+    /// <summary>Records the batch in one round trip and collects the IDs that no earlier transaction recorded.</summary>
+    internal ValueTask InsertBatchAsync(PostgreSqlInboxBatch batch, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        return batch.InsertAsync(_insertBatch, transaction, cancellationToken);
     }
 
     [RuntimeAsyncMethodGeneration(false)]

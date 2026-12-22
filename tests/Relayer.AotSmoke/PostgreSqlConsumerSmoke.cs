@@ -1,3 +1,4 @@
+using System.Buffers;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Relayer.Outbox.PostgreSql;
@@ -13,13 +14,18 @@ internal static class PostgreSqlConsumerSmoke
     internal static async Task RunAsync(NpgsqlDataSource source, bool databaseAvailable)
     {
         var services = new ServiceCollection().AddLogging().AddRelayerPostgreSqlOutbox(new PostgreSqlOutboxOptions());
-        services.AddRelayer(static _ =>
+        services.AddSingleton<CountHandler>();
+        services.AddRelayer(static relayer =>
         {
+            relayer.AddMessageTypesFromThisAssembly();
+            relayer.AddTransport<object, object>("postgres-batch", static transport =>
+                    transport.Consume("counts", static consumer => consumer.Handler<CountHandler>().Batch(4, TimeSpan.Zero)));
         });
         await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-        new ConsumePipelineBuilder(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(),
-            static (_, error, _) => ValueTask.FromException(error)).PostgreSql(source, "postgres-smoke", inbox: true);
+        Builder().PostgreSql(source, "postgres-smoke", inbox: true);
+        var batch = Builder().PostgreSql(source, "postgres-batch-smoke", inbox: true).BuildBatch(
+            provider.GetRequiredService<HandlerRegistry>().GetBatchHandler<Count, CountHandler>(),
+            provider.GetRequiredService<RelayerConfiguration>().Transports[0].Consumers[0]);
         Console.WriteLine("PostgreSQL consumer composition passed under Native AOT.");
 
         if (!databaseAvailable)
@@ -51,6 +57,52 @@ internal static class PostgreSqlConsumerSmoke
         }
 
         Console.WriteLine("Real PostgreSQL consumer delivery and duplicate passed under Native AOT.");
+        await RunBatchAsync(provider, batch);
+
+        ConsumePipelineBuilder Builder()
+        {
+            return new(provider.GetRequiredService<IServiceScopeFactory>(),
+                provider.GetRequiredService<MessageTypeRegistry>(), provider.GetRequiredService<IMessageSerializer>(),
+                static (_, error, _) => ValueTask.FromException(error));
+        }
+    }
+
+    private static async Task RunBatchAsync(IServiceProvider provider, ConsumePipeline batch)
+    {
+        var body = new ArrayBufferWriter<byte>();
+        provider.GetRequiredService<IMessageSerializer>().Serialize(new Count(7), body);
+        var first = Message();
+        var second = Message();
+        var third = Message();
+
+        // The second batch repeats one message of the first and has one new message twice.
+        foreach (var messages in new[] { new[] { first, second }, [second, third, third] })
+        {
+            var contexts = Array.ConvertAll(messages, message => batch.RentContext(message));
+            await batch.ProcessBatchAsync(contexts);
+
+            foreach (var context in contexts)
+            {
+                context.Dispose();
+            }
+        }
+
+        if (provider.GetRequiredService<CountHandler>().Total != 21)
+        {
+            throw new InvalidOperationException("The PostgreSQL batch consumer inbox failed under Native AOT.");
+        }
+
+        Console.WriteLine("Real PostgreSQL batch delivery and duplicates passed under Native AOT.");
+
+        ConsumeMessage Message()
+        {
+            return new()
+            {
+                MessageId = Guid.CreateVersion7().ToString("D"),
+                MessageType = new("smoke.count", 1),
+                Body = new(body.WrittenMemory)
+            };
+        }
     }
 
     private sealed class Context(IServiceProvider services, string messageId) : MessageContext

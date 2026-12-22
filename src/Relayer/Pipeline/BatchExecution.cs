@@ -23,6 +23,7 @@ internal sealed class BatchExecution
     private readonly KeyValuePair<string, object?>[] _batchCountTags;
     private readonly SlotPool<State> _states;
     private readonly Action<MessageContext>? _settledConcurrently;
+    private readonly IConsumeBatchTransaction? _transaction;
 
     internal int Size
     {
@@ -32,7 +33,7 @@ internal sealed class BatchExecution
     internal BatchExecution(IServiceScopeFactory scopes, BatchDispatcher dispatch, MessageType identity,
         IConsumerDefinition consumer, ConsumeFailureDelegate failure, IFailureClassifier classifier,
         FailurePipeline? failures, ActivitySource? source, ConsumeTracing? tracing, FrozenSet<MessageType>? additionalIdentities,
-        Action<MessageContext>? settledConcurrently = null)
+        Action<MessageContext>? settledConcurrently = null, IConsumeBatchTransaction? transaction = null)
     {
         _settledConcurrently = settledConcurrently;
         _scopes = scopes;
@@ -44,6 +45,7 @@ internal sealed class BatchExecution
         _failures = failures;
         _source = source;
         _tracing = tracing;
+        _transaction = transaction;
         Size = consumer.BatchSize;
         _destination = consumer.Source;
         _spanName = "process " + consumer.Source;
@@ -171,6 +173,7 @@ internal sealed class BatchExecution
                 var scope = new AsyncServiceScope(_scopes.CreateScope());
                 Sender? sender = null;
                 var buffer = state.Active[0].SendBuffer;
+                var committed = false;
 
                 try
                 {
@@ -199,7 +202,25 @@ internal sealed class BatchExecution
                         telemetry?.RecordRetry(count);
                     }
 
-                    await _dispatch.InvokeAsync(state.Active.AsMemory(0, count), state.Errors.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    var active = state.Active.AsMemory(0, count);
+                    var errors = state.Errors.AsMemory(0, count);
+
+                    if (_transaction is null)
+                    {
+                        await _dispatch.InvokeAsync(active, errors, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var linked = state.LinkCancellation(count, cancellationToken);
+                            committed = await _dispatch.InvokeAsync(active, errors, _transaction, linked, cancellationToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            state.UnlinkCancellation();
+                        }
+                    }
                 }
                 finally
                 {
@@ -231,12 +252,13 @@ internal sealed class BatchExecution
                     }
                 }
 
-                if (failed == 0 && redirected == 0)
+                // A commit means that every message the handler received succeeded, so its sends are complete.
+                if (committed || (failed == 0 && redirected == 0))
                 {
                     await state.FlushAsync(buffer, count, cancellationToken).ConfigureAwait(false);
                     pendingFailure = false;
                 }
-                else if (failed + redirected < count && !buffer.IsEmpty)
+                else if (_transaction is null && failed + redirected < count && !buffer.IsEmpty)
                 {
                     // One scoped sender cannot attribute output to individual items. Fail the
                     // whole attempt so discarded sends never accompany successful settlement.
@@ -655,8 +677,9 @@ internal sealed class BatchExecution
             new("messaging.operation.type", "process"), new("messaging.operation.name", "process"),
             new("messaging.destination.name", destination), default
         ];
-        private CancellationTokenSource _flushCancellation = new();
-        private readonly CancellationTokenRegistration[] _flushRegistrations = new CancellationTokenRegistration[size + 1];
+        private CancellationTokenSource _linkedCancellation = new();
+        private readonly CancellationTokenRegistration[] _registrations = new CancellationTokenRegistration[size + 1];
+        private int _registered;
 
         [RuntimeAsyncMethodGeneration(false)]
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -666,50 +689,62 @@ internal sealed class BatchExecution
             {
                 return;
             }
-            // Reuse the source and registration storage; replace only after cancellation.
-            if (!_flushCancellation.TryReset())
-            {
-                _flushCancellation.Dispose();
-                _flushCancellation = new();
-            }
-
-            var registered = 0;
 
             try
             {
-                if (cancellationToken.CanBeCanceled)
-                {
-                    _flushRegistrations[registered++] = Register(cancellationToken);
-                }
-
-                var previous = cancellationToken;
-
-                for (var i = 0; i < count; i++)
-                {
-                    var token = Active[i].CancellationToken;
-
-                    if (token.CanBeCanceled && token != cancellationToken && token != previous)
-                    {
-                        _flushRegistrations[registered++] = Register(token);
-                        previous = token;
-                    }
-                }
-
-                await buffer.FlushAsync(_flushCancellation.Token).ConfigureAwait(false);
+                await buffer.FlushAsync(LinkCancellation(count, cancellationToken)).ConfigureAwait(false);
             }
             finally
             {
-                for (var i = 0; i < registered; i++)
+                UnlinkCancellation();
+            }
+        }
+
+        /// <summary>Combines the batch call's token with those of its deliveries, until <see cref="UnlinkCancellation"/>.</summary>
+        internal CancellationToken LinkCancellation(int count, CancellationToken cancellationToken)
+        {
+            // Reuse the source and registration storage; replace only after cancellation.
+            if (!_linkedCancellation.TryReset())
+            {
+                _linkedCancellation.Dispose();
+                _linkedCancellation = new();
+            }
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                _registrations[_registered++] = Register(cancellationToken);
+            }
+
+            var previous = cancellationToken;
+
+            for (var i = 0; i < count; i++)
+            {
+                var token = Active[i].CancellationToken;
+
+                if (token.CanBeCanceled && token != cancellationToken && token != previous)
                 {
-                    _flushRegistrations[i].Dispose();
-                    _flushRegistrations[i] = default;
+                    _registrations[_registered++] = Register(token);
+                    previous = token;
                 }
             }
+
+            return _linkedCancellation.Token;
+        }
+
+        internal void UnlinkCancellation()
+        {
+            for (var i = 0; i < _registered; i++)
+            {
+                _registrations[i].Dispose();
+                _registrations[i] = default;
+            }
+
+            _registered = 0;
         }
 
         private CancellationTokenRegistration Register(CancellationToken token)
         {
-            return token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _flushCancellation);
+            return token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _linkedCancellation);
         }
     }
 }

@@ -48,7 +48,8 @@ consumer, so it surrounds local and global middleware. Existing pipeline extensi
 attached through `consumer.ConfigurePipeline(pipeline => ...)`, for example ADO.NET transaction
 and inbox boundaries. Callbacks run once during transport startup; the native transport still owns
 receive, failure handling and settlement. Invalid transaction ordering fails at composition.
-Single-message middleware is unsupported for batch handlers and fails at composition too.
+Single-message middleware is unsupported for batch handlers and fails at composition too. The one exception is the
+[PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers).
 Consumer registrations freeze when the consumer callback returns; global registrations freeze when
 `AddRelayer` returns.
 
@@ -116,6 +117,11 @@ otherwise successful items, so poison messages cannot stall the batch indefinite
 Use explicit per-message
 durable outbox transactions when partial success also produces messages. Do not
 retain the borrowed batch or its item contexts after handler completion.
+
+To write a batch to PostgreSQL and skip messages that were already handled, add the
+[transaction and inbox boundary](../reference/postgres-outbox.md#batch-handlers). It commits your changes, the inbox
+records and the outgoing messages of one handler call together. One failed item then rolls back the whole batch.
+The EF Core, SQL Server and MySQL inboxes do not support batch handlers.
 
 Cancellation of any active delivery or the batch call cancels an in-flight
 buffered-send flush, including when the batch-call token is omitted. The batch
