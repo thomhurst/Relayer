@@ -1,7 +1,9 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Relayer.InMemory;
@@ -130,6 +132,78 @@ public class SendTracingTests
         await Assert.That(send.GetTagItem("messaging.message.id")).IsNull();
         await Assert.That(send.GetTagItem("cloudevents.event_type")).IsNull();
         await Assert.That(send.GetTagItem("cloudevents.event_source")).IsNull();
+    }
+
+    [Test]
+    [Arguments(null)]
+    [Arguments("conversation-7")]
+    public async Task CloudEvents_send_span_matches_the_identity_and_correlation_headers(string? correlation)
+    {
+        var names = new HeaderNames();
+        using var fixture = new Fixture(source: "/shop");
+        await fixture.Sender.SendWithoutOutboxAsync(fixture.Message, options =>
+        {
+            if (correlation is not null)
+            {
+                options.Headers[names.CorrelationId] = correlation;
+            }
+        });
+
+        var send = fixture.Stopped.Single();
+        await Assert.That(send.GetTagItem("messaging.message.id")).IsEqualTo(fixture.Sink.Headers[names.Id]);
+        await Assert.That(send.GetTagItem("cloudevents.event_source")).IsEqualTo(fixture.Sink.Headers[names.Source]);
+        await Assert.That(fixture.Sink.Headers[names.Source]).IsEqualTo("/shop");
+        await Assert.That(fixture.Sink.Headers.GetValueOrDefault(names.CorrelationId)).IsEqualTo(correlation);
+        await Assert.That(send.GetTagItem("messaging.message.conversation_id")).IsEqualTo(correlation);
+    }
+
+    [Test]
+    public async Task Request_and_reply_send_spans_state_the_correlation_id_of_the_request()
+    {
+        var services = new ServiceCollection();
+        var handler = new AnswerHandler();
+        services.AddSingleton(handler);
+        services.AddSingleton<IMessageSerializer, ConversationSerializer>();
+        services.AddRelayer(builder =>
+        {
+            builder.Infrastructure().MessageTypes.Add<Question>("send.question").Add<Answer>("send.answer");
+            builder.InMemory("local", local =>
+            {
+                local.Request<Question, Answer>("questions", "answers");
+                local.Consume("questions", consumer => consumer.Handler<AnswerHandler>());
+                local.Send<Answer>("answers");
+            });
+        });
+        await using var provider = services.BuildServiceProvider();
+        var stopped = new ConcurrentQueue<Activity>();
+        using var listener = Listen(provider.GetRequiredService<MessageTracing>(), stopped.Enqueue);
+        var hosted = provider.GetServices<IHostedService>().ToArray();
+
+        try
+        {
+            foreach (var service in hosted)
+            {
+                await service.StartAsync(default);
+            }
+
+            await using var scope = provider.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<IRequestClient<Question, Answer>>()
+                .RequestAsync(new(), TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            // The reply can arrive before its send span stops. Stopping the host waits for the handler.
+            for (var i = hosted.Length - 1; i >= 0; i--)
+            {
+                await hosted[i].StopAsync(default);
+            }
+        }
+
+        var request = stopped.Single(activity => activity.OperationName == "send questions");
+        var reply = stopped.Single(activity => activity.OperationName == "send answers");
+        await Assert.That(handler.Correlation).IsNotNullOrEmpty();
+        await Assert.That(request.GetTagItem("messaging.message.conversation_id")).IsEqualTo(handler.Correlation);
+        await Assert.That(reply.GetTagItem("messaging.message.conversation_id")).IsEqualTo(handler.Correlation);
     }
 
     [Test]
@@ -511,11 +585,16 @@ public class SendTracingTests
 
     private static ActivityListener Listen(MessageTracing tracing, List<Activity> stopped)
     {
+        return Listen(tracing, stopped.Add);
+    }
+
+    private static ActivityListener Listen(MessageTracing tracing, Action<Activity> stopped)
+    {
         var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, tracing.Source),
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = stopped.Add,
+            ActivityStopped = stopped,
         };
         ActivitySource.AddActivityListener(listener);
         return listener;
@@ -558,7 +637,8 @@ public class SendTracingTests
         } = new();
 
         internal Fixture(TracingOptions? options = null, bool raw = false, bool listen = true,
-            Action<SendOptions>? middleware = null, IOutboxEnlistment? outbox = null, HeaderNames? headerNames = null)
+            Action<SendOptions>? middleware = null, IOutboxEnlistment? outbox = null, HeaderNames? headerNames = null,
+            string source = "/")
         {
             var services = new ServiceCollection();
             services.AddSingleton<IMessageSerializer>(Serializer);
@@ -584,6 +664,7 @@ public class SendTracingTests
                     {
                         EnvelopeMode = raw ? MessageEnvelopeMode.Raw : MessageEnvelopeMode.CloudEvents,
                         HeaderNames = headerNames ?? new(),
+                        Source = source,
                     }));
             });
             _provider = services.BuildServiceProvider();
@@ -609,6 +690,37 @@ public class SendTracingTests
 
     [Message("send.probe")]
     public sealed class Probe;
+
+    [Message("send.question")]
+    public sealed class Question;
+
+    [Message("send.answer")]
+    public sealed class Answer;
+
+    public sealed class AnswerHandler : IHandler<Question>
+    {
+        internal string? Correlation;
+
+        public ValueTask HandleAsync(Question message, MessageContext context, CancellationToken cancellationToken)
+        {
+            Correlation = context.Headers.TryGetValue(new HeaderNames().CorrelationId, out var correlation) ? correlation.ToString() : null;
+            return context.ReplyAsync(new Answer(), cancellationToken);
+        }
+    }
+
+    private sealed class ConversationSerializer : IMessageSerializer
+    {
+        public string ContentType => "test/empty";
+
+        public void Serialize<TMessage>(TMessage message, IBufferWriter<byte> destination)
+        {
+        }
+
+        public TMessage Deserialize<TMessage>(ReadOnlySequence<byte> source)
+        {
+            return Activator.CreateInstance<TMessage>();
+        }
+    }
 
     private sealed class EmptyOptions;
 
