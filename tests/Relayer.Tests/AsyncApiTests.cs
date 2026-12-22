@@ -357,6 +357,30 @@ public class AsyncApiTests
             .EnumerateObject().Count()).IsEqualTo(1);
     }
 
+    [Test]
+    public async Task Operations_state_ordering_key_concurrency_and_batch_size()
+    {
+        using var provider = new ServiceCollection().AddRelayer(builder =>
+        {
+            builder.Infrastructure().MessageTypes.Add<ExportOrder>("order").Add<ExportOldOrder>("order.legacy");
+            builder.UseJsonSerializer(ExportJsonContext.Default);
+            builder.AddTransport<BuilderTests.BrokerOptions, BuilderTests.ConsumerOptions>("events", transport =>
+            {
+                transport.Send<ExportOrder>("ordered", route => route.OrderingKey(static order => order.CustomerName));
+                transport.Send<ExportOldOrder>("unordered");
+                transport.Consume("ordered", consumer => consumer.Handler<ExportHandler>().Concurrency(7).Batch(25, TimeSpan.FromSeconds(1)));
+            });
+        }).BuildServiceProvider();
+        using var document = JsonDocument.Parse(Export(provider));
+        var operations = document.RootElement.GetProperty("operations");
+        var receive = operations.GetProperty("operation2");
+
+        await Assert.That(operations.GetProperty("operation0").GetProperty("x-relayer-has-ordering-key").GetBoolean()).IsTrue();
+        await Assert.That(operations.GetProperty("operation1").GetProperty("x-relayer-has-ordering-key").GetBoolean()).IsFalse();
+        await Assert.That(receive.GetProperty("x-relayer-concurrency").GetInt32()).IsEqualTo(7);
+        await Assert.That(receive.GetProperty("x-relayer-batch-size").GetInt32()).IsEqualTo(25);
+    }
+
     private static Dictionary<string, JsonElement> OperationMessages(JsonElement root, string operationName)
     {
         var result = new Dictionary<string, JsonElement>();
