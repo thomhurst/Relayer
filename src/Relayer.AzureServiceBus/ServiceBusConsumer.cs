@@ -50,7 +50,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     }
 
     internal ServiceBusConsumer(IConsumerDefinition declaration, ServiceBusProcessor processor,
-        Func<ProcessMessageEventArgs, CancellationToken, ValueTask> receive, TimeProvider? timeProvider = null,
+        Func<ProcessMessageEventArgs, CancellationToken, ValueTask>? receive, TimeProvider? timeProvider = null,
         ILogger? logger = null)
     {
         Declaration = declaration;
@@ -78,7 +78,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     }
 
     internal static void ValidateDeclaration(string name, ServiceBusTransportOptions transport,
-        ConsumerDefinition<ServiceBusConsumerOptions> consumer)
+        ConsumerDefinition<ServiceBusConsumerOptions> consumer, HandlerRegistry handlers)
     {
         var options = consumer.Options;
         ArgumentNullException.ThrowIfNull(options.ProcessorOptions);
@@ -120,17 +120,18 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
             throw Invalid("ReceiveMode must be PeekLock; ReceiveAndDelete cannot guarantee durable handling.");
         }
 
+        if (consumer.SelectBatchHandler(handlers, "Service Bus", "Batch(maxSize, maxWait)", "a separate queue or subscription") is not null)
+        {
+            ValidateBatch(consumer, Invalid);
+            return;
+        }
+
         var concurrency = sessions is null ? options.ProcessorOptions.MaxConcurrentCalls
             : checked(sessions.MaxConcurrentSessions * sessions.MaxConcurrentCallsPerSession);
 
         if (consumer.Concurrency != concurrency)
         {
             throw Invalid($"Concurrency({concurrency}) must match the native processor concurrency; SDK options are passed through unchanged.");
-        }
-
-        if (consumer.BatchSize != 1)
-        {
-            throw Invalid("batch handlers are not supported by native processor callbacks. Use a single-message handler.");
         }
 
         InvalidOperationException Invalid(string reason)
@@ -205,6 +206,7 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
         }
         catch
         {
+            _batches?.Stop();
             Volatile.Write(ref _running, 0);
             throw;
         }
@@ -212,12 +214,22 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
 
     private Task StartNativeAsync(CancellationToken token)
     {
+        if (_receiveBatch is not null)
+        {
+            _batches = new(this);
+        }
+
         return _processor is { } processor
                 ? processor.StartProcessingAsync(token) : _sessions!.StartProcessingAsync(token);
     }
 
     private Task StopNativeAsync()
     {
+        if (_batches is { } batches)
+        {
+            return StopBatchesAsync(batches);
+        }
+
         return _processor is { } processor
                 ? processor.StopProcessingAsync(CancellationToken.None) : _sessions!.StopProcessingAsync(CancellationToken.None);
     }
@@ -310,6 +322,11 @@ internal sealed partial class ServiceBusConsumer : IAsyncDisposable
     // suspends, and a pipeline that finishes synchronously returns the cached completed Task.
     internal Task ProcessAsync(ProcessMessageEventArgs args)
     {
+        if (_batches is { } batches)
+        {
+            return batches.ReceivedAsync(args);
+        }
+
         return (TrackHealth ? ProcessTrackedAsync(args) : _receive!(args, _abort.Token)).AsTask();
     }
 

@@ -22,6 +22,7 @@ internal sealed class BatchExecution
     private readonly string _destination;
     private readonly KeyValuePair<string, object?>[] _batchCountTags;
     private readonly SlotPool<State> _states;
+    private readonly Action<MessageContext>? _settledConcurrently;
 
     internal int Size
     {
@@ -30,8 +31,10 @@ internal sealed class BatchExecution
 
     internal BatchExecution(IServiceScopeFactory scopes, BatchDispatcher dispatch, MessageType identity,
         IConsumerDefinition consumer, ConsumeFailureDelegate failure, IFailureClassifier classifier,
-        FailurePipeline? failures, ActivitySource? source, ConsumeTracing? tracing, FrozenSet<MessageType>? additionalIdentities)
+        FailurePipeline? failures, ActivitySource? source, ConsumeTracing? tracing, FrozenSet<MessageType>? additionalIdentities,
+        Action<MessageContext>? settledConcurrently = null)
     {
+        _settledConcurrently = settledConcurrently;
         _scopes = scopes;
         _dispatch = dispatch;
         _identity = identity;
@@ -55,7 +58,7 @@ internal sealed class BatchExecution
 
         for (var i = 0; i < consumer.Concurrency; i++)
         {
-            _states.TryReturn(new State(Size, _destination, _tracing), i);
+            _states.TryReturn(NewState(), i);
         }
     }
 
@@ -104,6 +107,9 @@ internal sealed class BatchExecution
                     {
                         throw new UnknownMessageTypeException(context.MessageType);
                     }
+
+                    // Throws when the native body is unreadable, so that only this message fails.
+                    _ = context.ResolvedDispatch;
 
                     if (_failures is not null)
                     {
@@ -299,7 +305,16 @@ internal sealed class BatchExecution
                 }
             }
 
-            if (owner.Settlement is { } settle)
+            if (_settledConcurrently is { } settled)
+            {
+                loggedFailure = await SettleConcurrentlyAsync(owner, settled, contexts, state, cancellationToken).ConfigureAwait(false);
+
+                if (loggedFailure is not null)
+                {
+                    ExceptionDispatchInfo.Throw(loggedFailure);
+                }
+            }
+            else if (owner.Settlement is { } settle)
             {
                 for (var i = 0; i < contexts.Length; i++)
                 {
@@ -368,6 +383,62 @@ internal sealed class BatchExecution
         }
     }
 
+    // For clients where each settlement is a network round trip. Every started settlement finishes before this returns,
+    // and one failure does not stop the others. Calls settled for each success, so that the settlement delegate can return
+    // the client's task without a wrapper of its own. Returns the first failure, after logging each one.
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<Exception?> SettleConcurrentlyAsync(ConsumePipeline owner, Action<MessageContext> settled,
+        ReadOnlyMemory<DefaultMessageContext> contexts, State state, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var settle = owner.Settlement!;
+
+        for (var i = 0; i < contexts.Length; i++)
+        {
+            var context = contexts.Span[i];
+            context.ClearServices();
+            context.ApplyFailureDisposition();
+
+            try
+            {
+                state.Settlements[i] = settle(context);
+            }
+            catch (Exception error)
+            {
+                state.Settlements[i] = ValueTask.FromException(error);
+            }
+        }
+
+        Exception? first = null;
+
+        for (var i = 0; i < contexts.Length; i++)
+        {
+            try
+            {
+                await state.Settlements[i].ConfigureAwait(false);
+                settled(contexts.Span[i]);
+            }
+            catch (Exception error)
+            {
+                var context = contexts.Span[i];
+
+                if (error is not OperationCanceledException || !context.CancellationToken.IsCancellationRequested)
+                {
+                    owner.LogFailure(context, error);
+                }
+
+                first ??= error;
+            }
+            finally
+            {
+                state.Settlements[i] = default;
+            }
+        }
+
+        return first;
+    }
+
     private async ValueTask HandleFailureAsync(DefaultMessageContext context, Exception error)
     {
         var action = _classifier.Classify(error, context);
@@ -432,7 +503,12 @@ internal sealed class BatchExecution
             return state;
         }
 
-        return new State(Size, _destination, _tracing);
+        return NewState();
+    }
+
+    private State NewState()
+    {
+        return new State(Size, _destination, _tracing, _settledConcurrently is not null);
     }
 
     private readonly struct CreationHeaderReader : IMessageHeaderReader<MessageHeaders>
@@ -443,10 +519,11 @@ internal sealed class BatchExecution
         }
     }
 
-    private sealed class State(int size, string destination, ConsumeTracing? tracing)
+    private sealed class State(int size, string destination, ConsumeTracing? tracing, bool settleConcurrently)
     {
         internal readonly DefaultMessageContext[] Active = new DefaultMessageContext[size];
         internal readonly Exception?[] Errors = new Exception[size];
+        internal readonly ValueTask[] Settlements = settleConcurrently ? new ValueTask[size] : [];
         internal readonly List<ActivityLink> Links = new(size);
         internal readonly KeyValuePair<string, object?>[] Tags = tracing?.CreateBatchTags() ??
         [

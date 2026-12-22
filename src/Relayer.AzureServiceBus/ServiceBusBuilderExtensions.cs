@@ -53,12 +53,14 @@ public static class ServiceBusBuilderExtensions
 
             ServiceBusSendTransport.ValidateDeclarations(name, options, definition.Routes.Select(route => route.Destination));
 
+            var handlers = provider.GetRequiredService<HandlerRegistry>();
+
             foreach (var consumer in definition.Consumers)
             {
-                ServiceBusConsumer.ValidateDeclaration(name, options, (ConsumerDefinition<ServiceBusConsumerOptions>)consumer);
+                ServiceBusConsumer.ValidateDeclaration(name, options, (ConsumerDefinition<ServiceBusConsumerOptions>)consumer, handlers);
             }
 
-            ValidateHostedRouteHeaders(definition, provider.GetRequiredService<HandlerRegistry>());
+            ValidateHostedRouteHeaders(definition, handlers);
 
             var admin = options.AdministrationClient;
 
@@ -139,7 +141,8 @@ public sealed class ServiceBusConsumerOptions
         get; set;
     }
 
-    /// <summary>Native non-session options, passed unchanged. Auto-complete and ReceiveAndDelete are unsupported.</summary>
+    /// <summary>Native non-session options, passed unchanged. Auto-complete and ReceiveAndDelete are unsupported.
+    /// MaxConcurrentCalls must match Concurrency, or the batch size times Concurrency for a batch handler.</summary>
     public ServiceBusProcessorOptions ProcessorOptions
     {
         get; set;
@@ -148,13 +151,15 @@ public sealed class ServiceBusConsumerOptions
         AutoCompleteMessages = false
     };
 
-    /// <summary>Selects a native session processor when non-null. Disable AutoCompleteMessages and use PeekLock.</summary>
+    /// <summary>Selects a native session processor when non-null. Disable AutoCompleteMessages and use PeekLock.
+    /// Batch handlers do not support sessions.</summary>
     public ServiceBusSessionProcessorOptions? SessionProcessorOptions
     {
         get; set;
     }
 
-    /// <summary>Optional failure-rate circuit. Stops native processing while open and admits one recovery probe.</summary>
+    /// <summary>Optional failure-rate circuit. Stops native processing while open and admits one recovery probe.
+    /// Startup rejects it on a consumer with a batch handler.</summary>
     public ConsumerCircuitOptions? CircuitBreaker
     {
         get; set;

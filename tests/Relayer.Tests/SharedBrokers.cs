@@ -249,12 +249,12 @@ internal sealed class ServiceBusStack(INetwork brokerNetwork, INetwork clientNet
     }
 
     // The properties of the emulator's configured queues, within its documented TTL and size quotas.
-    internal Task CreateQueueAsync(string name, bool requiresSession, CancellationToken token)
+    internal Task CreateQueueAsync(string name, bool requiresSession, CancellationToken token, TimeSpan? lockDuration = null)
     {
         return new ServiceBusAdministrationClient(AdministrationConnectionString).CreateQueueAsync(new CreateQueueOptions(name)
         {
             RequiresSession = requiresSession,
-            LockDuration = TimeSpan.FromMinutes(1),
+            LockDuration = lockDuration ?? TimeSpan.FromMinutes(1),
             MaxDeliveryCount = 10,
             DefaultMessageTimeToLive = TimeSpan.FromHours(1),
             MaxSizeInMegabytes = 100,

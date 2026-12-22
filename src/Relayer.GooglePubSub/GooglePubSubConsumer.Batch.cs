@@ -67,25 +67,12 @@ internal sealed partial class GooglePubSubConsumer
             _clients = clients;
             // Native flow control bounds the queue.
             _collector = new(owner._batchClock, owner._createBatchExecutor!, delivery => Answer(delivery, SubscriberClient.Reply.Nack));
-            var workers = new Task[owner._batchConcurrency];
-
-            for (var i = 0; i < workers.Length; i++)
-            {
-                workers[i] = Task.Run(RunAsync);
-            }
-
-            Completion = CompleteAsync(workers);
+            Completion = _collector.RunAsync(owner._batchConcurrency, RunAsync);
         }
 
         internal Task Completion
         {
             get;
-        }
-
-        private async Task CompleteAsync(Task[] workers)
-        {
-            await Task.WhenAll(workers).ConfigureAwait(false);
-            _collector.Dispose();
         }
 
         internal Task<SubscriberClient.Reply> ReceiveAsync(PubsubMessage message, CancellationToken token)
