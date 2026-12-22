@@ -91,14 +91,17 @@ public sealed class ServiceBusCircuitEmulatorTests
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(1);
             clock.Recovery.Fire();
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(2);
+            control.ProbeMayFinish.Release();
             var failedProbe = await control.Deliveries.Reader.ReadAsync(token);
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(1);
             clock.Recovery.Fire();
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(2);
+            control.ProbeMayFinish.Release();
             var retryingProbe = await control.Deliveries.Reader.ReadAsync(token);
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(1);
             clock.Recovery.Fire();
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(2);
+            control.ProbeMayFinish.Release();
             var healthyProbe = await control.Deliveries.Reader.ReadAsync(token);
             await Assert.That(await states.Reader.ReadAsync(token)).IsEqualTo(0);
             await Assert.That(failedProbe > first).IsTrue();
@@ -302,11 +305,17 @@ public sealed class ServiceBusCircuitEmulatorTests
             get;
         } = Channel.CreateUnbounded<int>();
         internal int Calls;
+
+        // A probe that finishes before the half-open state is recorded would replace that state with its own.
+        internal SemaphoreSlim ProbeMayFinish
+        {
+            get;
+        } = new(0);
     }
 
     public sealed class Handler(Control control) : IHandler<Payload>
     {
-        public ValueTask HandleAsync(Payload message, MessageContext context, CancellationToken cancellationToken)
+        public async ValueTask HandleAsync(Payload message, MessageContext context, CancellationToken cancellationToken)
         {
             var native = context.ServiceBus().Message;
 
@@ -318,17 +327,20 @@ public sealed class ServiceBusCircuitEmulatorTests
             control.Deliveries.Writer.TryWrite(native.DeliveryCount);
             var call = Interlocked.Increment(ref control.Calls);
 
+            if (call > 1)
+            {
+                await control.ProbeMayFinish.WaitAsync(cancellationToken);
+            }
+
             if (call <= 2)
             {
-                return ValueTask.FromException(new InvalidOperationException("dependency unavailable"));
+                throw new InvalidOperationException("dependency unavailable");
             }
 
             if (call == 3)
             {
                 context.Features.GetRequired<ISettlementFeature>().Retry(TimeSpan.Zero);
             }
-
-            return ValueTask.CompletedTask;
         }
     }
 }
