@@ -135,7 +135,7 @@ The body is serialized as usual. Relayer writes no CloudEvents headers, so the m
 - Every header in `SendOptions.Headers`. Unlike a CloudEvents route, a raw route also accepts names such as `ce_type` and `traceparent` here.
 - `relayer.tenant_id`, when the scope has a [tenant](../guides/multi-tenancy.md).
 
-Relayer does not add `traceparent` or `tracestate` to a direct send outside a handler, or to a message sent through the outbox. To continue a trace, set `traceparent`, and `tracestate` if you have one, in `SendOptions.Headers`; Relayer sends them unchanged and links its send span to that context. There is one exception: when a [handler buffers a direct send](../guides/sending.md#what-has-completed-when-i-await-a-send) and tracing is active, the later flush adds trace headers if the message has no `traceparent`.
+Relayer does not add `traceparent` or `tracestate`, whether you send inside a handler, outside one or through the outbox. To continue a trace, set `traceparent`, and `tracestate` if you have one, in `SendOptions.Headers`; Relayer sends them unchanged and links its send span to that context.
 
 [Request and reply](../guides/request-response.md) routes require CloudEvents, because the headers carry the reply address and correlation ID. Startup rejects a raw request route, and a raw reply route declared by the requester. In a separate responder, `ReplyAsync` throws. [Service Bus route callbacks](service-bus.md#sessions-scheduling-and-native-callbacks) and [PostgreSQL local queues](postgresql-local.md) also reject raw routes at startup.
 

@@ -318,7 +318,7 @@ public sealed class SendTracing
 
     private bool NeedsAmbientContext(OutgoingMessage message)
     {
-        if (message.PreserveCreationContext)
+        if (message.PreserveCreationContext || message.OmitCreationContext)
         {
             return false;
         }
@@ -357,7 +357,7 @@ public sealed class SendTracing
 
     private OutgoingMessage Prepare(State state, int index, OutgoingMessage message, bool hasParent, ActivityContext context)
     {
-        if (hasParent || context == default)
+        if (hasParent || context == default || message.OmitCreationContext)
         {
             return message.WithTracingStarted(state.Activity);
         }

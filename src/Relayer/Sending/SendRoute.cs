@@ -586,7 +586,10 @@ internal sealed class SendRoute<TMessage> : SendTarget<TMessage>
             }
 
             var outgoing = new OutgoingMessage(_route._destination, _body.WrittenMemory, _headers.Written,
-                Options.OrderingKey is { } key ? new WireString(key) : _route._orderingKey?.Select(_message, _key), Options.DeliverAt, Options, _route._isTombstone);
+                Options.OrderingKey is { } key ? new WireString(key) : _route._orderingKey?.Select(_message, _key), Options.DeliverAt, Options, _route._isTombstone)
+            {
+                OmitCreationContext = _route._options.EnvelopeMode == MessageEnvelopeMode.Raw
+            };
 
             if (_activity is { IsAllDataRequested: true } activity)
             {

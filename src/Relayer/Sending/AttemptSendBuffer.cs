@@ -174,7 +174,10 @@ internal sealed class AttemptSendBuffer(Pipeline.ConsumePipeline? owner = null)
             var key = message.OrderingKey is { } orderingKey ? CopyValue(orderingKey, ref offset) : (WireString?)null;
             message.CopyNativeOptionsTo(_options);
             _message = new(message.Destination, _bytes.AsMemory(0, message.Body.Length),
-                _headers.AsMemory(0, message.Headers.Length), key, message.DeliverAt, _options, message.IsTombstone);
+                _headers.AsMemory(0, message.Headers.Length), key, message.DeliverAt, _options, message.IsTombstone)
+            {
+                OmitCreationContext = message.OmitCreationContext
+            };
             _transport = transport;
             _timeoutDelay = timerDelay;
             Ready = true;

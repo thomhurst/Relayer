@@ -25,6 +25,12 @@ public readonly struct OutgoingMessage
         get; private init;
     }
 
+    // A raw route sends only the application's headers. A buffered send is still traced when the attempt flushes it.
+    internal bool OmitCreationContext
+    {
+        get; init;
+    }
+
     // The owning send can be sampled out while another Relayer activity is current.
     internal Activity? SendActivity
     {
