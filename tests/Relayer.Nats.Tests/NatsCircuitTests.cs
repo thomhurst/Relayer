@@ -300,10 +300,13 @@ public sealed class NatsCircuitTests
         await fixture.Control.Values.Reader.ReadAsync(token);
         await fixture.WaitForPauseAsync(2, token);
         await WaitForReturnedAsync(returned, 1, token);
+        // An idle worker that still drained may have received the returned message too. No pull is open now, so the count is final.
+        var delivered = (await fixture.ConsumerAsync(token)).Delivered.ConsumerSeq;
         await fixture.PublishAsync(2, 4, token);
 
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Control.Gate = release.Task;
+        // After a failed assertion, disposing the host would otherwise wait for the handler forever.
+        fixture.Control.Gate = release.Task.WaitAsync(token);
         fixture.Control.Failing = false;
         fixture.Clock.Recovery.Fire();
         await fixture.Control.Values.Reader.ReadAsync(token);
@@ -311,8 +314,7 @@ public sealed class NatsCircuitTests
         // The probe pulled one message and is still running, so no worker has asked the server for another.
         await fixture.WaitForNoPullsAsync(token);
         var info = await fixture.ConsumerAsync(token);
-        await Assert.That(info.NumPending).IsEqualTo(4UL);
-        await Assert.That(info.NumAckPending).IsEqualTo(1);
+        await Assert.That(info.Delivered.ConsumerSeq).IsEqualTo(delivered + 1);
         await Assert.That(fixture.Control.Values.Reader.TryRead(out _)).IsFalse();
 
         release.SetResult();
