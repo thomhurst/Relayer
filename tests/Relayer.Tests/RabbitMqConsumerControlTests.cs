@@ -200,7 +200,8 @@ public sealed class RabbitMqConsumerControlTests
                 };
             }
         };
-        using var host = RabbitMqReceiveTests.Host(broker.Factory(), received, autoStart: false, secondConsumer: true, thirdConsumer: true);
+        using var logs = new LogCapture();
+        using var host = RabbitMqReceiveTests.Host(broker.Factory(), received, autoStart: false, secondConsumer: true, thirdConsumer: true, logs: logs);
         var tracing = host.Services.GetRequiredService<MessageTracing>();
         using var listener = new ActivityListener
         {
@@ -252,6 +253,7 @@ public sealed class RabbitMqConsumerControlTests
         }
 
         await Assert.That(async () => await starting.WaitAsync(token)).ThrowsException();
+        await Assert.That(logs.Take("StartupRollbackFailed")).IsEmpty();
         await Assert.That(await failedAck.Task.WaitAsync(token)).IsTypeOf<AlreadyClosedException>();
         var redelivery = await channel.BasicGetAsync("audit", autoAck: true, token);
         await Assert.That(redelivery is { Redelivered: true }).IsTrue();

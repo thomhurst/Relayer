@@ -9,7 +9,7 @@ using Relayer.Transports;
 
 namespace Relayer.Kafka;
 
-internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
+internal sealed partial class KafkaProducerTransport : ITransport, ITransportSendTracing
 {
     private readonly IKafkaProducer<WireString?, (ReadOnlyMemory<byte> Body, Headers Headers)?> _producer;
     private readonly FrozenDictionary<string, SendEndpoint> _endpoints;
@@ -499,17 +499,28 @@ internal sealed class KafkaProducerTransport : ITransport, ITransportSendTracing
         }
         catch
         {
+            var rollback = StopConsumersAsync(CancellationToken.None);
+
             try
             {
-                await StopConsumersAsync(CancellationToken.None).ConfigureAwait(false);
+                await rollback.ConfigureAwait(false);
             }
-            catch (Exception)
-            { /* The start failure is the one to report. */
+            catch (Exception error)
+            {
+                // The start failure is the one to report, so log this one.
+                if (_loggerFactory?.CreateLogger<KafkaProducerTransport>() is { } logger)
+                {
+                    // Awaiting the task rethrows only the first consumer's error.
+                    StartupRollbackFailed(logger, rollback.Exception ?? error, Name);
+                }
             }
 
             throw;
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Kafka transport {Transport} failed to stop consumers after a startup failure.")]
+    private static partial void StartupRollbackFailed(ILogger logger, Exception exception, string transport);
 
     // Signal every receiver before awaiting any failure or a slow batch drain.
     internal Task StopConsumersAsync(CancellationToken cancellationToken)

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using Relayer.Pipeline;
 using Relayer.Transports;
@@ -207,12 +208,22 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
             catch
             {
                 // Roll back every consumer even when the token has expired; report the start failure.
+                var rollback = StopAllConsumersAsync(cancellationToken);
+
                 try
                 {
-                    await StopAllConsumersAsync(cancellationToken).ConfigureAwait(false);
+                    await rollback.ConfigureAwait(false);
                 }
-                catch
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
+                }
+                catch (Exception error)
+                {
+                    if (_logger is { } logger)
+                    {
+                        // Awaiting the task rethrows only the first consumer's error.
+                        StartupRollbackFailed(logger, rollback.Exception ?? error, Name);
+                    }
                 }
 
                 throw;
@@ -223,6 +234,9 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
             _lifecycle.Release();
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "RabbitMQ transport {Transport} failed to stop consumers after a startup failure.")]
+    private static partial void StartupRollbackFailed(ILogger logger, Exception exception, string transport);
 
     // Stops and drains the consumers but keeps publishing. An expired token still stops them: each consumer aborts
     // in-flight work on it and cancels its native subscription.
@@ -285,29 +299,11 @@ internal sealed partial class RabbitMqNativeTransport : ITransport
         }
     }
 
-    private async Task StopAllConsumersAsync(CancellationToken cancellationToken)
+    // Starts native cancellation on every channel before waiting for any consumer to drain, then waits for every
+    // channel to finish cleanup. The task keeps the errors in registration order.
+    private Task StopAllConsumersAsync(CancellationToken cancellationToken)
     {
-        // Start native cancellation on every channel before waiting for any consumer to drain.
-        var stopTasks = Consumers.Select(consumer => consumer.StopAsync(cancellationToken)).ToArray();
-        Exception? error = null;
-
-        // Wait for every channel to finish cleanup and preserve the first error in registration order.
-        foreach (var stopTask in stopTasks)
-        {
-            try
-            {
-                await stopTask.ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                error ??= exception;
-            }
-        }
-
-        if (error is not null)
-        {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-        }
+        return Task.WhenAll(Consumers.Select(consumer => consumer.StopAsync(cancellationToken)));
     }
 
     public async ValueTask DisposeAsync()

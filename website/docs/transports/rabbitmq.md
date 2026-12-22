@@ -224,6 +224,8 @@ Normal host shutdown does not fault completion. When cancellation forces the con
 
 The broker can also close only a consumer's channel, for example when application code acknowledges a message twice. RabbitMQ.Client does not reopen that channel while the connection stays open. The consumer fails at once and the failure reaches the hosted service, even when the consumer is idle, runs a handler or is paused by its circuit breaker. The exception names the queue, and its inner exception has the broker's reason.
 
+When one consumer fails to start, for example because its queue does not exist, Relayer stops the consumers already started and throws the startup error. If any of them cannot stop, Relayer logs one `StartupRollbackFailed` error that names the transport and contains the error of every consumer that could not stop.
+
 Process and settle destinations are the consumed queue, with names `process {queue}`, `ack {queue}` and
 `nack {queue}`. Each consumer composes these operations once at startup; distinct exchanges or routing keys
 create no tracing cache entries. Samplers receive the queue destination, system, operation and configured

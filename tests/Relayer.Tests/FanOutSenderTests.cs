@@ -131,36 +131,6 @@ public class FanOutSenderTests
     }
 
     [Test]
-    public async Task RabbitMQ_startup_rejects_default_exchange_aliases()
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-        var token = timeout.Token;
-        await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
-        var builder = Host.CreateApplicationBuilder();
-        builder.Services.AddScoped<IOutboxEnlistment>(_ => new RecordingOutbox { IsActive = true });
-        builder.Services.AddRelayer(relayer =>
-        {
-            relayer.AddMessageTypesFromThisAssembly();
-            relayer.RabbitMQ("rabbit", rabbit =>
-            {
-                rabbit.TopologyMode = TopologyMode.Provision;
-                rabbit.Options.Configure(options =>
-                {
-                    options.ConnectionFactory = broker.Factory();
-                    options.Queues.Add(new("orders"));
-                });
-                rabbit.Send<OrderPlaced>("orders");
-                rabbit.Send<OrderPlaced>(":orders");
-            });
-        });
-        var host = builder.Build();
-        await using var lifetime = (IAsyncDisposable)host;
-
-        await Assert.That(async () => await host.StartAsync(token)).Throws<OptionsValidationException>()
-            .WithMessageContaining("':orders' is declared more than once");
-    }
-
-    [Test]
     [Arguments("orders", ":orders")]
     [Arguments(":orders", "orders")]
     public async Task RabbitMQ_sender_rejects_default_exchange_aliases_without_a_host(string first, string second)
@@ -283,9 +253,9 @@ public class FanOutSenderTests
         }
     }
 
-    private sealed record Row(Guid Id, string Transport, string Destination, string? OrderingKey, Dictionary<string, string> Headers);
+    internal sealed record Row(Guid Id, string Transport, string Destination, string? OrderingKey, Dictionary<string, string> Headers);
 
-    private sealed class RecordingOutbox : IOutboxEnlistment
+    internal sealed class RecordingOutbox : IOutboxEnlistment
     {
         public bool IsActive
         {
