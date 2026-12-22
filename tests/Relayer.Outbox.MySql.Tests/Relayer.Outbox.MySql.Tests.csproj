@@ -12,6 +12,7 @@
     <Compile Include="../Shared/OutboxSchedulingContractTests.cs" Link="OutboxSchedulingContractTests.cs" />
     <Compile Include="../Shared/OutboxStoreContractTests.cs" Link="OutboxStoreContractTests.cs" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
+    <Compile Include="../Shared/LogCapture.cs" Link="LogCapture.cs" />
     <Compile Include="../Relayer.Outbox.PostgreSql.Tests/InitializeRelationalModel.cs" Link="InitializeRelationalModel.cs" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />

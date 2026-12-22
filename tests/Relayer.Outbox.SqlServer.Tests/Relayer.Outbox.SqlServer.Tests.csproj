@@ -13,6 +13,7 @@
     <Compile Include="../Shared/BatchInboxContractTests.cs" Link="BatchInboxContractTests.cs" />
     <Compile Include="../Shared/EntityFrameworkCoreBatchInboxContractTests.cs" Link="EntityFrameworkCoreBatchInboxContractTests.cs" />
     <Compile Include="../Shared/DockerCommand.cs" Link="DockerCommand.cs" />
+    <Compile Include="../Shared/LogCapture.cs" Link="LogCapture.cs" />
     <Compile Include="../Relayer.Outbox.PostgreSql.Tests/InitializeRelationalModel.cs" Link="InitializeRelationalModel.cs" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
