@@ -131,7 +131,7 @@ public sealed class SharedDirectDispatchContractTests(SqlServerFixture database)
     private static OutboxRecord Record(byte value, string destination = "destination")
     {
         return new(Guid.CreateVersion7(),
-                "events", "dispatch.probe;v=1", new OutgoingMessage(destination, new byte[] { value }), DateTimeOffset.UtcNow);
+            "events", "dispatch.probe;v=1", new OutgoingMessage(destination, new byte[] { value }), DateTimeOffset.UtcNow);
     }
 
     [Test]
@@ -201,7 +201,14 @@ public sealed class SharedDirectDispatchContractTests(SqlServerFixture database)
         await using var fixture = new Fixture(ConnectionString, transport);
         await fixture.Start(10, 10, startWorker: false);
         var records = Enumerable.Range(0, 1100).Select(_ => Record(1)).ToArray();
-        await fixture.CommitAsync(records);
+
+        // SQL Server flushes its log for every generated seq value, so one 1,100-row bulk copy can pass SqlClient's
+        // 30-second limit on a slow disk. Each smaller commit gets its own limit.
+        foreach (var chunk in records.Chunk(100))
+        {
+            await fixture.CommitAsync(chunk);
+        }
+
         var store = new SqlServerOutboxStore(ConnectionString, fixture.Options);
         var claims = records.Select(row => new OutboxClaim(row.Id, Guid.NewGuid())).ToArray();
         var claimed = new bool[claims.Length];
@@ -287,7 +294,7 @@ public sealed class SharedDirectDispatchContractTests(SqlServerFixture database)
         public override Task<DispatchSession> OpenSessionAsync()
         {
             return Task.FromResult<DispatchSession>(
-                        new Session(_provider!.CreateAsyncScope(), connectionString));
+                new Session(_provider!.CreateAsyncScope(), connectionString));
         }
 
         public override async Task<Row[]> ReadRowsAsync()
@@ -302,7 +309,7 @@ public sealed class SharedDirectDispatchContractTests(SqlServerFixture database)
             while (await reader.ReadAsync())
             {
                 rows.Add(new(new Guid((byte[])reader.GetValue(0), bigEndian: true), reader.GetInt32(1),
-                    reader.IsDBNull(2) ? null : reader.GetString(2), !reader.IsDBNull(3), !reader.IsDBNull(4)));
+                        reader.IsDBNull(2) ? null : reader.GetString(2), !reader.IsDBNull(3), !reader.IsDBNull(4)));
             }
 
             return rows.ToArray();
