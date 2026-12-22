@@ -199,6 +199,11 @@ internal sealed class NatsDeadLetterManager : IDeadLetterManager
             throw new InvalidOperationException($"Cannot tell which messages belong to dead-letter subject '{source}' in NATS stream '{name}', because the stream's subject transform to '{transform!.Dest}' can store other subjects under '{subject}' too. Nothing was read or changed. Store each dead-letter subject under its own subject, or choose a DeadLetterEndpoint outside this transform.");
         }
 
+        if (NatsConsumerWorker.FindSourceOf(subject, stream.Info.Config) is { } origin)
+        {
+            throw new InvalidOperationException($"Cannot tell which messages belong to dead-letter subject '{source}' in NATS stream '{name}', because its source '{origin.Name}' can add messages under '{subject}' too. Nothing was read or changed. Limit the source with a filter or subject transform that excludes '{subject}', or store dead letters in a stream without this source.");
+        }
+
         return (stream, subject);
     }
 

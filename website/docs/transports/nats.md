@@ -193,6 +193,8 @@ A dead-letter subject that a stream transform rewrites works when the destinatio
 
 The call also fails if the transform can store another subject of the stream under the same stored subject. For example, a transform from `dead.*` to `archive.dead` merges `dead.orders` and `dead.billing`, so purging one would delete the messages of the other. Nothing is read or changed. Store each dead-letter subject under its own subject.
 
+The same applies if the stream has `Sources` and one of them can add messages under the stored subject. A source without a filter or subject transform can add any subject. Limit each source to subjects other than the dead-letter subject, for example with `FilterSubject = "orders.>"`, or store dead letters in a stream without sources.
+
 ### Permissions
 
 The connection needs permission to publish to these subjects, or to the equivalent ones under a custom JetStream API prefix:

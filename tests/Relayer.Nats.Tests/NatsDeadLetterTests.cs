@@ -721,6 +721,99 @@ public sealed class NatsDeadLetterTests
     }
 
     [Test]
+    public async Task Source_that_adds_messages_to_the_dead_letter_subject_is_rejected_before_anything_changes()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var origin = fixture.DeadStream + "-origin";
+        var other = fixture.Dead + ".origin";
+        await fixture.JetStream.CreateStreamAsync(new(origin, [other]), fixture.Token);
+        await fixture.JetStream.PublishAsync(other, "other", cancellationToken: fixture.Token);
+        await fixture.DeadAsync("own");
+
+        var stream = await fixture.JetStream.GetStreamAsync(fixture.DeadStream, cancellationToken: fixture.Token);
+        var config = stream.Info.Config;
+        config.Sources = [new()
+        {
+            Name = origin,
+            SubjectTransforms = [new()
+            {
+                Src = other,
+                Dest = fixture.Dead
+            }]
+        }];
+        await fixture.JetStream.UpdateStreamAsync(config, fixture.Token);
+
+        // The server stores the message of the other subject under the dead-letter subject.
+        while (stream.Info.State.Messages < 2)
+        {
+            await Task.Delay(20, fixture.Token);
+            await stream.RefreshAsync(fixture.Token);
+        }
+
+        foreach (var call in new Func<Task>[]
+        {
+            async () => await fixture.Manager.PeekAsync(fixture.Dead, cancellationToken: fixture.Token),
+            async () => await fixture.Manager.RedriveAsync(fixture.Dead, cancellationToken: fixture.Token),
+            async () => await fixture.Manager.PurgeAsync(fixture.Dead, cancellationToken: fixture.Token)
+        })
+        {
+            await Assert.That(call).Throws<InvalidOperationException>().WithMessageContaining($"its source '{origin}' can add messages");
+        }
+
+        await stream.RefreshAsync(fixture.Token);
+        await Assert.That(stream.Info.State.Messages).IsEqualTo(2L);
+        await Assert.That(await fixture.CountAsync(fixture.Created)).IsEqualTo(0L);
+    }
+
+    [Test]
+    // Without a filter or transform, the source delivers every subject of its origin.
+    [Arguments(null, null, null, null, null, true)]
+    [Arguments("orders.>", null, null, null, null, false)]
+    [Arguments("dead.*", null, null, null, null, true)]
+    [Arguments(null, "dead.b", "dead.a", null, null, true)]
+    [Arguments(null, "dead.b", "archive.b", null, null, false)]
+    [Arguments(null, "old.*", "dead.$1", null, null, true)]
+    [Arguments(null, "old.*", "{{wildcard(1)}}.a", null, null, true)]
+    [Arguments(null, "old.*", "archive.$1", null, null, false)]
+    // A transform without a destination only filters.
+    [Arguments(null, "dead.*", "", null, null, true)]
+    [Arguments(null, "orders.*", "", null, null, false)]
+    // The stream's own transform then applies to the sourced subject.
+    [Arguments("orders.>", null, null, "orders.*", "dead.a", true)]
+    [Arguments("orders.>", null, null, null, "dead.a", true)]
+    [Arguments("orders.>", null, null, "events.*", "dead.a", false)]
+    [Arguments("orders.>", null, null, "orders.*", "archive.$1", false)]
+    public async Task Source_of_the_stored_subject_is_detected(string? filter, string? from, string? to, string? streamFrom, string? streamTo,
+        bool found)
+    {
+        var config = new StreamConfig("dead", ["dead.a"])
+        {
+            SubjectTransform = streamTo is null ? null : new()
+            {
+                Src = streamFrom,
+                Dest = streamTo
+            },
+            // The first source matches only through a stream transform of every subject, so the second must be checked too.
+            Sources = [new()
+            {
+                Name = "unrelated",
+                FilterSubject = "unrelated"
+            }, new()
+            {
+                Name = "origin",
+                FilterSubject = filter,
+                SubjectTransforms = to is null ? null : [new()
+                {
+                    Src = from,
+                    Dest = to
+                }]
+            }]
+        };
+
+        await Assert.That(NatsConsumerWorker.FindSourceOf("dead.a", config) is not null).IsEqualTo(found);
+    }
+
+    [Test]
     public async Task Dead_letter_subject_that_cannot_be_located_is_reported()
     {
         await using var template = await Fixture.StartAsync(deadConfiguration: config => config.SubjectTransform = new()

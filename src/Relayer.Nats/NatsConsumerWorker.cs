@@ -147,13 +147,39 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
             return true;
         }
 
-        // A mapping function can produce several tokens, so it is treated as matching the rest of the subject.
-        var produced = string.Join('.', destination.Split('.').Select(static token =>
-            !IsTemplate(token) ? token : token.StartsWith('$') ? "*" : ">"));
-
         // Two patterns can both be wider than the subject and still have only the subject in common, such as orders.* and *.dead.
-        return SubjectsOverlap(storedSubject, produced) &&
+        return SubjectsOverlap(storedSubject, GetProducedPattern(destination)) &&
             captured.Any(item => IntersectSubjects(item, source) is { } common && common != subject);
+    }
+
+    // The first source that can add messages under the stored subject, or null. Its messages do not pass the stream's subjects.
+    // A source that keeps the subject counts too, because its origin can already have stored another subject under it.
+    internal static StreamSource? FindSourceOf(string storedSubject, StreamConfig config)
+    {
+        return config.Sources?.FirstOrDefault(origin => GetDeliveredPatterns(origin).Any(delivered =>
+            SubjectsOverlap(storedSubject, delivered) ||
+            (config.SubjectTransform is { Dest: { Length: > 0 } destination } transform &&
+                (transform.Src is not { Length: > 0 } source || SubjectsOverlap(delivered, source)) &&
+                SubjectsOverlap(storedSubject, GetProducedPattern(destination)))));
+    }
+
+    // The subjects that a source delivers. Its transforms are also its filters, and one without a destination only filters.
+    private static IEnumerable<string> GetDeliveredPatterns(StreamSource origin)
+    {
+        if (origin.SubjectTransforms is { Count: > 0 } transforms)
+        {
+            return transforms.Select(static item => item.Dest is { Length: > 0 } destination ? GetProducedPattern(destination)
+                : item.Src is { Length: > 0 } source ? source : ">");
+        }
+
+        return [origin.FilterSubject is { Length: > 0 } filter ? filter : ">"];
+    }
+
+    // A mapping function can produce several tokens, so it is treated as matching the rest of the subject.
+    private static string GetProducedPattern(string destination)
+    {
+        return string.Join('.', destination.Split('.').Select(static token =>
+            !IsTemplate(token) ? token : token.StartsWith('$') ? "*" : ">"));
     }
 
     private static bool IsTemplate(string token)
