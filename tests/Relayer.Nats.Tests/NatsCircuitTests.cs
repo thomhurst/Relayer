@@ -260,11 +260,12 @@ public sealed class NatsCircuitTests
         var transport = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats");
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Control.Gate = release.Task.WaitAsync(token);
+        // Set before the first message, whose handler can still be deciding whether to fail after it reports its value.
+        fixture.Control.FailingValues = [2];
         await host.StartAsync(token);
         await fixture.WaitForPullsAsync(2, token);
         await fixture.PublishAsync(1, 1, token);
         await Assert.That(await fixture.Control.Values.Reader.ReadAsync(token)).IsEqualTo(1);
-        fixture.Control.Failing = true;
         await fixture.PublishAsync(2, 1, token);
         await Assert.That(await fixture.Control.Values.Reader.ReadAsync(token)).IsEqualTo(2);
 
@@ -281,7 +282,7 @@ public sealed class NatsCircuitTests
         }
 
         await WaitForReturnedAsync(returned, 1, token);
-        fixture.Control.Failing = false;
+        fixture.Control.FailingValues = [];
         release.SetResult();
         fixture.Clock.Recovery.Fire();
         await Assert.That(await fixture.Control.Values.Reader.ReadAsync(token)).IsEqualTo(2);
@@ -689,7 +690,7 @@ public sealed class NatsCircuitTests
             control.Values.Writer.TryWrite(message.Value);
             await barrier.WaitAsync(cancellationToken);
 
-            if (control.Failing)
+            if (control.Failing || control.FailingValues.Contains(message.Value))
             {
                 throw new TimeoutException("dependency unavailable");
             }
@@ -767,7 +768,6 @@ public sealed class NatsCircuitTests
             }
         }
 
-        // Only batch handlers use these values.
         internal int[] FailingValues
         {
             get
