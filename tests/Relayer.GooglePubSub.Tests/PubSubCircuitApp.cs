@@ -195,6 +195,12 @@ internal sealed class PubSubCircuitApp : IAsyncDisposable
         return WaitAsync(() => Calls.PullsStopped == pauses && Calls.Returned >= pauses && Clock.IsBreakPending, token);
     }
 
+    // The client ignores a failed acknowledgement request, so report the failure here instead of a missing count.
+    internal Task WaitForAcknowledgementsAsync(int count, CancellationToken token)
+    {
+        return WaitAsync(() => Calls.AcknowledgeFailure is { } failure ? throw failure : Calls.Acknowledged == count, token);
+    }
+
     internal static async Task WaitAsync(Func<bool> condition, CancellationToken token)
     {
         while (!condition())
@@ -306,6 +312,7 @@ internal sealed class PubSubCircuitCalls : Interceptor
 {
     private readonly ConcurrentQueue<CancellationToken> _pulls = new();
     private int _acknowledged;
+    private Exception? _acknowledgeFailure;
     private int _returned;
     private int _returnedWhilePulling;
     private readonly Lock _returnOrder = new();
@@ -316,6 +323,14 @@ internal sealed class PubSubCircuitCalls : Interceptor
     {
         get;
     } = new();
+
+    // Acknowledgements confirmed when each pull stream opened.
+    internal ConcurrentQueue<int> AcknowledgedAtPull
+    {
+        get;
+    } = new();
+
+    internal Exception? AcknowledgeFailure => Volatile.Read(ref _acknowledgeFailure);
 
     internal int PullsStopped => _pulls.Count(static pull => pull.IsCancellationRequested);
 
@@ -358,9 +373,19 @@ internal sealed class PubSubCircuitCalls : Interceptor
 
     private async Task<T> AcknowledgeAsync<T>(Task<T> response, int count)
     {
-        var result = await response;
-        Interlocked.Add(ref _acknowledged, count);
-        return result;
+        try
+        {
+            var result = await response;
+            Interlocked.Add(ref _acknowledged, count);
+            return result;
+        }
+        // The client retries only this status.
+        catch (RpcException failure) when (failure.StatusCode != StatusCode.Unavailable)
+        {
+            Volatile.Write(ref _acknowledgeFailure,
+                new InvalidOperationException($"An acknowledgement request failed after {Acknowledged} acknowledgements.", failure));
+            throw;
+        }
     }
 
     private async Task<T> ReturnAsync<T>(Task previous, Func<AsyncUnaryCall<T>> send, int count)
@@ -374,6 +399,7 @@ internal sealed class PubSubCircuitCalls : Interceptor
     public override AsyncDuplexStreamingCall<TRequest, TResponse> AsyncDuplexStreamingCall<TRequest, TResponse>(
         ClientInterceptorContext<TRequest, TResponse> context, AsyncDuplexStreamingCallContinuation<TRequest, TResponse> continuation)
     {
+        AcknowledgedAtPull.Enqueue(Acknowledged);
         _pulls.Enqueue(context.Options.CancellationToken);
         var call = continuation(context);
         return new(new Writer<TRequest>(call.RequestStream, this), call.ResponseStream, call.ResponseHeadersAsync, call.GetStatus, call.GetTrailers, call.Dispose);

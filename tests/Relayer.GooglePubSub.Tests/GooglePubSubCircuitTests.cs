@@ -171,9 +171,14 @@ public sealed class GooglePubSubCircuitTests
 
         release.SetResult();
         await Assert.That(await app.Control.Values.Reader.ReadAsync(token)).IsEqualTo(2);
+        await app.WaitForAcknowledgementsAsync(2, token);
         await app.Host.StopAsync(token);
         await Assert.That(app.Calls.Acknowledged).IsEqualTo(2);
+        // The recovery subscriber opened its stream only after message 1 was acknowledged.
+        await Assert.That(app.Calls.AcknowledgedAtPull.Take(2)).IsEquivalentTo(new[] { 0, 1 }, CollectionOrdering.Matching);
         await Assert.That(app.Calls.Returned).IsEqualTo(1);
+        // A lost acknowledgement would deliver its message again.
+        await Assert.That(app.Control.Values.Reader.TryRead(out _)).IsFalse();
     }
 
     [Test]
@@ -289,7 +294,7 @@ public sealed class GooglePubSubCircuitTests
         await app.PublishAsync(token, (2, ""));
         await app.Host.StartAsync(token);
         await Assert.That(await app.Control.Values.Reader.ReadAsync(token)).IsEqualTo(2);
-        await PubSubCircuitApp.WaitAsync(() => app.Calls.Acknowledged == 2, token);
+        await app.WaitForAcknowledgementsAsync(2, token);
         await app.Host.StopAsync(token);
         await Assert.That(await app.CountDeadLettersAsync(token)).IsEqualTo(1);
         await Assert.That(app.States.ToArray()).IsEquivalentTo(new[] { 0 });

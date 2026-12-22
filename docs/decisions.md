@@ -124,7 +124,9 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D112](#d112-rabbitmq-dead-letter-management-holds-one-unacknowledged-batch) | RabbitMQ dead-letter management holds one unacknowledged batch | Accepted |
 | [D113](#d113-sqs-batch-handlers-take-the-messages-of-one-native-receive) | SQS batch handlers take the messages of one native receive | Accepted |
 | [D114](#d114-sqs-dead-letter-management-hides-one-bounded-batch) | SQS dead-letter management hides one bounded batch | Accepted |
+| [D115](#d115-jetstream-dead-letter-management-reads-by-sequence-and-records-the-original-subject) | JetStream dead-letter management reads by sequence and records the original subject | Accepted |
 | [D116](#d116-nats-batch-handlers-take-native-fetches) | NATS batch handlers take native fetches | Accepted |
+| [D117](#d117-rabbitmq-batch-handlers-collect-copied-deliveries) | RabbitMQ batch handlers collect copied deliveries | Accepted |
 | [D118](#d118-pubsub-dead-letter-management-holds-one-bounded-batch) | Pub/Sub dead-letter management holds one bounded batch | Accepted |
 
 ---
@@ -151,13 +153,15 @@ To change a decision, add a new entry that supersedes it rather than editing his
 
 **Decision.** Target `net10.0` (current LTS) and each later release, currently `net11.0`, with the latest C# language version. Libraries and tests multi-target both; the `net11.0` builds opt in to runtime async (`<Features>runtime-async=on</Features>`). The source generator targets `netstandard2.0`, as Roslyn requires. Methods that use `PoolingAsyncValueTaskMethodBuilder` carry `[RuntimeAsyncMethodGeneration(false)]`: runtime async ignores `[AsyncMethodBuilder]`, so without the opt-out those methods would stop pooling and allocate on every suspension. Benchmarks and samples stay on `net10.0`: BenchmarkDotNet 0.15.8 does not run on .NET 11, and 0.16.0-preview.2 fails to compile the gate benchmarks, so the regression gate still measures the `net10.0` build.
 
-**Consequences.** We can use modern BCL APIs freely. Users on .NET 8 cannot adopt Relayer. Building the repository needs the .NET 11 SDK, and running the tests needs the .NET 10 and .NET 11 runtimes. CI runs the test suite and the Native AOT smoke tests on both targets. Runtime async is still a preview feature, so the `net11.0` assets depend on it staying compatible within .NET 11.
+**Consequences.** We can use modern BCL APIs freely. Users on .NET 8 cannot adopt Relayer. Building the repository needs the .NET 11 SDK, and running the tests needs the .NET 10 and .NET 11 runtimes. CI builds both targets everywhere. It runs the test suite and the Native AOT smoke tests on both targets on `main` and on pull requests that change `Directory.Packages.props`, and on `net11.0` only on other pull requests (amended 2026-12). That saves a runner per pull request, but a failure specific to `net10.0` can surface after the merge. Runtime async is still a preview feature, so the `net11.0` assets depend on it staying compatible within .NET 11.
 
 ## D3. MIT licence, permanently
 
 **Context.** MassTransit v9 and MediatR moved to commercial licences, and NServiceBus is costly. Users are actively looking for permissive alternatives.
 
 **Decision.** MIT. No dual licensing and no commercial-only features in this repository.
+
+**Consequences.** Comparison benchmarks use only packages that run without a commercial licence key, so CI and any contributor can reproduce them. MassTransit stays on 8.x, its last Apache-2.0 major version, and `renovate.json` blocks v9 (amended 2026-12).
 
 ## D4. Explicit registration, source generation, no reflection
 
@@ -345,6 +349,7 @@ Superseded by [D24](#d24-capabilities-are-valued-and-declared-per-endpoint).
   - pipeline build under 50 ms for 100 handlers.
 - BenchmarkDotNet suites run in CI, and a regression fails the build.
 - Amended 2026-11: the regression gate is an advisory workflow, not part of the required `CI Passed` check. It runs on every push to `main`, on demand, and on pull requests labelled `performance` or that change the gate. Running three full benchmark passes on every PR was slow and failed for reasons unrelated to the change (harness builds against `main`, allocation noise), which blocked merges without catching regressions.
+- Amended 2026-12: the gate runs nightly on `main` instead of on every push, and on pull requests only through the `performance` label. The next merge cancelled 80 of the last 100 push runs, so they used runners without producing a result. A nightly run compares with the commit that the previous nightly run measured, so a regression maps to a day of commits instead of one.
 - Amended 2026-11 (#155): verified byte-identical comparison inputs make throughput and allocation differences inconclusive execution variation, with all timings, confidence bounds and allocation totals retained. Separate benchmark processes can produce separated confidence intervals without a source change. Changed or unverified inputs keep the 5% throughput and 0.5 B/op regression thresholds; invalid inputs and the absolute 50 ms startup budget still fail. This classification does not establish the raw-client or zero-allocation budgets. Only explicitly documented non-build tooling is excluded from verification; unknown inputs remain hashed.
 
 ## D19. Dependency policy
@@ -983,6 +988,11 @@ while it reads the outbox again. No move can then hide the message between reads
 because it would also cover the next row, which an ordered worker can lock for a whole native send. Workers lock their
 lease for that time too, so this path reads lane details uncommitted and skips uncommitted inbox receipts. Only a lookup
 of the message being sent waits for the send.
+The lookup locks the dead table before the outbox, and a worker that records a final failure locks them in the opposite
+order, so they can deadlock (#2290). The lookup has the lower deadlock priority. SqlClient's native retry provider runs it
+again for error 1205 only, up to four attempts in total, which is the budget of the EF Core conflict strategy. The
+provider wraps the whole read, because `SqlCommand.RetryLogicProvider` does not cover errors raised while later results
+are read.
 
 **SQL Server sent history (#2263).** The options, the stored columns and the cleanup match PostgreSQL. Completion uses
 SQL Server's `DELETE ... OUTPUT deleted.id, deleted.destination INTO`, so one statement deletes the row and records it, and
@@ -2651,6 +2661,26 @@ Implements `IDeadLetterManager` for Amazon SQS (#2262).
 
 **Alternative rejected.** A random deduplication ID for each redrive also avoids the five-minute window, but a repeated redrive after a failed delete would then deliver the message twice.
 
+## D115. JetStream dead-letter management reads by sequence and records the original subject
+
+Implements `IDeadLetterManager` for NATS JetStream (#2267).
+
+**Context.** A stream is a log that can be read without taking messages. NATS.Client.JetStream 3.4.1 provides `INatsJSStream.GetAsync` (the next message of a subject from a sequence), `DeleteMessageAsync` and `PurgeAsync` with a subject and an exclusive sequence. It has nothing that moves a message. A consumer can filter on wildcards or several subjects, so a failure copy alone does not say where its message came from.
+
+**Decision.** The manager uses those native calls on the transport's connection and adds no consumer.
+
+- **Sources.** A source is a configured `DeadLetterEndpoint` subject. Consumers can share one, unlike on Kafka and RabbitMQ, because each message names its own destination. `DeadLetterSource.Destination` therefore names the consumers' streams.
+- **Original subject.** Every failure copy carries the subject on which the consumer received the message, in the `relayer.failure.subject` header. Each new failure replaces it. For a copy without the header, redrive uses the consumer filter when it is one literal subject. Otherwise the message stays in place and the error says why. Any publisher to the dead-letter subject can write the header, so redrive accepts only a subject that a consumer of this source can receive: the consumer's stream must capture it, and the subject under which that stream stores it must match the consumer's filter. A wildcard does not include subjects that start with `$`. A mirror or a stream with sources does not list the subjects of its origin, so the consumer needs a filter whose first token is not a wildcard, and the transforms of the mirror or source and of the stream that captures the subject must leave it unchanged. The stream that captures the subject must also be an origin of the consumer's stream, directly or through other mirrors and sources. Redrive sends the name of the accepting stream as the native `Nats-Expected-Stream` header, so JetStream rejects the message if the subject has moved. An origin in another account or domain is not visible, so only that name is checked, and the call fails when there are several such origins. Without this check, a forged header could make the application publish to a subject that its sender may not use, such as the JetStream API.
+- **Stored subject.** The manager finds the stream that captures the subject and applies D91's rule for a stream subject transform. A template destination is an error, as at startup. So is a transform that can store another captured subject under the same stored subject, because a purge or redrive would also take that subject's messages. A source of that stream that can add messages under the stored subject is an error for the same reason. This includes a source that keeps the subject, because its origin can already have stored another subject under it, and an origin in another account or domain is not visible.
+- **Cursor and identity.** The stream sequence is the cursor and the message ID. Failure copies have no native message ID, and a malformed message can lack a CloudEvents ID.
+- **Redrive.** The message is published like a failure copy: creation context kept, publish controls removed, except for the new `Nats-Expected-Stream`. It is deleted after JetStream accepts the new message, and that delete is not cancelled. The call stops at the stream's last sequence when it started, so a message that fails again at once is not examined twice.
+- **Purge.** The manager reads up to the requested number of messages to find the last sequence, then sends one native purge for the subject up to it.
+- **Denied operations.** A stream with `DenyDelete`, `DenyPurge` or `Sealed` is rejected before anything changes. Otherwise each redrive would add a copy and keep the original.
+
+**Alternatives rejected.** A temporary consumer would also read the messages, but needs more permissions and leaves state on the server until it expires. `GetDirectAsync` needs `AllowDirect` on the stream, and a replica can return old data. A fixed `Nats-Msg-Id` for each redrive would suppress a deliberate second redrive as a duplicate.
+
+**Consequences.** Every consumer whose filter matches the subject receives a redriven message. A consumer's stream with a subject transform delivers the rewritten subject, so that is the subject which Relayer records. Publishing that subject applies the transform again. If the stream does not capture it, or the consumer's filter does not match the result, the redrive fails and the message stays. A template destination also fails, because Relayer leaves its evaluation to JetStream. The header is written only when a message fails, so normal message handling does not change.
+
 ## D116. NATS batch handlers take native fetches
 
 Extends D28 to NATS JetStream consumers (#2268).
@@ -2670,6 +2700,26 @@ Extends D28 to NATS JetStream consumers (#2268).
 **Consequences.** `AckWait` must cover the wait and the handling of the whole batch. A failure that escapes the failure pipeline, such as a dead-letter copy that cannot be written, leaves the whole batch to `AckWait`. A message that the server sends in the moment that a stop cancels an idle wait also returns after `AckWait`.
 
 **Alternatives rejected.** `BatchReceiveExecutor` would cap the batch at the endpoint's `MaxBatchSize`. For NATS that is the publish window of 64 and has no meaning for a fetch. Its remaining work, the choice between native and client-side batching, does not apply, because NATS always has a native fetch. Filling a batch from `ConsumeAsync` would add a timer and a buffer that the native fetch already has.
+
+## D117. RabbitMQ batch handlers collect copied deliveries
+
+Implements `IBatchHandler<TMessage>` for RabbitMQ queue consumers (#2269).
+
+**Context.** RabbitMQ.Client 7.3.0 delivers one message for each callback and has no batch receive. It reuses the body memory when the callback returns, and a dispatcher with a concurrency of one does not deliver the next message before then. The core's `BatchReceiveExecutor` collects single messages up to a size and a wait.
+
+**Decision.** Native callbacks copy each message into a queue and return. The core executor collects batches from that queue, and the core batch pipeline (D28) processes them.
+
+- **Body.** The callback copies the body into pooled storage, which the batch returns after it settles. Holding the callback instead would need one native dispatcher for each message of a batch, and parallel dispatchers do not keep the queue order. Single-message consumers keep reading the native memory. The callback passes the copy to the native consumer, which creates one `BasicDeliverEventArgs` for each delivery, as it does for a single message. That object is immutable and handlers can read it through `RabbitMqDelivery`, so it is not pooled.
+- **Concurrency.** `Concurrency` sets the number of batches that run at once. `ConsumerDispatchConcurrency` must stay 1, so that messages are collected in queue order. One worker collects at a time, so each batch holds consecutive messages.
+- **Prefetch.** Startup rejects a `PrefetchCount` below the batch size times `Concurrency`, because such batches could never fill. Zero, the native value for no limit, is accepted. Relayer does not raise the value itself, because it cannot tell the default from a chosen value.
+- **Acknowledgement.** Each message is acknowledged separately. With `multiple: true`, one acknowledgement would also cover earlier messages that failed or that another batch still holds.
+- **Recovery.** Delivery tags keep rising across recovery, and the client ignores settlement of tags from a lost channel. When the recovered subscription starts, messages up to the last received tag are dropped before a handler sees them, because the broker delivers them again.
+- **Closed channel.** When the broker closes only the channel, the native client does not recover it. The native `ChannelShutdownAsync` event then fails the consumer at once, as for a single-message consumer (#2283). Workers that wait for messages or run handlers would not notice.
+- **Failure outside the failure pipeline.** When a dead-letter copy or an acknowledgement fails, the messages that were not settled return to the queue after the same one-second backoff as a single message. The batch pipeline reports which ones were settled, because settling a message twice makes the broker close the channel.
+- **Stop.** Collection ends at once, running batches finish, and one `basic.nack` with `multiple: true` returns the rest. Every other message of the channel is settled by then. Closing the channel would return them too, but newer brokers count that toward a quorum queue's delivery limit (D112).
+- **Circuit breaker.** Startup rejects it, because the core circuit admits and holds single deliveries, as on Kafka (D99).
+
+**Consequences.** A batch that was filling when the connection dropped can be smaller, because the dropped messages had taken up room in it. Single-message consumers keep their path and its cost.
 
 ## D118. Pub/Sub dead-letter management holds one bounded batch
 

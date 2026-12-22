@@ -12,11 +12,28 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
     : NatsHeaders(new Dictionary<string, StringValues>(16, caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase)),
       INatsSerializeWithContext<ReadOnlyMemory<byte>>
 {
+    // Names the subject on which the consumer received a message. Written only to its failure copy.
+    internal const string OriginalSubject = "relayer.failure.subject";
+
     private readonly StringComparison _comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
     private int _expectedCount;
     internal bool IsFailureCopy;
+    // The stream that must accept a redriven message.
+    internal string? ExpectedStream;
     internal StringValues TraceParent;
     internal StringValues TraceState;
+
+    // Publish controls belong to the original send, including headers JetStream can read as a schedule purge.
+    internal static bool IsPublishControl(string name)
+    {
+        return string.Equals(name, "Nats-Msg-Id", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("Nats-Expected-", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Nats-Rollup", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Nats-TTL", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Nats-Schedule", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("Nats-Schedule-", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Nats-Scheduler", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal void Prepare(in OutgoingMessage message)
     {
@@ -64,6 +81,11 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
             headers.Remove("Nats-Expected-Last-Sequence");
             headers.Remove("Nats-Expected-Last-Subject-Sequence");
             headers.Remove("Nats-Expected-Last-Subject-Sequence-Subject");
+
+            if (ExpectedStream is not null)
+            {
+                headers["Nats-Expected-Stream"] = ExpectedStream;
+            }
         }
         else if (TraceParent.Count == 0 && TraceState.Count == 0 && headers.Count == _expectedCount)
         {
@@ -97,6 +119,7 @@ internal sealed class NatsPublishHeaders(bool caseSensitive)
         Clear();
         _expectedCount = 0;
         IsFailureCopy = false;
+        ExpectedStream = null;
         TraceParent = default;
         TraceState = default;
     }

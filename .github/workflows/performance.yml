@@ -1,11 +1,11 @@
 name: Performance
 
 # The benchmark regression gate is advisory: it is not part of `CI Passed`, so it never blocks a
-# merge. It runs on every push to main (comparing with the previous main head), on demand, and on
-# ready pull requests that carry the `performance` label or change the gate itself.
+# merge. It runs nightly on main (comparing with the commit the previous nightly run measured), on
+# demand, and on ready pull requests that carry the `performance` label.
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: '0 2 * * *' # Daily, 02:00 UTC
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled]
@@ -22,7 +22,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -39,42 +38,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  scope:
-    name: Decide whether to benchmark
-    if: >-
-      inputs.nats_native != true
-      && (github.event_name != 'pull_request'
-          || (github.event.pull_request.draft == false
-              && (github.event.action != 'labeled' || github.event.label.name == 'performance')))
+  previous-nightly:
+    name: Find the previous nightly commit
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
     outputs:
-      run: >-
-        ${{ github.event_name != 'pull_request'
-        || contains(github.event.pull_request.labels.*.name, 'performance')
-        || steps.filter.outputs.gate == 'true' }}
+      sha: ${{ steps.previous.outputs.sha }}
     steps:
-      - name: Filter changed paths
-        id: filter
-        if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
-        with:
-          filters: |
-            gate:
-              - 'benchmarks/Relayer.Benchmarks/RegressionGate/**'
-              - 'benchmarks/Relayer.Benchmarks/Program.cs'
-              - 'benchmarks/Relayer.Benchmarks/Relayer.Benchmarks.csproj'
-              - '.github/scripts/benchmark_gate.py'
-              - '.github/scripts/test_benchmark_gate.py'
-              - '.github/scripts/pin_benchmark_version.py'
-              - '.github/scripts/retain_benchmark_evidence.py'
-              - '.github/scripts/test_retain_benchmark_evidence.py'
-              - '.github/workflows/performance.yml'
+      # A cancelled run measured nothing, so the next one still covers its commits.
+      - name: Find the previous nightly commit
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/performance.yml/runs?event=schedule&branch=main&status=completed&per_page=50" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].head_sha // ""')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Previous nightly commit: ${sha:-none}"
 
   performance:
     name: Performance regression gate
-    needs: scope
-    if: needs.scope.outputs.run == 'true'
+    needs: previous-nightly
+    # `previous-nightly` is skipped except on a schedule. A night without new commits has nothing to
+    # compare.
+    if: >-
+      !cancelled() && inputs.nats_native != true
+      && (github.event_name != 'schedule'
+          || (needs.previous-nightly.result == 'success' && needs.previous-nightly.outputs.sha != github.sha))
+      && (github.event_name != 'pull_request'
+          || (github.event.pull_request.draft == false
+              && contains(github.event.pull_request.labels.*.name, 'performance')
+              && (github.event.action != 'labeled' || github.event.label.name == 'performance')))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -84,20 +81,21 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      # Pin main once. Pull requests compare to their target snapshot; pushes compare to the
-      # previous main head. Manual runs compare the selected head to the current main snapshot.
+      # Pin main once. Pull requests compare to their target snapshot; nightly runs compare to the
+      # previous nightly commit, or to main a day earlier when there is none. Manual runs compare
+      # the selected head to the current main snapshot.
       - name: Pin comparison commits
         id: commits
         working-directory: candidate
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          PREVIOUS_NIGHTLY: ${{ needs.previous-nightly.outputs.sha }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             baseline="$PR_BASE"
-          elif [ "$EVENT_NAME" = push ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
-            baseline="$PUSH_BEFORE"
+          elif [ "$EVENT_NAME" = schedule ]; then
+            baseline="${PREVIOUS_NIGHTLY:-$(git rev-list -1 --before='1 day ago' HEAD)}"
           else
             baseline="$(git rev-parse origin/main)"
           fi

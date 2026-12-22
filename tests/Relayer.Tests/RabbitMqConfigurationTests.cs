@@ -240,6 +240,60 @@ public class RabbitMqConfigurationTests
         await Assert.That(() => provider.GetRequiredService<ITransport>()).Throws<Exception>();
     }
 
+    [Test]
+    [Arguments(6, 2, 3)]
+    [Arguments(0, 2, 3)]
+    [Arguments(65535, 1, 65535)]
+    public async Task Batch_handler_is_accepted_when_the_prefetch_count_can_fill_its_batches(int prefetch, int concurrency, int size)
+    {
+        var transport = ResolveBatch(consumer =>
+        {
+            consumer.Options.PrefetchCount = (ushort)prefetch;
+            consumer.Concurrency(concurrency).Batch(size, TimeSpan.Zero).Handler<SampleBatchHandler>();
+        });
+        await Assert.That(transport.Name).IsEqualTo("rabbit");
+    }
+
+    [Test]
+    public async Task Unsupported_batch_declarations_fail_before_connecting_and_name_the_fix()
+    {
+        await Assert.That(() => ResolveBatch(static consumer => consumer.Handler<SampleBatchHandler>()))
+            .Throws<InvalidOperationException>().WithMessageContaining("Add Batch(maxSize, maxWait)");
+        await Assert.That(() => ResolveBatch(static consumer => consumer.Batch(2, TimeSpan.Zero).Handler<SampleHandler>()))
+            .Throws<InvalidOperationException>().WithMessageContaining("Batch requires exactly one IBatchHandler<TMessage>");
+        await Assert.That(() => ResolveBatch(static consumer => consumer.Batch(2, TimeSpan.Zero).Handler<SampleBatchHandler>()))
+            .Throws<InvalidOperationException>().WithMessageContaining("Set PrefetchCount to at least 2.");
+        await Assert.That(() => ResolveBatch(static consumer =>
+        {
+            consumer.Options.PrefetchCount = 5;
+            consumer.Concurrency(2).Batch(3, TimeSpan.Zero).Handler<SampleBatchHandler>();
+        })).Throws<InvalidOperationException>().WithMessageContaining("Set PrefetchCount to at least 6.");
+        await Assert.That(() => ResolveBatch(static consumer =>
+        {
+            consumer.Options.PrefetchCount = ushort.MaxValue;
+            consumer.Concurrency(2).Batch(40_000, TimeSpan.Zero).Handler<SampleBatchHandler>();
+        })).Throws<InvalidOperationException>().WithMessageContaining("Lower the batch size or Concurrency");
+        await Assert.That(() => ResolveBatch(static consumer =>
+        {
+            consumer.Options.PrefetchCount = 4;
+            consumer.Options.ChannelOptions = new(false, false, consumerDispatchConcurrency: 2);
+            consumer.Concurrency(2).Batch(2, TimeSpan.Zero).Handler<SampleBatchHandler>();
+        })).Throws<InvalidOperationException>().WithMessageContaining("set ChannelOptions.ConsumerDispatchConcurrency to 1");
+        await Assert.That(() => ResolveBatch(static consumer =>
+        {
+            consumer.Options.PrefetchCount = 2;
+            consumer.Options.CircuitBreaker = new();
+            consumer.Batch(2, TimeSpan.Zero).Handler<SampleBatchHandler>();
+        })).Throws<NotSupportedException>().WithMessageContaining("remove CircuitBreaker or use IHandler<TMessage> without Batch");
+    }
+
+    private static ITransport ResolveBatch(Action<ConsumerBuilder<RabbitMqConsumerOptions>> configure)
+    {
+        var services = new ServiceCollection();
+        services.AddRelayer(builder => builder.RabbitMQ("rabbit", rabbit => rabbit.Consume("orders", configure)));
+        return services.BuildServiceProvider().GetRequiredService<ITransport>();
+    }
+
     internal static ServiceProvider Provider(Action<RabbitMqTransportOptions> configure)
     {
         var services = new ServiceCollection();
@@ -249,6 +303,14 @@ public class RabbitMqConfigurationTests
 
     [Message("rabbitmq.configuration.sample")]
     public sealed record Sample;
+
+    public sealed class SampleBatchHandler : IBatchHandler<Sample>
+    {
+        public ValueTask<BatchResult> HandleAsync(Batch<Sample> batch, CancellationToken cancellationToken)
+        {
+            return new(BatchResult.Success);
+        }
+    }
 
     public sealed class SampleHandler : IHandler<Sample>
     {

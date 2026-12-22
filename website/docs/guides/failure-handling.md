@@ -270,7 +270,7 @@ Every receive counts as a delivery attempt, so check these settings before you e
 
 ### RabbitMQ
 
-RabbitMQ queue consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
+RabbitMQ queue consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/rabbitmq.md#batch-handlers):
 
 ```csharp
 rabbit.Consume("orders", consumer =>

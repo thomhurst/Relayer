@@ -16,12 +16,13 @@ The gate is the advisory `Performance` workflow
 (`.github/workflows/performance.yml`). It is not part of `CI Passed` and never
 blocks a merge. It runs:
 
-- on every push to `main`, comparing with the previous `main` head;
+- nightly on `main`, comparing with the commit that the previous nightly run
+  measured. A night without new commits is skipped;
 - on demand from the Actions tab (`workflow_dispatch`);
 - on ready pull requests labelled `performance`. Add the label when a change can
-  move per-message cost; adding it starts a run;
-- on ready pull requests that change the gate itself: `RegressionGate/`,
-  `Program.cs`, the benchmark project file, the gate scripts or the workflow.
+  move per-message cost, or changes the gate itself (`RegressionGate/`,
+  `Program.cs`, the benchmark project file, the gate scripts or the workflow).
+  Adding it starts a run.
 
 When a comparison fails, the job reruns only the failed cases once, as part of
 the same run (see [CI thresholds and evidence](#ci-thresholds-and-evidence)). A
@@ -196,8 +197,8 @@ Neither a relative regression pass nor a single local timing result proves the
 
 ## CI thresholds and evidence
 
-Draft PRs never run the gate. PRs use their pinned target commit as baseline; pushes to `main` use its previous
-head. Manual runs use the current `main` snapshot. All executions use the
+Draft PRs never run the gate. PRs use their pinned target commit as baseline; nightly runs use the
+commit that the previous nightly run measured. Manual runs use the current `main` snapshot. All executions use the
 candidate harness and SDK on one runner, in a fixed **baseline, candidate,
 baseline** sequence, with separate artifact directories. The second baseline
 always runs, regardless of the first measurements. This exposes drift between

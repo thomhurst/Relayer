@@ -1,12 +1,6 @@
 name: RabbitMQ receive comparison
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/rabbitmq-receive.yml'
-      - 'scripts/Compare-RabbitMqReceive.ps1'
-      - 'benchmarks/Receive/**'
-      - 'Directory.Packages.props'
 
 permissions:
   contents: read

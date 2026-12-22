@@ -83,7 +83,7 @@ Relayer owns these boundaries across adapters where implemented. Use the `Relaye
 | `create`, `send` | Preserve one creation context per message. Outbox enqueue creates it. Dispatch links to it. A logical batch send can link multiple contexts and span several calls. |
 | `messaging.client.sent.messages` | Count messages attempted at native send, including failed calls. Enqueueing an outbox row contributes zero. |
 | `messaging.client.operation.duration` | Seconds per timed native operation through success or failure, including SDK retries. Count separate calls after splitting. |
-| `process`, `messaging.client.consumed.messages`, `messaging.process.duration` | Single-message pipeline counts one delivery and measures seconds through immediate retries and inline settlement. Batch processing uses one linked span. Single-message recorders do not supply batch metrics. Kafka batch consumers still count dead-lettered messages. |
+| `process`, `messaging.client.consumed.messages`, `messaging.process.duration` | Single-message pipeline counts one delivery and measures seconds through immediate retries and inline settlement. Batch processing uses one linked span. Single-message recorders do not supply batch metrics. Kafka, Amazon SQS, NATS JetStream and RabbitMQ batch consumers still count dead-lettered messages. |
 | `settle` | One span per instrumented disposition or shared commit. Skip automatic settlement after manual success. Keep amortized work outside individual process durations. A span alone does not imply a duration metric. |
 | `relayer.*` | Application retries, durable dead-letter outcomes, critical time, inbox, circuit and outbox state belong to the component performing the work. SDK retries and queue depth cannot measure these. |
 

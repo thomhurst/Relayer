@@ -62,6 +62,9 @@ jobs:
     outputs:
       tooling: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.tooling }}
       website: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.website }}
+      # Pull requests test net11.0 only, to save a runner. Package versions can differ per
+      # framework, so a pull request that changes them tests both, as main always does.
+      frameworks: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.packages == 'true') && '["net10.0", "net11.0"]' || '["net11.0"]' }}
     steps:
       - name: Filter changed paths
         id: filter
@@ -77,11 +80,13 @@ jobs:
             website:
               - 'website/**'
               - '.github/workflows/ci.yml'
+            packages:
+              - 'Directory.Packages.props'
 
   build:
-    # One leg per target framework: both legs build the whole solution, then test and publish the
-    # Native AOT smokes for their framework only. Running both frameworks' test processes on one
-    # runner starts every broker container twice and times their startup out.
+    # One leg per tested framework (see `changes`): each leg builds the whole solution, then tests and
+    # publishes the Native AOT smokes for its framework only. Running both frameworks' test processes on
+    # one runner starts every broker container twice and times their startup out.
     name: Build & Test (${{ matrix.framework }})
     needs: changes
     runs-on: ubuntu-latest
@@ -89,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: [net10.0, net11.0]
+        framework: ${{ fromJSON(needs.changes.outputs.frameworks) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
