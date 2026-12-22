@@ -116,11 +116,12 @@ Failures are handled per message. Items marked with `item.Fail(error)`, unreadab
 
 When the host stops, the consumer stops polling and finishes the batch that it has received.
 
+A batch consumer can use a [circuit breaker](#consumer-failure-circuit), which counts each message of a batch.
+
 Startup rejects combinations that batches do not support:
 
 - FIFO queues, which receive one message at a time so that SQS keeps the order of each message group
 - a size above 10, a wait other than `TimeSpan.Zero`, or a different `MaxNumberOfMessages` in `ConfigureReceive`
-- `CircuitBreaker`, which measures and holds single messages
 - consumer and global middleware, including the database inbox and transaction boundaries
 - tenant propagation
 - raw message mappings

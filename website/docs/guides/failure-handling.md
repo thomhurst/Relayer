@@ -235,7 +235,7 @@ If a native circuit stop or recovery start fails, consumption stops and the fail
 
 ### Amazon SQS
 
-SQS consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/amazon-sqs.md#batch-handlers):
+SQS consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
 
 ```csharp
 sqs.Consume("orders", consumer =>
@@ -258,6 +258,7 @@ While the circuit is open, the consumer does not call `ReceiveMessage`, and it c
 
 After `BreakDuration`, one worker polls for one message to test recovery. Success resumes every worker with the configured `MaxNumberOfMessages`. Failure opens the circuit for another `BreakDuration`, and so does a handler that requests `ISettlementFeature.Retry(TimeSpan.Zero)`. The circuit stays half-open while the queue is empty.
 
+- **[Batch handlers](../transports/amazon-sqs.md#batch-handlers)** can use the circuit. It counts each message, so `MinimumThroughput` is a number of messages, not batches. Relayer counts the whole batch before it decides what happens to the failed messages. If the circuit opens, they all return to the queue without a dead-letter copy, and the completed ones are deleted. The handler gets a batch of one message when the consumer tests recovery.
 - **FIFO queues** keep their order within a message group, because SQS holds back the rest of a group until its first message is deleted.
 - **Stop and restart.** The host stops without waiting for the break to end. A consumer that you restart through [`IConsumerControl`](../transports/amazon-sqs.md#start-consumers-later) while its circuit is open stays paused until the break ends.
 - **Health.** A paused consumer reports as idle. `relayer.circuit.state` records each change.

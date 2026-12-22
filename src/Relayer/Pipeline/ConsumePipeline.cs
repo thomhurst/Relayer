@@ -109,6 +109,12 @@ public sealed partial class ConsumePipeline
         get; set;
     }
 
+    // The circuit returns these failures while it is open. All others follow the failure policy and count as handled.
+    internal bool CircuitCounts(FailureAction action)
+    {
+        return Circuit is not null && (action == FailureAction.Retry || !CircuitCountsRetryFailuresOnly);
+    }
+
     // Record the outcome before settlement, and settle deliveries that the circuit rejects. SQS deletes a received
     // batch together, so its successes would otherwise count only after every failure in that batch.
     internal bool CircuitDecidesBeforeSettlement
