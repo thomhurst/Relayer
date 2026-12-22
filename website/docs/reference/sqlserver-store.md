@@ -37,6 +37,16 @@ The filtered `outbox_parked_idx` includes `ordering_key` for the parked-key chec
 can check eligibility before reading message bodies. To update existing indexes, recreate them in your
 migration using the definitions from the generated script and your configured prefix.
 
+The insert sequence uses `CACHE 1000`. Earlier versions created it with `NO CACHE`, which makes SQL Server flush its
+log once for every unordered message in a commit, so large commits are slow. To fix an existing deployment, rerun the
+script, which needs `ALTER` permission on the sequence, or run this in your migration:
+
+```sql
+ALTER SEQUENCE [dbo].[relayer_outbox_sequence] CACHE 1000;
+```
+
+This example uses the default schema and prefix. The change does not restart the sequence.
+
 Use the explicit upgrade below for pre-sequence tables. Your application owns schema evolution and rollback.
 
 ```csharp
@@ -646,9 +656,10 @@ with the latest error, attempt count and failure time.
 
 A native sequence range is reserved immediately before each ordered bulk flush and assigned in send
 position order. Sequential transactions therefore dispatch in commit order even when their UUIDv7 values
-sort backwards. Concurrent transactions have no defined commit order. Gaps are normal: do not reset or
-reuse the sequence. Each ordered send replaces producer-supplied `relayer.outbox.sequence` headers with
-the database value; see [sequence guards and native-send limits](ordered-dispatch.md#guard-a-projection-against-stale-delivery).
+sort backwards. Concurrent transactions have no defined commit order. Gaps are normal, and a server
+crash can skip up to 1,000 cached values; later values are still higher. Do not reset or reuse the sequence.
+Each ordered send replaces producer-supplied `relayer.outbox.sequence` headers with the database value;
+see [sequence guards and native-send limits](ordered-dispatch.md#guard-a-projection-against-stale-delivery).
 Native transport ordering and settlement are unchanged; destinations must advertise native ordering by key.
 
 ### Upgrade pre-sequence tables
