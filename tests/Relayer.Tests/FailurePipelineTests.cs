@@ -1716,6 +1716,72 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments("body")]
+    [Arguments("key")]
+    [Arguments("header name")]
+    [Arguments("header value")]
+    public async Task Dead_letter_copy_with_a_large_part_shortens_only_the_history(string large)
+    {
+        // Far more than the history needs, so that counting the part wrongly makes the copy too large.
+        const int PartChars = 8192;
+        const int HistoryRoom = 1500;
+        // Three bytes per character in UTF-8. Header names are ASCII.
+        var padding = new string('界', PartChars);
+        var body = large == "body" ? $"{{\"note\":\"{padding}\"}}" : "{}";
+        var key = large == "key" ? padding : "key";
+        var headerName = large == "header name" ? new string('n', PartChars) : "extra";
+        var headerValue = large == "header value" ? padding : "value";
+        var maximum = Encoding.UTF8.GetByteCount(body + key + headerName + headerValue) + HistoryRoom;
+        await using var transport = new InMemoryTransport("test", new Dictionary<string, InMemoryEndpointOptions>
+        {
+            ["source"] = new() { Capabilities = new() },
+            ["destination"] = new(),
+            ["errors"] = new() { Capabilities = new() { MaxMessageBytes = maximum, OrderedByKey = true } },
+        });
+        using var provider = Provider(transport);
+        provider.GetRequiredService<Control>().Invoke = _ => throw new ReadableFailure();
+        var received = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        transport.RegisterConsumer("errors", (delivery, _) =>
+        {
+            received.TrySetResult(Snapshot.From(new("errors", delivery.Message.Body, delivery.Message.Headers, delivery.Message.OrderingKey)));
+            return new(Disposition.Complete);
+        });
+        await transport.StartAsync(default);
+
+        try
+        {
+            var incoming = new Incoming { Body = Encoding.UTF8.GetBytes(body) };
+            incoming.Headers[headerName] = headerValue;
+            var result = await Pipeline(provider, new()
+            {
+                DeadLetterEndpoint = "errors",
+                RetryDelays = []
+            }, _ => new("source", incoming.Body,
+                incoming.Headers.Select(p => new KeyValuePair<string, WireString>(p.Key, new(p.Value))).ToArray(), new(key))).ProcessAsync(incoming);
+            await Assert.That(result.Kind).IsEqualTo(DispositionKind.Complete);
+            var copy = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Assert.That(copy.Body).IsEqualTo(body);
+            await Assert.That(copy.Key).IsEqualTo(key);
+
+            foreach (var header in incoming.Headers)
+            {
+                await Assert.That(copy.Headers[header.Key]).IsEqualTo(header.Value);
+            }
+
+            var size = Encoding.UTF8.GetByteCount(copy.Body + copy.Key) +
+                copy.Headers.Sum(static header => Encoding.UTF8.GetByteCount(header.Key + header.Value));
+            await Assert.That(size).IsLessThanOrEqualTo(maximum);
+            using var history = JsonDocument.Parse(copy.Headers[FailureHeaders.History]);
+            await Assert.That(history.RootElement.GetProperty("Truncated").GetBoolean()).IsTrue();
+            await Assert.That(history.RootElement.GetProperty("Attempts").GetArrayLength()).IsEqualTo(1);
+        }
+        finally
+        {
+            await transport.StopAsync(default);
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Manual_settlement_bounds_preexisting_history(bool oversized)
@@ -1781,6 +1847,14 @@ public class FailurePipelineTests
         }
 
         await Assert.That(bytes <= Maximum).IsTrue();
+    }
+
+    // Within the limits of each history field, so only the size limit of the endpoint can shorten it.
+    private sealed class ReadableFailure : Exception
+    {
+        public override string Message => new('m', 1000);
+
+        public override string StackTrace => new('s', FailureMetadata.MaxStackTraceChars);
     }
 
     private sealed class LongFailure : Exception

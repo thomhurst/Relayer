@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Relayer.Pipeline;
 using Relayer.Serialization;
 using Relayer.Transports;
@@ -362,6 +363,81 @@ public class BatchPipelineTests
         await Assert.That(duration.Number).IsGreaterThan(0);
         await Assert.That(duration.Tags).IsEquivalentTo(tags);
         await Assert.That(metrics.Values.Any(static value => value.Name == "relayer.critical_time")).IsFalse();
+    }
+
+    [Test]
+    [Arguments("unknown type", "1")]
+    [Arguments("unreadable", "1")]
+    [Arguments("reported by the handler", "1")]
+    [Arguments("settled by the handler", "1")]
+    [Arguments("scope disposal", "0")] // Fails the whole batch, which is logged with its first message.
+    public async Task Batch_failure_is_logged_once_with_the_failed_message(string failure, string messageId)
+    {
+        await using var provider = Provider();
+        var control = provider.GetRequiredService<Control>();
+        var error = new ApplicationException(failure);
+        control.Invoke = (batch, _) =>
+        {
+            if (failure == "settled by the handler")
+            {
+                batch.Items[1].Context.Features.GetRequired<NativeMessage<Incoming>>().Disposition = Disposition.SettledByHandler;
+            }
+
+            return new(failure is "settled by the handler" or "reported by the handler" ? Fail(batch.Items[1], error) : BatchResult.Success);
+        };
+
+        if (failure == "scope disposal")
+        {
+            control.Disposal = Task.FromException(error);
+        }
+
+        var input = Input(3);
+        input[1] = failure switch
+        {
+            "unknown type" => input[1] with { Type = "unknown;v=1" },
+            "unreadable" => input[1] with { Value = 0 },
+            _ => input[1]
+        };
+        var logger = new TelemetryTests.Logger();
+        using var instrumentation = new RelayerInstrumentation(new TelemetryTests.LoggerFactory(logger));
+        var receive = CountedPipeline(provider, instrumentation, FailureOptions.None, static _ =>
+        {
+        });
+
+        async Task Process()
+        {
+            await receive.ProcessBatchAsync(input, new Disposition[3]);
+        }
+
+        if (failure is "settled by the handler" or "scope disposal")
+        {
+            await Assert.That(await Assert.That(Process).Throws<ApplicationException>()).IsSameReferenceAs(error);
+        }
+        else
+        {
+            await Process();
+        }
+
+        await Assert.That(logger.Entries.Count).IsEqualTo(1);
+        var entry = logger.Entries[0];
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Category).IsEqualTo("Relayer.Pipeline.ConsumePipeline");
+        await Assert.That(entry.Id.Id).IsEqualTo(1);
+        await Assert.That(entry.Scope["MessageId"]).IsEqualTo(messageId);
+        await Assert.That(entry.Scope["MessageType"]).IsEqualTo(input[int.Parse(messageId)].Type);
+
+        switch (failure)
+        {
+            case "unknown type":
+                await Assert.That(entry.Exception).IsTypeOf<UnknownMessageTypeException>();
+                break;
+            case "unreadable":
+                await Assert.That(entry.Exception).IsTypeOf<MessageDeserializationException>();
+                break;
+            default:
+                await Assert.That(entry.Exception).IsSameReferenceAs(error);
+                break;
+        }
     }
 
     private static ReceivePipeline<Incoming, Binding> CountedPipeline(ServiceProvider provider, RelayerInstrumentation instrumentation,

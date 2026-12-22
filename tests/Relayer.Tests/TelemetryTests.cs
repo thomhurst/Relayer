@@ -1128,10 +1128,16 @@ public class TelemetryTests
         }
     }
 
-    private sealed record Entry(Exception? Exception, Dictionary<string, object?> Scope, Dictionary<string, object?> State);
+    internal sealed record Entry(Exception? Exception, Dictionary<string, object?> Scope, Dictionary<string, object?> State,
+        LogLevel Level, EventId Id, string? Category);
 
-    private sealed class Logger : ILogger
+    internal sealed class Logger : ILogger
     {
+        internal string? Category
+        {
+            get; set;
+        }
+
         internal string? ThrowAt
         {
             get; init;
@@ -1176,7 +1182,8 @@ public class TelemetryTests
                 throw new ApplicationException("logger");
             }
 
-            Entries.Add(new(error, CurrentScope!.ToDictionary(), ((IEnumerable<KeyValuePair<string, object?>>)(object)state!).ToDictionary()));
+            Entries.Add(new(error, CurrentScope!.ToDictionary(), ((IEnumerable<KeyValuePair<string, object?>>)(object)state!).ToDictionary(),
+                level, id, Category));
         }
 
         private sealed class Scope(Logger owner) : IDisposable
@@ -1284,10 +1291,11 @@ public class TelemetryTests
         }
     }
 
-    private sealed class LoggerFactory(Logger logger) : ILoggerFactory
+    internal sealed class LoggerFactory(Logger logger) : ILoggerFactory
     {
         public ILogger CreateLogger(string categoryName)
         {
+            logger.Category = categoryName;
             return logger;
         }
 
