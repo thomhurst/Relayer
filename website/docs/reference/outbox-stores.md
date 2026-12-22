@@ -203,9 +203,9 @@ The fixture supplies the real ordered worker, native row seeding, routing change
 changes and durable row snapshots in ascending UUID order. Seed each row with its original ID in a `ce_id`
 header, body bytes `7, 8, 9`, the requested ordering key, transport `events`, destination `orders`, and a due
 delivery time. Configure a single lane with room for at least three rows per batch. One dispatch call returns
-the number of successfully sent and durably completed rows. Thirteen inherited cases check failed-head retry,
+the number of successfully sent and durably completed rows. The inherited cases check failed-head retry,
 original identity and payload preservation, successful-prefix durability after preparation failures,
-scheduled/live-claimed/parked heads, unrelated-key progress and unsupported native ordering. Three of them stop the hosted
+scheduled/live-claimed/parked heads, unrelated-key progress and unsupported native ordering. Some cases stop the hosted
 worker during the second send of a batch, count the remaining lease rows, and restart it. Change durable
 eligibility directly; do not wait for a schedule or claim to expire. Invoke the existing worker rather than
 reimplementing dispatch in the adapter.
@@ -226,9 +226,17 @@ persistence inside that transaction; a provider that writes immediately can use 
 commit hook must persist enlisted rows before commit and queue dispatch only after commit succeeds. Committed row
 snapshots come from a separate native connection and include IDs, attempts, errors and claim state.
 
-Seven inherited cases cover dispatch only after durable commit, rollback, borrowed payload and duplicate/binary
+The inherited cases cover dispatch only after durable commit, rollback, borrowed payload and duplicate/binary
 header ownership across buffer reuse and scope disposal, native destination/batch limits, future and ordered
-row exclusion, send failure, partial batch failure and queue overflow. The recording transport exposes explicit
+row exclusion, send failure, partial batch failure and queue overflow. They also check these behaviors:
+
+- When the transport rejects one row of a batch, only that row records a failed attempt. The other rows are sent and completed.
+- Cancellation during a single send stops the remaining sends without recording a failed attempt on any row.
+- `WaitForIdleAsync` on the [test harness](../guides/testing.md) waits until committed rows are sent, and a row that failed and
+  awaits a retry keeps the harness busy.
+
+`RecoverAsync` passes the given rows to the store's recovery dispatcher, and `Instrumentation` returns the instance through
+which the outbox and dispatcher report committed and settled rows. The recording transport exposes explicit
 entry/release signals so tests can hold a native send while committing later work. It advertises batch limits
 of two messages, or one for destination `single`, and rejects native scheduling. Due rows must reach it without
 `DeliverAt`. `StopAsync` drains queued work with a bounded deadline. Fixture disposal must release blocked sends,

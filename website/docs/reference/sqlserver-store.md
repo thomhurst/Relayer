@@ -217,8 +217,8 @@ Do not commit, roll back, dispose or replace the consumer transaction inside the
 rollback calls are rejected, while premature disposal rolls back and causes handling to fail. Business
 commands must use the borrowed connection, and must not issue SQL transaction-control commands or
 close its native connection. Nested boundaries and ambient transactions are unsupported. This integration
-supports ADO.NET/Dapper only. For EF Core, use the [EF Core consumer inbox](ef-core-inbox.md#sql-server). Saga
-persistence is not supported. There is no
+supports ADO.NET/Dapper only. For EF Core, use the [EF Core consumer inbox](ef-core-inbox.md#sql-server).
+[Saga persistence](../guides/sagas.md#sql-server) needs the `Relayer.Sagas.SqlServer.EntityFrameworkCore` package. There is no
 provider retry strategy or automatic conflict replay: existing failure handling receives native failures.
 The connection string selects one fixed database per pipeline; outbox options select its deployed schema and prefix at composition.
 Changing schema or prefix requires rebuilding the pipeline; a mismatching scope fails before opening its transaction. Native AOT/trimming restrictions above apply to this boundary too.
