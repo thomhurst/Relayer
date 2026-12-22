@@ -57,9 +57,7 @@ public class InMemoryFailurePolicyBenchmarks
     }
 
     [Benchmark]
-#if NET11_0_OR_GREATER
     [RuntimeAsyncMethodGeneration(false)]
-#endif
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> RoundTrip()
     {

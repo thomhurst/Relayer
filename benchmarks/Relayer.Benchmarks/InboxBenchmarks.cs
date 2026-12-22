@@ -65,6 +65,7 @@ public class InboxBenchmarks
     }
 
     [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask NativeInsert()
     {

@@ -77,6 +77,7 @@ public class NatsSendBenchmarks
     // Exclude benchmark-owned continuation boxes from native-client allocation attribution.
     // Both wrappers use the same pooled builder as the transport under measurement.
     [Benchmark(Baseline = true)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask NativeJsonSend()
     {
@@ -117,6 +118,7 @@ public class NatsSendBenchmarks
     // Pool the diagnostic continuation too; an ordinary builder adds a per-call benchmark box.
     // This diagnostic is not a replacement for the end-to-end acceptance comparison above.
     [Benchmark]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask AdapterJsonSend()
     {
@@ -216,6 +218,7 @@ public class NatsAsyncSendBenchmarks
     // are real for a synchronously driven caller and must remain visible, not be subtracted away.
     // Each operation still awaits one native confirmed publish; this is no broker-side batching.
     [Benchmark(Baseline = true, OperationsPerInvoke = Operations)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask NativeJsonSend()
     {
@@ -226,6 +229,7 @@ public class NatsAsyncSendBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = Operations)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask RelayerJsonSend()
     {
@@ -236,6 +240,7 @@ public class NatsAsyncSendBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = Operations)]
+    [RuntimeAsyncMethodGeneration(false)]
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask AdapterJsonSend()
     {

@@ -185,18 +185,14 @@ public sealed class PooledBuilderCompletionFixture : IDisposable
         return CallerBytes + (Asynchronous ? _workerBytes : 0);
     }
 
-#if NET11_0_OR_GREATER
     [RuntimeAsyncMethodGeneration(false)]
-#endif
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask AwaitVoid(ValueTask pending)
     {
         await pending.ConfigureAwait(false);
     }
 
-#if NET11_0_OR_GREATER
     [RuntimeAsyncMethodGeneration(false)]
-#endif
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<int> AwaitResult(ValueTask pending)
     {

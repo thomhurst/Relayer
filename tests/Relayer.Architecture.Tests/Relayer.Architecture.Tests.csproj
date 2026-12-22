@@ -7,5 +7,7 @@
     <PackageReference Include="TUnit.Impact" PrivateAssets="all" />
     <!-- RuntimeAsyncOptOutTests reads these directly from the checkout. -->
     <RepositoryInput Include="../../src/**/*.cs" Exclude="../../src/**/obj/**;../../src/**/bin/**" />
+    <RepositoryInput Include="../../benchmarks/**/*.cs" Exclude="../../benchmarks/**/obj/**;../../benchmarks/**/bin/**" />
+    <RepositoryInput Include="../../tests/**/*.cs" Exclude="../../tests/**/obj/**;../../tests/**/bin/**" />
   </ItemGroup>
 </Project>
