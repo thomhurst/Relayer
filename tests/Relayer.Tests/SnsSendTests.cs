@@ -278,8 +278,39 @@ public class SnsSendTests
         await Assert.That(async () => await transport.SendAsync(new("orders", "{}"u8.ToArray(), orderingKey: new WireString("group")), default)).Throws<NotSupportedException>();
         await Assert.That(async () => await transport.SendAsync(new("ordered.fifo", "{}"u8.ToArray()), default)).Throws<InvalidOperationException>();
         await Assert.That(async () => await transport.SendAsync(new("orders", new byte[262_145]), default)).Throws<InvalidOperationException>();
-        await Assert.That(async () => await transport.SendAsync(new("orders", "{}"u8.ToArray(), options: new SendOptions().AmazonSns(request => request.PhoneNumber = "+1234")), default)).Throws<InvalidOperationException>();
         await Assert.That(client.Sent.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    [Arguments("target-arn")]
+    [Arguments("phone-number")]
+    [Arguments("message-structure")]
+    public async Task Native_settings_that_change_the_destination_or_format_fail_before_publish(string setting)
+    {
+        using var client = new SnsTestClient();
+        await using var transport = Transport(client);
+        await transport.StartAsync(default);
+        var options = new SendOptions().AmazonSns(request =>
+        {
+            switch (setting)
+            {
+                case "target-arn":
+                    request.TargetArn = "arn:aws:sns:us-east-1:123456789012:other";
+                    break;
+                case "phone-number":
+                    request.PhoneNumber = "+1234";
+                    break;
+                case "message-structure":
+                    request.MessageStructure = "json";
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(setting), setting, null);
+            }
+        });
+
+        await Assert.That(async () => await transport.SendAsync(new("orders", "{}"u8.ToArray(), options: options), default))
+            .Throws<InvalidOperationException>().WithMessageContaining("require a plain message");
+        await Assert.That(client.Requests.Count).IsEqualTo(0);
     }
 
     [Test]
