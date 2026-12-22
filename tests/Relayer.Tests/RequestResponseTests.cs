@@ -504,6 +504,32 @@ public class RequestResponseTests
     }
 
     [Test]
+    public async Task Startup_rejects_a_reply_type_without_a_registered_message_name()
+    {
+        using var host = new HostBuilder().ConfigureServices(services => services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.InMemory("local", transport => transport.Request<RpcRequest, UnregisteredResponse>("requests", "replies"));
+        })).Build();
+        await Assert.That(async () => await host.StartAsync()).Throws<Microsoft.Extensions.Options.OptionsValidationException>()
+            .WithMessageContaining($"Request replies on 'replies': register the stable message identity for '{typeof(UnregisteredResponse)}'");
+    }
+
+    [Test]
+    public async Task Startup_rejects_an_additional_handler_on_the_reply_consumer()
+    {
+        using var host = new HostBuilder().ConfigureServices(services => services.AddRelayer(builder =>
+        {
+            builder.AddMessageTypesFromThisAssembly();
+            builder.InMemory("local", transport =>
+                transport.Request<RpcRequest, RpcResponse>("requests", "replies",
+                    request => request.Replies(consumer => consumer.Handler<RequestEchoHandler>())));
+        })).Build();
+        await Assert.That(async () => await host.StartAsync()).Throws<Microsoft.Extensions.Options.OptionsValidationException>()
+            .WithMessageContaining("use a dedicated reply consumer without additional handlers");
+    }
+
+    [Test]
     [Arguments("requests", null)]
     [Arguments("requests", "replies")]
     [Arguments("reply-source", "requests")]
@@ -590,7 +616,8 @@ public class RequestResponseTests
                 }));
             });
         })).Build();
-        await Assert.That(async () => await host.StartAsync()).Throws<Microsoft.Extensions.Options.OptionsValidationException>();
+        await Assert.That(async () => await host.StartAsync()).Throws<Microsoft.Extensions.Options.OptionsValidationException>()
+            .WithMessageContaining("use CloudEvents and an immediate send route");
     }
 
     [Test]
@@ -906,6 +933,10 @@ public class RequestResponseTests
         await Assert.That(context.FailureDisposition!.Value.Kind).IsEqualTo(DispositionKind.DeadLetter);
         await Assert.That(fixture.Transport.Sent.Reader.TryRead(out _)).IsFalse();
     }
+
+#pragma warning disable RLY001 // The startup test needs a type without a stable identity.
+    private sealed record UnregisteredResponse(int Value);
+#pragma warning restore RLY001
 
     private sealed class RecordingSender : ISender
     {
