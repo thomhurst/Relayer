@@ -112,6 +112,35 @@ Both mappings apply to single-message consumers on Kafka, RabbitMQ, Azure Servic
 
 Run the sample's read-only shadow group beside the existing consumer. Compare orders, offsets and failures without repeating business effects. Stop and drain the old billing consumer, then switch the replacement to its original group ID to resume committed offsets. Check the group's offsets before enabling writes. The sample's earliest reset replays retained data when no offset exists. Leave other groups and producers unchanged. To roll back, drain the replacement before restarting the old consumer on that group.
 
+## Send without an envelope
+
+To send to a consumer that does not expect CloudEvents headers, set `SendRouteOptions.EnvelopeMode` to `MessageEnvelopeMode.Raw` on the route:
+
+```csharp
+using Relayer;
+
+kafka.Send<OrderPlaced>("legacy-orders", route => route.SendOptions = new SendRouteOptions
+{
+    EnvelopeMode = MessageEnvelopeMode.Raw
+});
+
+// Add any headers the consumer needs on each send:
+await sender.SendAsync(new OrderPlaced("123"),
+    options => options.Headers["kind"] = "placed", cancellationToken);
+```
+
+The body is serialized as usual. Relayer writes no CloudEvents headers, so the message carries no Relayer ID, type, source or time. A raw route still sends:
+
+- `content-type`, from the serializer. The transport maps it to its native property where it has one. Tombstones have no content type.
+- Every header in `SendOptions.Headers`. Unlike a CloudEvents route, a raw route also accepts names such as `ce_type` and `traceparent` here.
+- `relayer.tenant_id`, when the scope has a [tenant](../guides/multi-tenancy.md).
+
+Relayer does not add `traceparent` or `tracestate` to a direct send outside a handler, or to a message sent through the outbox. To continue a trace, set `traceparent`, and `tracestate` if you have one, in `SendOptions.Headers`; Relayer sends them unchanged and links its send span to that context. There is one exception: when a [handler buffers a direct send](../guides/sending.md#what-has-completed-when-i-await-a-send) and tracing is active, the later flush adds trace headers if the message has no `traceparent`.
+
+[Request and reply](../guides/request-response.md) routes require CloudEvents, because the headers carry the reply address and correlation ID. Startup rejects a raw request route, and a raw reply route declared by the requester. In a separate responder, `ReplyAsync` throws. [Service Bus route callbacks](service-bus.md#sessions-scheduling-and-native-callbacks) and [PostgreSQL local queues](postgresql-local.md) also reject raw routes at startup.
+
+A Relayer consumer needs a [raw mapping](#existing-json-producers) to read these messages.
+
 ## Low-level raw binding
 
 For a legacy producer, raw mode leaves the native payload and headers untouched. Map the stable wire type explicitly, for example from a topic:
@@ -121,4 +150,4 @@ var wireType = headers.GetMessageType(
     MessageEnvelopeMode.Raw, new WireString(typeMappedFromTopic));
 ```
 
-Raw type resolution does not inspect `ce_type`, even when that header exists. A missing mapping throws an actionable error. To send without an envelope, configure the route's `MessageEnvelope` with `MessageEnvelopeMode.Raw`; `Write` then does nothing, including no trace header changes. Payload serialization remains separate from envelope handling.
+Raw type resolution does not inspect `ce_type`, even when that header exists. A missing mapping throws an actionable error. In a transport adapter, a `MessageEnvelope` constructed with `MessageEnvelopeMode.Raw` writes nothing: `Write` leaves every header unchanged, including trace headers. Applications [configure the send route](#send-without-an-envelope) instead. Payload serialization remains separate from envelope handling.
