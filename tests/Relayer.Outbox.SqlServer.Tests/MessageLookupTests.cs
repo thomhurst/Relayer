@@ -165,6 +165,74 @@ public sealed class MessageLookupTests(SqlServerFixture fixture)
         await Assert.That((await lookup).State).IsEqualTo("pending");
     }
 
+    // Only a lookup without snapshots takes locks that can deadlock with a worker.
+    [Test]
+    public async Task Lookup_chosen_as_the_deadlock_victim_finds_the_moved_message()
+    {
+        await using var database = await Create(snapshot: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await using var race = await DeadlockRace.StartAsync(database, timeout.Token);
+
+        await race.DeadlockLookupAsync();
+        await race.CommitMoveAsync();
+
+        var found = await race.Lookup;
+        await Assert.That(found.State).IsEqualTo("dead");
+        await Assert.That(found.Destination).IsEqualTo("orders");
+    }
+
+    [Test]
+    public async Task Lookup_stops_after_four_deadlocks_and_reports_the_sql_error()
+    {
+        await using var database = await Create(snapshot: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await using var race = await DeadlockRace.StartAsync(database, timeout.Token);
+
+        for (var attempt = 1; attempt < 4; attempt++)
+        {
+            await race.DeadlockLookupAsync();
+            await race.PrepareNextDeadlockAsync();
+        }
+
+        await race.DeadlockLookupAsync();
+
+        // The worker still holds its locks, so a fifth attempt would wait here instead of failing.
+        var error = await Assert.That(async () => await race.Lookup.WaitAsync(timeout.Token)).Throws<SqlException>();
+        await Assert.That(error!.Number).IsEqualTo(1205);
+    }
+
+    [Test]
+    public async Task Cancellation_stops_a_lookup_that_runs_again_after_a_deadlock()
+    {
+        await using var database = await Create(snapshot: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var cancellation = new CancellationTokenSource();
+        await using var race = await DeadlockRace.StartAsync(database, timeout.Token, cancellation.Token);
+
+        await race.DeadlockLookupAsync();
+        await race.WaitUntilWorkerBlocksLookupAsync();
+        await cancellation.CancelAsync();
+
+        // The worker still holds its locks, so only cancellation can end the lookup.
+        await Assert.That(async () => await race.Lookup.WaitAsync(timeout.Token)).Throws<OperationCanceledException>();
+        await Assert.That(timeout.IsCancellationRequested).IsFalse();
+    }
+
+    [Test]
+    public async Task Other_sql_errors_are_not_retried()
+    {
+        await using var database = await Create(snapshot: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await using var race = await DeadlockRace.StartAsync(database, timeout.Token);
+
+        await race.KillLookupSessionAsync();
+        await race.ReleaseGateAsync();
+
+        // Nothing blocks a second attempt, so it would return a result.
+        var error = await Assert.That(async () => await race.Lookup.WaitAsync(timeout.Token)).Throws<SqlException>();
+        await Assert.That(error!.Number).IsNotEqualTo(1205);
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]
@@ -300,5 +368,113 @@ public sealed class MessageLookupTests(SqlServerFixture fixture)
     private static string Stored(Guid id)
     {
         return $"0x{id:N}";
+    }
+
+    // Controls each step of a lookup that deadlocks with a worker. The gate locks the dead table, so a lookup that waits
+    // for it has already read the outbox and found nothing. The worker then adds the message to the outbox, as a redrive
+    // and a claim would, and moves it to the dead table while the lookup holds its lock there.
+    private sealed class DeadlockRace : IAsyncDisposable
+    {
+        private static readonly Guid s_message = Id(1);
+        private readonly SqlServerTestDatabase _database;
+        private readonly SqlConnection _gateConnection;
+        private readonly SqlConnection _workerConnection;
+        private readonly CancellationToken _timeout;
+        private SqlTransaction? _gate;
+        private SqlTransaction? _worker;
+
+        private DeadlockRace(SqlServerTestDatabase database, SqlConnection gate, SqlConnection worker, CancellationToken timeout)
+        {
+            _database = database;
+            _gateConnection = gate;
+            _workerConnection = worker;
+            _timeout = timeout;
+        }
+
+        public Task<SqlServerMessageLocation> Lookup
+        {
+            get; private set;
+        } = null!;
+
+        public static async Task<DeadlockRace> StartAsync(SqlServerTestDatabase database, CancellationToken timeout,
+            CancellationToken lookupCancellation = default)
+        {
+            var race = new DeadlockRace(database, await database.Open(), await database.Open(), timeout);
+            await race.CloseGateAsync();
+            race.Lookup = new SqlServerMessageLookup(database.ConnectionString, s_options).FindAsync(s_message, lookupCancellation).AsTask();
+            await WaitUntilBlocked(database, race._gateConnection, timeout);
+            return race;
+        }
+
+        // Returns when the worker has its locks, which is only possible after SQL Server cancels the lookup.
+        public async Task DeadlockLookupAsync()
+        {
+            _worker = (SqlTransaction)await _workerConnection.BeginTransactionAsync(_timeout);
+            await ExecuteAsync(_worker, $"""
+                INSERT INTO {s_table} (id, transport, destination, message_type, headers, body, created_at)
+                VALUES ({Stored(s_message)}, 'events', 'orders', 'order.placed.v1', 0x00, 0x00, SYSUTCDATETIME());
+                """);
+            await _worker.SaveAsync("claimed", _timeout);
+            await ReleaseGateAsync();
+            await WaitUntilWorkerBlocksLookupAsync();
+            await ExecuteAsync(_worker, $"""
+                INSERT INTO {s_dead} (id, transport, destination, message_type, headers, body, created_at, attempts, failed_at)
+                SELECT id, transport, destination, message_type, headers, body, created_at, 1, SYSUTCDATETIME()
+                FROM {s_table} WHERE id = {Stored(s_message)};
+                DELETE FROM {s_table} WHERE id = {Stored(s_message)};
+                """);
+        }
+
+        // Undoes the move, so that the next attempt also finds nothing in the outbox and then waits for the gate.
+        // The savepoint unlocks the dead table for the gate, while the outbox row still blocks the lookup.
+        public async Task PrepareNextDeadlockAsync()
+        {
+            await _worker!.RollbackAsync("claimed", _timeout);
+            await CloseGateAsync();
+            await _worker.RollbackAsync(_timeout);
+            await WaitUntilBlocked(_database, _gateConnection, _timeout);
+        }
+
+        public Task CommitMoveAsync()
+        {
+            return _worker!.CommitAsync(_timeout);
+        }
+
+        public Task WaitUntilWorkerBlocksLookupAsync()
+        {
+            return WaitUntilBlocked(_database, _workerConnection, _timeout);
+        }
+
+        public Task ReleaseGateAsync()
+        {
+            return _gate!.RollbackAsync(_timeout);
+        }
+
+        public Task KillLookupSessionAsync()
+        {
+            return _database.Execute($"""
+                DECLARE @kill nvarchar(50) = (SELECT CONCAT('KILL ', session_id) FROM sys.dm_exec_requests
+                    WHERE blocking_session_id = {_gateConnection.ServerProcessId});
+                EXEC (@kill);
+                """);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _gateConnection.DisposeAsync();
+            await _workerConnection.DisposeAsync();
+        }
+
+        private async Task CloseGateAsync()
+        {
+            _gate = (SqlTransaction)await _gateConnection.BeginTransactionAsync(_timeout);
+            await ExecuteAsync(_gate, $"SELECT COUNT(*) FROM {s_dead} WITH (TABLOCKX, HOLDLOCK)");
+        }
+
+        private async Task ExecuteAsync(SqlTransaction transaction, string sql)
+        {
+            await using var command = new SqlCommand(sql, transaction.Connection, transaction);
+            await command.ExecuteNonQueryAsync(_timeout);
+        }
     }
 }
