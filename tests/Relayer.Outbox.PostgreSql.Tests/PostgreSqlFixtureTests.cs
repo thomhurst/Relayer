@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Npgsql;
 using TUnit.Assertions.Enums;
 
 namespace Relayer.Outbox.PostgreSql.Tests;
@@ -113,6 +114,41 @@ public class PostgreSqlFixtureTests
 
         await fixture.DisposeAsync();
 
+        await Assert.That((long)(await count.ExecuteScalarAsync())!).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Dispose_waits_for_a_closing_session_to_release_its_replication_slot()
+    {
+        var fixture = new PostgreSqlFixture();
+        await fixture.StartAsync();
+        var admin = (await PostgreSqlSession.Current).Admin;
+        await using var owner = new NpgsqlConnection(fixture.ConnectionString);
+        await owner.OpenAsync();
+
+        await using (var create = new NpgsqlCommand($"SELECT pg_create_logical_replication_slot('{fixture.Database}', 'pgoutput', true)", owner))
+        {
+            await create.ExecuteNonQueryAsync();
+        }
+
+        var dispose = fixture.DisposeAsync().AsTask();
+
+        // Keep the slot active until cleanup has checked it. Cleanup that does not wait completes instead.
+        await using (var waiting = new NpgsqlCommand("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE strpos(query, $1) > 0)", owner))
+        {
+            waiting.Parameters.AddWithValue($"FROM pg_replication_slots WHERE database = '{fixture.Database}'");
+
+            while (!dispose.IsCompleted && await waiting.ExecuteScalarAsync() is not true)
+            {
+                await Task.Delay(10);
+            }
+        }
+
+        await owner.CloseAsync();
+        await dispose;
+
+        await using var count = admin.CreateCommand("SELECT count(*) FROM pg_database WHERE datname = $1");
+        count.Parameters.AddWithValue(fixture.Database);
         await Assert.That((long)(await count.ExecuteScalarAsync())!).IsEqualTo(0L);
     }
 
