@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Relayer.HealthChecks;
@@ -207,6 +208,8 @@ public class RabbitMqReceiveTests
     [Test]
     public async Task Concurrent_success_does_not_hide_a_delivery_in_failure_backoff()
     {
+        using var logs = new LogCapture();
+        var failure = new InvalidOperationException("copy failed");
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
         await using var broker = await RabbitMqTopologyTests.Broker.StartAsync(token);
@@ -228,7 +231,7 @@ public class RabbitMqReceiveTests
 
             if (call == 1)
             {
-                throw new InvalidOperationException("copy failed");
+                throw failure;
             }
 
             if (call == 3)
@@ -239,7 +242,7 @@ public class RabbitMqReceiveTests
 
             succeeded.TrySetResult();
             return new(Disposition.Complete);
-        }, tracing, clock);
+        }, tracing, clock, logger: logs);
         transport.Consumers.Add(consumer);
         await transport.StartAsync(token);
         await transport.SendAsync(new("backoff", "first"u8.ToArray(), Headers()), token);
@@ -274,6 +277,11 @@ public class RabbitMqReceiveTests
         await WaitAsync(() => Task.FromResult(consumer.GetHealthState()?.IsIdle == true), token);
         await Assert.That(consumer.Completion.IsCompleted).IsFalse();
         await transport.StopAsync(token);
+        // Checked last: a failure while the backoff timer is held would leave the consumer unable to stop.
+        var entry = await logs.NextAsync("ProcessingFailed", token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+        await Assert.That(entry.Message).IsEqualTo("RabbitMQ processing failed for backoff.");
     }
 
     private sealed class BackoffClock : TimeProvider

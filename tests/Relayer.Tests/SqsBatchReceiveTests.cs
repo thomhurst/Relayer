@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using Amazon.Runtime;
 using Amazon.SQS;
 using Amazon.SQS.Model;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Relayer.AmazonSqs;
 using Relayer.Transports;
@@ -193,6 +194,8 @@ public sealed class SqsBatchReceiveTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var visited = new ConcurrentQueue<string>();
+        using var logs = new LogCapture();
+        var failure = new InvalidOperationException("durable failure copy failed");
         await using var consumer = new SqsConsumer(Declaration(10), client, "url", async (delivery, token) =>
         {
             var body = delivery.Message.Body;
@@ -206,11 +209,11 @@ public sealed class SqsBatchReceiveTests
 
             if (body == "copy-failed")
             {
-                throw new InvalidOperationException("durable failure copy failed");
+                throw failure;
             }
 
             await settlement.SettleAsync(delivery, Disposition.Complete, token);
-        });
+        }, logger: logs);
         await consumer.StartAsync(default);
         await client.Batches.Writer.WriteAsync([Message("one"), Message("copy-failed"), Message("three")]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -221,6 +224,11 @@ public sealed class SqsBatchReceiveTests
         await stopping.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.That(visited.ToArray()).IsEquivalentTo(new[] { "one", "copy-failed", "three" });
         await Assert.That(client.Deleted.ToArray()).IsEquivalentTo(new[] { "one", "three" });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var entry = await logs.NextAsync("ProcessingFailed", deadline.Token);
+        await Assert.That(entry.Level).IsEqualTo(LogLevel.Error);
+        await Assert.That(entry.Exception).IsSameReferenceAs(failure);
+        await Assert.That(entry.Message).Contains("orders");
     }
 
     [Test]

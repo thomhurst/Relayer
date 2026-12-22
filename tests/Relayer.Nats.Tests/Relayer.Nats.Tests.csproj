@@ -12,4 +12,8 @@
     <ProjectReference Include="../../src/Relayer.Testing/Relayer.Testing.csproj" />
     <ProjectReference Include="../../src/Relayer.SourceGenerators/Relayer.SourceGenerators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/LogCapture.cs" Link="Fixtures/LogCapture.cs" />
+    <Using Include="Relayer.Tests" />
+  </ItemGroup>
 </Project>

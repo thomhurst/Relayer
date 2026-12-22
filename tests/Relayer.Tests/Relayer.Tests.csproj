@@ -54,6 +54,7 @@
 
   <ItemGroup>
     <Compile Include="../../tests/Shared/SendDurationCapture.cs" Link="Fixtures/SendDurationCapture.cs" />
+    <Compile Include="../Shared/LogCapture.cs" Link="Fixtures/LogCapture.cs" />
     <Compile Include="../Shared/TimerQueueWarmup.cs" Link="Fixtures/TimerQueueWarmup.cs" />
   </ItemGroup>
   <ItemGroup>
