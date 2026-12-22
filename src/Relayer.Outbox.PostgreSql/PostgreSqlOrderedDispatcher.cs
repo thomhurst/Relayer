@@ -383,6 +383,12 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                             throw new InvalidOperationException("An at-least-once ordered local completion failed after the handler ran. The batch remains available for recovery.", error);
                         }
 
+                        // Log before recording the outcome, which can fail. The consume pipeline already logged a handler failure it handed back.
+                        if (error is not ConsumeFailureHandoff)
+                        {
+                            DispatchFailed(_logger, error);
+                        }
+
                         if (transaction is null)
                         {
                             // The claim token fences the failure transition. A lost lease stops the batch after it.
@@ -430,11 +436,6 @@ internal sealed partial class PostgreSqlOrderedDispatcher : BackgroundService, I
                         if (permanent || (!nativeSend && row.Attempts + 1 >= (consumer?.MaxAttempts ?? _options.MaxDispatchAttempts)))
                         {
                             poisoned = row.Id;
-                        }
-                        // The consume pipeline already logged a handler failure it handed back for retry or poison.
-                        if (error is not ConsumeFailureHandoff)
-                        {
-                            DispatchFailed(_logger, error);
                         }
 
                         break;

@@ -451,9 +451,11 @@ public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task Handler_failure_is_logged_at_error_once(bool ordered)
+    [Arguments(false, FailureAction.Retry)]
+    [Arguments(true, FailureAction.Retry)]
+    [Arguments(false, FailureAction.Discard)]
+    [Arguments(true, FailureAction.Discard)]
+    public async Task Handler_failure_is_logged_at_error_once(bool ordered, FailureAction action)
     {
         await using var database = server.CreateDatabase();
         await database.StartAsync();
@@ -466,7 +468,7 @@ public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
         }
 
         var logs = new ErrorLogs();
-        await using var provider = Provider(source, ordered, failureAction: FailureAction.Retry, logs: logs);
+        await using var provider = Provider(source, ordered, failureAction: action, logs: logs);
 
         foreach (var starter in provider.GetServices<IHostedService>())
         {
@@ -480,7 +482,8 @@ public class LocalTransportTests(PostgreSqlLocalSessionFixture server)
         await Enqueue(provider, source, new(-1), true);
         using var worker = OrderedWorker(ordered, source, transport, provider);
         await Attempt(worker, source, transport, provider);
-        await Assert.That(await Count(source, "relayer_outbox_dead")).IsEqualTo(1L);
+        await Assert.That(await Count(source, "relayer_outbox_dead")).IsEqualTo(action == FailureAction.Retry ? 1L : 0L);
+        await Assert.That(await Count(source, "relayer_outbox WHERE status = 'pending'")).IsEqualTo(0L);
         await Assert.That(logs.Errors).Count().IsEqualTo(1);
         await Assert.That(logs.Errors.Single()).StartsWith("Message processing failed.");
     }
