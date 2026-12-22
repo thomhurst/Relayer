@@ -21,7 +21,7 @@ Console.WriteLine($"{message.OrderId} at {record.Partition}/{record.Offset}");
 
 ## Decide what to adopt
 
-- Keep the native SDK if you already handle failures and want direct control over polling and commits. [Compare Relayer, Wolverine, Brighter, MassTransit, Rebus and CAP](https://relayer.tomlonghurst.dev/docs/intro#which-tool-fits) by application needs.
+- Keep the native SDK if you already handle failures and want direct control over polling and commits. See [what makes Relayer different](https://relayer.tomlonghurst.dev/docs/intro#what-makes-relayer-different) and the [latest benchmarks](https://relayer.tomlonghurst.dev/docs/benchmarks).
 - Call your existing service from a handler. Add an outbox when an outgoing message and a database change must commit together. An inbox can deduplicate deliveries. See [what survives a failure](https://relayer.tomlonghurst.dev/docs/guides/reliability).
 - Our targets are at most 5% throughput overhead versus the native client on receive and direct send with default JSON and no outbox, and zero steady-state allocations in Relayer’s own pipeline. See [Kafka benchmark scope and limitations](https://relayer.tomlonghurst.dev/docs/transports/kafka#performance-validation).
 

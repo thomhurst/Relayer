@@ -139,8 +139,8 @@ function Hero() {
             database. The native client still handles I/O, ordering and settlement.
           </p>
           <div className={styles.actions}>
-            <Link className={styles.primary} to="/docs/intro#which-tool-fits">
-              Compare messaging options
+            <Link className={styles.primary} to="/docs/intro#what-makes-relayer-different">
+              See what makes it different
             </Link>
             <Link className={styles.secondary} to="https://github.com/thomhurst/Relayer">
               View on GitHub
