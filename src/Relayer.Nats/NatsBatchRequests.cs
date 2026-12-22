@@ -28,7 +28,8 @@ internal sealed class NatsBatchRequests
         get; init;
     }
 
-    // Only used with a wait of zero: waits for a message when none is ready, then fetches the others that became ready.
+    // Waits for one message. A wait of zero uses it when none is ready, then fetches the others that became ready.
+    // A circuit breaker uses it to test recovery.
     internal required NatsJSNextOpts First
     {
         get; init;
@@ -77,11 +78,6 @@ internal sealed class NatsBatchRequests
         if (settings.IdleHeartbeat is { } heartbeat && heartbeat > held / 2)
         {
             throw new NotSupportedException($"NATS consumer '{consumer.Source}': set Settings.IdleHeartbeat to at most half of the native request's wait ({held}), or remove it. The server rejects longer heartbeats.");
-        }
-
-        if (consumer.Options.CircuitBreaker is not null)
-        {
-            throw new NotSupportedException($"NATS consumer '{consumer.Source}': remove CircuitBreaker or use IHandler<TMessage> without Batch. The circuit breaker measures and holds single messages.");
         }
 
         var idleHeartbeat = settings.IdleHeartbeat ?? (held / 2 > s_maxHeartbeat ? s_maxHeartbeat : null);

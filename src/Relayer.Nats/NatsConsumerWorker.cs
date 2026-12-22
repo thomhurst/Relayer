@@ -286,8 +286,8 @@ internal sealed partial class NatsConsumerWorker(string stream, string name, Nat
     {
         try
         {
-            await (_batch is not null ? ReceiveBatchesAsync(consumer, _batch, loop, pull, processing)
-                : _circuit is not null ? RunCircuitAsync(consumer, loop, pull, processing)
+            await (_circuit is not null ? RunCircuitAsync(consumer, loop, pull, processing)
+                : _batch is not null ? ReceiveBatchesAsync(consumer, _batch, loop, probe: false, window: null, pull, processing)
                 : ReceiveAsync(consumer, settings, loop, probe: false, pull, processing)).ConfigureAwait(false);
         }
         catch

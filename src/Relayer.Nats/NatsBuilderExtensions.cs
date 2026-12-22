@@ -61,7 +61,7 @@ public sealed class NatsConsumerOptions
     };
 
     /// <summary>Optional circuit breaker that pauses this consumer when most of its messages fail. Disabled by default.</summary>
-    /// <remarks>Requires single-message handlers. While the circuit is open, the consumer pulls no messages, so the stream keeps them. After the break,
+    /// <remarks>Counts each message, also those of a batch handler. While the circuit is open, the consumer pulls no messages, so the stream keeps them. After the break,
     /// one message tests recovery. Only failures classified as retryable count.</remarks>
     public ConsumerCircuitOptions? CircuitBreaker
     {
@@ -141,10 +141,12 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
             }
 
             pipeline.ConfigureConsumer(provider, consumer);
+            ConsumePipeline composed;
 
             if (batchHandler is not null)
             {
-                var batch = new ReceivePipeline<NatsDelivery, NatsBinding>(pipeline.BuildBatch(batchHandler, consumer), new("ce-"),
+                composed = pipeline.BuildBatch(batchHandler, consumer);
+                var batch = new ReceivePipeline<NatsDelivery, NatsBinding>(composed, new("ce-"),
                     checked(consumer.BatchSize * consumer.Concurrency));
                 worker.ConfigureBatch(NatsBatchRequests.Create(consumer)!, batch.ProcessBatchAsync);
             }
@@ -158,14 +160,14 @@ internal sealed class NatsHostedService(IServiceProvider provider, string name) 
                     }
                 }
 
-                var composed = pipeline.Build(consumer.Concurrency);
+                composed = pipeline.Build(consumer.Concurrency);
                 var receive = new ReceivePipeline<NatsDelivery, NatsBinding>(composed, new("ce-"), consumer.Concurrency);
                 worker.Receive = receive.ProcessAsync;
+            }
 
-                if (consumer.Options.CircuitBreaker is { } circuit)
-                {
-                    worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
-                }
+            if (consumer.Options.CircuitBreaker is { } circuit)
+            {
+                worker.ConfigureCircuit(circuit, composed, telemetry, endpoint, provider.GetService<TimeProvider>());
             }
 
             if (transport.HealthTracking)

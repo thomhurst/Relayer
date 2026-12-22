@@ -12,6 +12,8 @@ namespace Relayer.Nats.Tests;
 
 public sealed class NatsCircuitTests
 {
+    private static readonly TimeSpan s_longAckWait = TimeSpan.FromMinutes(5);
+
     [Test]
     public async Task Circuit_breaker_is_off_by_default_and_rejects_invalid_settings()
     {
@@ -79,23 +81,232 @@ public sealed class NatsCircuitTests
     }
 
     [Test]
-    public async Task Only_one_worker_tests_recovery()
+    [Arguments(1, 0)]
+    [Arguments(1, 2)]
+    [Arguments(3, 0)]
+    [Arguments(3, 2)]
+    public async Task Open_circuit_pauses_a_batch_consumer_until_a_probe_of_one_message_succeeds(int concurrency, int waitSeconds)
+    {
+        const int Size = 4;
+        const int Count = 9;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        // A message that waits for AckWait would outlast the test.
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        await using var returned = await fixture.SubscribeReturnedAsync(native, token);
+        using var host = fixture.Host(concurrency, batchSize: Size, batchWaitSeconds: waitSeconds);
+        fixture.Control.Failing = true;
+        await fixture.PublishAsync(1, Size, token);
+        await host.StartAsync(token);
+        await fixture.WaitForPauseAsync(2, token);
+        await WaitForReturnedAsync(returned, Size, token);
+        await fixture.PublishAsync(Size + 1, Count - Size, token);
+        fixture.Control.Clear();
+
+        for (var probe = 1; probe <= 2; probe++)
+        {
+            fixture.Clock.Recovery.Fire();
+            await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).Count().IsEqualTo(1);
+            await fixture.WaitForPauseAsync(2 + probe * 2, token);
+            await WaitForReturnedAsync(returned, 1, token);
+            await Assert.That(fixture.Control.Batches.Reader.TryRead(out _)).IsFalse();
+        }
+
+        fixture.Control.Failing = false;
+        fixture.Clock.Recovery.Fire();
+        await fixture.WaitForAcknowledgedAsync(token);
+        await host.StopAsync(token);
+
+        var batches = fixture.Control.DrainBatches();
+        await Assert.That(batches[0]).Count().IsEqualTo(1);
+        // The workers use the configured size again.
+        await Assert.That(batches.Max(batch => batch.Length)).IsGreaterThan(1);
+        await Assert.That(batches.SelectMany(batch => batch)).IsEquivalentTo(Enumerable.Range(1, Count));
+        await Assert.That(fixture.States.Values.ToArray()).IsEquivalentTo(new[] { 0, 1, 2, 1, 2, 1, 2, 0 }, CollectionOrdering.Matching);
+        await Assert.That(await fixture.DeadLettersAsync(token)).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Batch_that_opens_the_circuit_acknowledges_its_successes_and_counts_each_message()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        // One batch reaches this throughput only when each of its messages counts.
+        using var host = fixture.Host(circuit: new()
+        {
+            MinimumThroughput = 4
+        }, batchSize: 4, batchWaitSeconds: 20);
+        fixture.Control.FailingValues = [2, 4];
+        await fixture.PublishAsync(1, 4, token);
+        await host.StartAsync(token);
+        await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).IsEquivalentTo(new[] { 1, 2, 3, 4 });
+        await fixture.WaitForPauseAsync(2, token);
+
+        fixture.Control.FailingValues = [];
+        fixture.Clock.Recovery.Fire();
+        // Fill the batch that follows the probe, so that it does not wait for its limit.
+        await fixture.PublishAsync(5, 3, token);
+        await fixture.WaitForAcknowledgedAsync(token);
+        await host.StopAsync(token);
+
+        await Assert.That(fixture.Control.DrainBatches().SelectMany(batch => batch)).IsEquivalentTo(new[] { 2, 4, 5, 6, 7 });
+        await Assert.That(await fixture.DeadLettersAsync(token)).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task Pause_returns_a_partial_batch_without_running_its_handler()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        await using var returned = await fixture.SubscribeReturnedAsync(native, token);
+        using var host = fixture.Host(concurrency: 2, batchSize: 2, batchWaitSeconds: 10);
+        fixture.Control.Failing = true;
+        await host.StartAsync(token);
+
+        while ((await fixture.ConsumerAsync(token)).NumWaiting != 2)
+        {
+            await Task.Delay(10, token);
+        }
+
+        // Three messages for two batches of two: one batch is full and the other one still waits.
+        await fixture.PublishAsync(1, 3, token);
+        await Assert.That(await fixture.Control.Batches.Reader.ReadAsync(token)).Count().IsEqualTo(2);
+        await WaitForReturnedAsync(returned, 3, token);
+        await Assert.That(fixture.Control.Batches.Reader.TryRead(out _)).IsFalse();
+        // The full batch waited for the other fetch to end. That fetch would otherwise have received its messages again.
+        await Assert.That((await fixture.ConsumerAsync(token)).Delivered.ConsumerSeq).IsEqualTo(3UL);
+
+        fixture.Control.Failing = false;
+        fixture.Clock.Recovery.Fire();
+        await fixture.WaitForAcknowledgedAsync(token);
+        await host.StopAsync(token);
+        await Assert.That(fixture.Control.DrainBatches().SelectMany(batch => batch)).IsEquivalentTo(new[] { 1, 2, 3 });
+        await Assert.That(await fixture.DeadLettersAsync(token)).IsEqualTo(0L);
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    public async Task Pause_under_load_leaves_no_message_to_the_acknowledgement_wait(int waitSeconds)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = deadline.Token;
+        var broker = await NatsSessionBroker.Current.WaitAsync(token);
+        using var fixture = new Fixture(broker.Options());
+        await using var native = await fixture.ProvisionAsync(token, s_longAckWait);
+        // The first failed message opens the circuit, however many messages succeeded before it.
+        using var host = fixture.Host(concurrency: 4, circuit: new()
+        {
+            MinimumThroughput = 1,
+            FailureRatio = 0.000001
+        }, batchSize: 20, batchWaitSeconds: waitSeconds);
+        await host.StartAsync(token);
+        using var published = new CancellationTokenSource();
+        var publishing = PublishUntilAsync(fixture, published.Token, token);
+
+        // Each pause meets the fetches of the other workers in a different state.
+        for (var pause = 0; pause < 10; pause++)
+        {
+            while (!fixture.Control.Batches.Reader.TryRead(out _))
+            {
+                // A batch that failed during the previous pause can open the circuit again after it closed.
+                // This does nothing while the circuit is closed.
+                fixture.Clock.Recovery.Fire();
+                await Task.Delay(1, token);
+            }
+
+            fixture.Control.Failing = true;
+
+            while (fixture.States.Values.Last() != 1)
+            {
+                await Task.Delay(1, token);
+            }
+
+            fixture.Control.Failing = false;
+
+            while (fixture.States.Values.Last() != 0)
+            {
+                fixture.Clock.Recovery.Fire();
+                await Task.Delay(1, token);
+            }
+
+            fixture.Control.DrainBatches();
+        }
+
+        await published.CancelAsync();
+        await publishing;
+
+        while (await fixture.ConsumerAsync(token) is { NumPending: not 0 } or { NumAckPending: not 0 })
+        {
+            fixture.Clock.Recovery.Fire();
+            await Task.Delay(10, token);
+        }
+
+        // This test ends each break after about a millisecond, so a failure can be recorded just as the circuit closes. Its
+        // dead-letter copy is then correct. The other tests check that a paused consumer makes none.
+        await host.StopAsync(token);
+    }
+
+    private static async Task PublishUntilAsync(Fixture fixture, CancellationToken end, CancellationToken token)
+    {
+        for (var value = 1; !end.IsCancellationRequested; value++)
+        {
+            await fixture.PublishAsync(value, 1, token);
+        }
+    }
+
+    [Test]
+    public async Task Pause_ends_only_after_its_last_fetch()
+    {
+        var window = new NatsPullWindow();
+        await Assert.That(window.TryEnter()).IsTrue();
+        await Assert.That(window.TryEnter()).IsTrue();
+        window.Leave();
+        window.Cancel();
+        await Assert.That(window.TryEnter()).IsFalse();
+        await Assert.That(window.Ended.IsCompleted).IsFalse();
+        window.Leave();
+        await Assert.That(window.Ended.IsCompleted).IsTrue();
+
+        var idle = new NatsPullWindow();
+        idle.Cancel();
+        await Assert.That(idle.Ended.IsCompleted).IsTrue();
+    }
+
+    [Test]
+    [Arguments(null)]
+    [Arguments(0)]
+    [Arguments(2)]
+    public async Task Only_one_worker_tests_recovery(int? batchWaitSeconds)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
         var token = deadline.Token;
         var broker = await NatsSessionBroker.Current.WaitAsync(token);
         using var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token);
-        using var host = fixture.Host(concurrency: 3, maxMsgs: 10);
+        await using var returned = await fixture.SubscribeReturnedAsync(native, token);
+        using var host = fixture.Host(concurrency: 3, maxMsgs: batchWaitSeconds is null ? 10 : 1, batchWaitSeconds: batchWaitSeconds);
         fixture.Control.Failing = true;
         await host.StartAsync(token);
         await fixture.PublishAsync(1, 1, token);
         await fixture.Control.Values.Reader.ReadAsync(token);
         await fixture.WaitForPauseAsync(2, token);
+        await WaitForReturnedAsync(returned, 1, token);
+        // An idle worker that still drained may have received the returned message too. No pull is open now, so the count is final.
+        var delivered = (await fixture.ConsumerAsync(token)).Delivered.ConsumerSeq;
         await fixture.PublishAsync(2, 4, token);
 
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Control.Gate = release.Task;
+        // After a failed assertion, disposing the host would otherwise wait for the handler forever.
+        fixture.Control.Gate = release.Task.WaitAsync(token);
         fixture.Control.Failing = false;
         fixture.Clock.Recovery.Fire();
         await fixture.Control.Values.Reader.ReadAsync(token);
@@ -103,8 +314,7 @@ public sealed class NatsCircuitTests
         // The probe pulled one message and is still running, so no worker has asked the server for another.
         await fixture.WaitForNoPullsAsync(token);
         var info = await fixture.ConsumerAsync(token);
-        await Assert.That(info.NumPending).IsEqualTo(4UL);
-        await Assert.That(info.NumAckPending).IsEqualTo(1);
+        await Assert.That(info.Delivered.ConsumerSeq).IsEqualTo(delivered + 1);
         await Assert.That(fixture.Control.Values.Reader.TryRead(out _)).IsFalse();
 
         release.SetResult();
@@ -115,14 +325,17 @@ public sealed class NatsCircuitTests
     }
 
     [Test]
-    public async Task Consumer_stops_while_open_and_stays_paused_after_a_restart()
+    [Arguments(null)]
+    [Arguments(0)]
+    [Arguments(2)]
+    public async Task Consumer_stops_while_open_and_stays_paused_after_a_restart(int? batchWaitSeconds)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
         var token = deadline.Token;
         var broker = await NatsSessionBroker.Current.WaitAsync(token);
         using var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token);
-        using var host = fixture.Host(concurrency: 2);
+        using var host = fixture.Host(concurrency: 2, batchWaitSeconds: batchWaitSeconds);
         var transport = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats");
         fixture.Control.Failing = true;
         await fixture.PublishAsync(1, 1, token);
@@ -143,14 +356,17 @@ public sealed class NatsCircuitTests
     }
 
     [Test]
-    public async Task Consumer_stops_while_a_probe_waits_for_a_message()
+    [Arguments(null)]
+    [Arguments(0)]
+    [Arguments(20)]
+    public async Task Consumer_stops_while_a_probe_waits_for_a_message(int? batchWaitSeconds)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
         var token = deadline.Token;
         var broker = await NatsSessionBroker.Current.WaitAsync(token);
         using var fixture = new Fixture(broker.Options());
         await using var native = await fixture.ProvisionAsync(token);
-        using var host = fixture.Host(concurrency: 3);
+        using var host = fixture.Host(concurrency: 3, batchWaitSeconds: batchWaitSeconds);
         var transport = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats");
         fixture.Control.Failing = true;
         await fixture.PublishAsync(1, 1, token);
@@ -172,7 +388,10 @@ public sealed class NatsCircuitTests
     }
 
     [Test]
-    public async Task Open_circuit_survives_a_lost_connection_and_recovers_after_the_native_reconnect()
+    [Arguments(null)]
+    [Arguments(0)]
+    [Arguments(1)]
+    public async Task Open_circuit_survives_a_lost_connection_and_recovers_after_the_native_reconnect(int? batchWaitSeconds)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = deadline.Token;
@@ -181,7 +400,7 @@ public sealed class NatsCircuitTests
         using var fixture = new Fixture(broker.Options());
         // The server forgets a returned message when it restarts, so AckWait then controls its redelivery.
         await using var native = await fixture.ProvisionAsync(token, TimeSpan.FromSeconds(2));
-        using var host = fixture.Host(concurrency: 2);
+        using var host = fixture.Host(concurrency: 2, batchWaitSeconds: batchWaitSeconds);
         var transport = host.Services.GetRequiredKeyedService<NatsNativeTransport>("nats");
         fixture.Control.Failing = true;
         await fixture.PublishAsync(1, 1, token);
@@ -235,6 +454,19 @@ public sealed class NatsCircuitTests
         await Assert.That(fixture.States.Values.ToArray()).IsEquivalentTo(new[] { 0 });
     }
 
+    // A batch consumer returns messages only after its fetches have ended. Zero waiting pulls do not prove that, because
+    // a worker's next request can still be on its way to the server.
+    private static async Task WaitForReturnedAsync(INatsSub<string> returned, int count, CancellationToken token)
+    {
+        while (count > 0)
+        {
+            if ((await returned.Msgs.ReadAsync(token)).Data?.StartsWith("-NAK", StringComparison.Ordinal) == true)
+            {
+                count--;
+            }
+        }
+    }
+
     [Message("nats.circuit.work")]
     public sealed record Work(int Value);
 
@@ -254,8 +486,34 @@ public sealed class NatsCircuitTests
         }
     }
 
+    public sealed class BatchHandler(Control control) : IBatchHandler<Work>
+    {
+        public async ValueTask<BatchResult> HandleAsync(Batch<Work> batch, CancellationToken cancellationToken)
+        {
+            var gate = control.Gate;
+            var failing = control.Failing;
+            var failingValues = control.FailingValues;
+            var values = batch.Items.Select(item => item.Message.Value).ToArray();
+            control.Batches.Writer.TryWrite(values);
+
+            foreach (var item in batch)
+            {
+                control.Values.Writer.TryWrite(item.Message.Value);
+
+                if (failing || failingValues.Contains(item.Message.Value))
+                {
+                    item.Fail(new TimeoutException("dependency unavailable"));
+                }
+            }
+
+            await gate.WaitAsync(cancellationToken);
+            return BatchResult.Success;
+        }
+    }
+
     public sealed class Control
     {
+        private volatile int[] _failingValues = [];
         private volatile bool _failing;
         private volatile Task _gate = Task.CompletedTask;
 
@@ -283,10 +541,49 @@ public sealed class NatsCircuitTests
             }
         }
 
+        // Only batch handlers use these values.
+        internal int[] FailingValues
+        {
+            get
+            {
+                return _failingValues;
+            }
+            set
+            {
+                _failingValues = value;
+            }
+        }
+
         internal Channel<int> Values
         {
             get;
         } = Channel.CreateUnbounded<int>();
+
+        internal Channel<int[]> Batches
+        {
+            get;
+        } = Channel.CreateUnbounded<int[]>();
+
+        internal List<int[]> DrainBatches()
+        {
+            var batches = new List<int[]>();
+
+            while (Batches.Reader.TryRead(out var batch))
+            {
+                batches.Add(batch);
+            }
+
+            return batches;
+        }
+
+        internal void Clear()
+        {
+            DrainBatches();
+
+            while (Values.Reader.TryRead(out _))
+            {
+            }
+        }
     }
 
     private sealed class Fixture : IDisposable
@@ -336,7 +633,8 @@ public sealed class NatsCircuitTests
             return native;
         }
 
-        internal IHost Host(int concurrency = 1, int maxMsgs = 1, ConsumerCircuitOptions? circuit = null)
+        internal IHost Host(int concurrency = 1, int maxMsgs = 1, ConsumerCircuitOptions? circuit = null,
+            int batchSize = 4, int? batchWaitSeconds = null)
         {
             var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
             builder.Services.AddSingleton(Control);
@@ -356,7 +654,16 @@ public sealed class NatsCircuitTests
                     });
                     nats.Consume("worker", consumer =>
                     {
-                        consumer.Handler<Handler>();
+                        if (batchWaitSeconds is { } wait)
+                        {
+                            consumer.Batch(batchSize, TimeSpan.FromSeconds(wait));
+                            consumer.Handler<BatchHandler>();
+                        }
+                        else
+                        {
+                            consumer.Handler<Handler>();
+                        }
+
                         consumer.Concurrency(concurrency);
                         consumer.Options.Stream = Stream;
                         consumer.Options.Settings = new()
@@ -400,6 +707,14 @@ public sealed class NatsCircuitTests
             };
             (await _jetStream!.PublishAsync(_subject, body, NatsUtf8PrimitivesSerializer<string>.Default, headers: headers, cancellationToken: token))
                 .EnsureSuccess();
+        }
+
+        // Receives a copy of every acknowledgement that the consumer sends.
+        internal async Task<INatsSub<string>> SubscribeReturnedAsync(NatsConnection native, CancellationToken token)
+        {
+            var returned = await native.SubscribeCoreAsync<string>($"$JS.ACK.{Stream}.worker.>", cancellationToken: token);
+            await native.PingAsync(token);
+            return returned;
         }
 
         internal async Task PurgeAsync(CancellationToken token)

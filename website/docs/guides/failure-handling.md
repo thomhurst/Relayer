@@ -346,7 +346,7 @@ Check these settings before you enable the circuit:
 
 ### NATS JetStream
 
-NATS JetStream consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings. It also rejects a circuit breaker on a consumer with a [batch handler](../transports/nats.md#batch-handlers):
+NATS JetStream consumers use the same options. The circuit is disabled by default, and startup rejects the same invalid settings:
 
 ```csharp
 nats.Consume("orders-worker", consumer =>
@@ -374,10 +374,11 @@ While the circuit is open, the consumer pulls no messages. Running handlers fini
 
 After `BreakDuration`, one worker pulls one message to test recovery. Success resumes every worker with the configured `Settings`. Failure opens the circuit for another `BreakDuration`. The circuit stays half-open while there are no messages to pull.
 
+- **[Batch handlers](../transports/nats.md#batch-handlers)** can use the circuit. It counts each message, so `MinimumThroughput` is a number of messages, not batches. Relayer counts the whole batch before it decides what happens to the failed messages. If the circuit opens, they return to the stream without a dead-letter copy, and the completed ones are acknowledged. Batches that are still filling return their messages without running the handler. A batch wait of up to five seconds first runs to its end, and a longer one ends after one second. Failed messages return after that. The handler gets a batch of one message when the consumer tests recovery, without waiting for the batch to fill.
 - **Delivery count.** Returned messages raise the native delivery count. Relayer requires unlimited `MaxDeliver`, so a long outage does not use up a delivery limit. Returned messages can also arrive in a different order.
 - **Stop and restart.** The host stops without waiting for the break to end.
 - **Connection loss.** A paused consumer stays paused while the native client reconnects. If the break ends during an outage, the consumer resumes once the connection recovers.
-- **Server restart.** The server does not store negative acknowledgements. If it restarts, or the connection drops before it confirms one, the message is delivered again after the consumer's `AckWait`.
+- **Server restart.** The server does not store negative acknowledgements. If it restarts, or the connection drops before it confirms one, the message is delivered again after the consumer's `AckWait`. The same applies to a message that the server sends to a batch consumer at the moment when the pause cancels its request, which can happen with a batch wait of zero or above five seconds.
 
 ## Error history
 

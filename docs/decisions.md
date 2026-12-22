@@ -133,6 +133,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch) | The SQS circuit counts each message of a batch | Accepted |
 | [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) | A batch handler call can run in one PostgreSQL transaction with its inbox records | Accepted |
 | [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch) | The RabbitMQ circuit returns the messages that wait for a batch | Accepted |
+| [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) | The NATS circuit lets native fetches end before it returns messages | Accepted |
 | [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber) | The Pub/Sub circuit ends the batch collection with its subscriber | Accepted |
 
 ---
@@ -2699,7 +2700,7 @@ Extends D28 to NATS JetStream consumers (#2268).
 - `TimeSpan.Zero` means "process what is ready". `FetchNoWaitAsync` takes the batch. When nothing is ready, `NextAsync` waits for one message on the server and another `FetchNoWaitAsync` takes the rest, so an idle consumer does not poll.
 - Each message is settled with its own confirmed ACK, as for single messages. The client has no batch acknowledgement and each confirmation is a round trip, so the core pipeline starts all ACKs of a batch and then waits for all of them, as on Service Bus (D119, #2304). A failed ACK leaves only its own message to `AckWait`. The pipeline logs each failed ACK and marks the shared process span once, after all of them have ended.
 - Startup compares the batch with the live consumer. It rejects a size above `MaxBatch` or `MaxAckPending`, a wait above `MaxExpires` (for `TimeSpan.Zero`, the wait of the idle `NextAsync` request), and a wait that is not shorter than `AckWait`. It also rejects the pinned-client policy, which native fetches do not support, and native settings that `Batch` replaces.
-- A circuit breaker is rejected, because the core circuit admits and holds single deliveries.
+- A circuit breaker counts each message of a batch ([D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages)).
 - A native fetch ends at once and without an error when no server answers for the consumer (503). `ConsumeAsync` retries that slowly and fails after `MaxConsecutive503Errors`. The batch loop does the same with a delay that grows from 1 to 15 seconds.
 - A native fetch discards what it receives after its token is cancelled. A stop therefore ends an idle wait at once, but gives a fetch that already has messages, or that does not wait, one second to finish.
 
@@ -2802,7 +2803,7 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 - **Escaped errors.** When an error leaves the pipeline, SQS delivers the whole batch again, so every message counts as failed.
 - **The probe polls for one message.** The handler gets a batch of one. A failed probe then uses one receive of one message, instead of one receive of up to ten. A larger batch that was already on its way can also become the probe. It closes the circuit only if none of its messages has a retryable failure or asks for another delivery.
 
-**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus and NATS still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), and Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber).
+**Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka and Service Bus still reject the combination, because each pauses and returns messages differently. RabbitMQ supports it since [D123](#d123-the-rabbitmq-circuit-returns-the-messages-that-wait-for-a-batch), NATS since [D124](#d124-the-nats-circuit-lets-native-fetches-end-before-it-returns-messages) and Pub/Sub since [D125](#d125-the-pubsub-circuit-ends-the-batch-collection-with-its-subscriber).
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
 
@@ -2839,6 +2840,22 @@ Extends [D101](#d101-the-rabbitmq-circuit-cancels-the-consumer-and-probes-with-a
 **Consequences.** The queue shows every message as ready during the break, except those of batches that still run. On a quorum queue, opening the circuit costs each waiting message one delivery attempt, as for single messages (D101). Consumers without a circuit breaker make the same native calls and allocate nothing extra.
 
 **Alternative rejected.** Stopping the collector and its workers for each pause would reuse the code for a host stop. Workers of the new collector would then run beside batches of the old one and exceed `Concurrency`.
+
+## D124. The NATS circuit lets native fetches end before it returns messages
+
+Extends [D105](#d105-the-nats-circuit-drains-the-pull-enumeration-and-probes-with-a-pull-of-one) to the batch handlers of [D116](#d116-nats-batch-handlers-take-native-fetches) (#2325). The batch pipeline counts messages and decides after the whole batch, as for SQS (D121).
+
+**Context.** `DrainOnCancel` exists only for `ConsumeAsync`. In NATS.Net 3.4.1, a cancelled `FetchAsync`, `FetchNoWaitAsync` or `NextAsync` discards what the server sends after the cancellation. Those messages return only after `AckWait`. Under load, an idle worker has often just sent its request when another worker's batch opens the circuit.
+
+**Decision.** Use the state handling and the confirmed NAK of D105 with the native fetches of D116.
+
+- **Pause.** No new request is sent. A batch wait of up to five seconds ends by itself: the server then sends nothing more, so no message is discarded. Longer waits, and the idle request of a wait of zero, get one second and are then cancelled, also when they have no messages yet. The circuit rejects what they received, so those messages return without running the handler.
+- **Returned messages wait for the fetches.** The server offers a returned message to any open request, so a fetch that is about to be cancelled could receive it and discard it. Relayer therefore sends the NAKs only after the open fetches of this consumer have ended, including those of a newer pause. Completed messages are acknowledged at once.
+- **Probe.** One worker calls `NextAsync`, with the batch wait or the idle wait as its limit. It does not wait for a full batch, and a failed probe returns one message. A batch that was already on its way can also become the probe, as on SQS.
+
+**Consequences.** Messages can return up to one second after the circuit opens, or up to the batch wait when that is at most five seconds. With a longer wait, or a wait of zero, a message that the server sends at the moment when a fetch is cancelled still returns after `AckWait`, as for a stop (D116). A native drain for fetches would remove both limits ([nats-io/nats.net#1321](https://github.com/nats-io/nats.net/issues/1321)). Consumers without a circuit breaker make the same native calls and allocate nothing extra per message.
+
+**Alternative rejected.** `ConsumeAsync` with `DrainOnCancel` would close that last gap, but batches would then need the timer and the buffer that D116 rejects.
 
 ## D125. The Pub/Sub circuit ends the batch collection with its subscriber
 
