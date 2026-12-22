@@ -165,7 +165,7 @@ Startup rejects combinations that batches do not support:
 - a `MaxConcurrentCalls` that does not match
 - `SessionProcessorOptions`, because several open callbacks in one session would lose its order
 - `CircuitBreaker`, which measures and holds single messages
-- consumer and global middleware, including the database inbox and transaction boundaries
+- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

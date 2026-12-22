@@ -131,6 +131,7 @@ To change a decision, add a new entry that supersedes it rather than editing his
 | [D119](#d119-service-bus-batch-handlers-hold-native-callbacks-open) | Service Bus batch handlers hold native callbacks open | Accepted |
 | [D120](#d120-pubsub-batch-handlers-keep-native-callbacks-open) | Pub/Sub batch handlers keep native callbacks open | Accepted |
 | [D121](#d121-the-sqs-circuit-counts-each-message-of-a-batch) | The SQS circuit counts each message of a batch | Accepted |
+| [D122](#d122-a-batch-handler-call-can-run-in-one-postgresql-transaction-with-its-inbox-records) | A batch handler call can run in one PostgreSQL transaction with its inbox records | Accepted |
 
 ---
 
@@ -2802,3 +2803,20 @@ Extends [D102](#d102-the-sqs-circuit-stops-polling-and-returns-messages-at-once)
 **Consequences.** `MinimumThroughput` counts messages, not batches. Consumers without a circuit breaker make the same native calls and allocate nothing extra. Kafka, Service Bus, RabbitMQ, Pub/Sub and NATS still reject the combination, because each pauses and returns messages differently.
 
 **Alternative rejected.** Probing with a full batch would test the handler's usual load, but each failed probe would bring up to ten messages closer to `maxReceiveCount`.
+
+## D122. A batch handler call can run in one PostgreSQL transaction with its inbox records
+
+Extends the PostgreSQL ADO.NET and Dapper consumer boundary to `IBatchHandler<TMessage>` (#2311).
+
+**Context.** D28 rejects all middleware on batch consumers, because middleware runs once for each message and a batch has one handler call. An application that wrote batches to PostgreSQL had to deduplicate them itself. #2222 left batches out of the PostgreSQL inbox.
+
+**Decision.** `pipeline.PostgreSql(dataSource, consumer, inbox)` also works on a batch consumer. One transaction surrounds each handler call and holds the inbox records, the business changes and the outgoing messages.
+
+- **Registration.** The call site is the same as for single messages. The boundary implements the internal `IConsumeBatchTransaction`, and `BuildBatch` accepts it only as the sole middleware. Every other middleware is still rejected at startup. The interface stays internal until a second store needs it.
+- **One insert.** `INSERT ... SELECT unnest(@ids) ORDER BY id ON CONFLICT DO NOTHING RETURNING message_id` records the batch in one round trip and returns the new IDs. PostgreSQL waits for an overlapping transaction itself. All instances lock keys in ID order, so overlapping batches do not deadlock on inbox rows.
+- **All or nothing.** When an item fails or asks for another outcome, the transaction rolls back. Items without an outcome of their own get an error and follow the failure policy, as D28 does for buffered direct sends. A requested outcome still applies to its own message. A second copy of a message in the same batch shares the outcome of the transaction. A message that an earlier transaction handled completes even after a rollback, because its record is already committed.
+- **Unreadable messages fail alone.** Messages are deserialized, and their IDs are parsed, before the transaction starts. Those that fail have no work in the transaction, so rolling back the others would only spread one poison message. A committed attempt therefore flushes its direct sends even if such a message failed.
+
+**Consequences.** One item that always fails uses up the retries of its whole batch, and then every message of that batch takes the final action of the policy. The consumer continues with the next batch. The handler can receive fewer messages than the transport delivered. A duplicate is deserialized before it is recognized, so a handled message that can no longer be read goes to the failure policy.
+
+**Alternatives rejected.** A savepoint for each item needs the handler to work on one item at a time, which removes the reason for a batch. Running the items again one by one after a failure would call a batch handler in a way that the consumer did not configure. Running the single-message boundary for each item would open one transaction for each message.

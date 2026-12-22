@@ -40,7 +40,7 @@ public sealed class ConsumePipelineBuilder
     }
 
     /// <summary>Builds a homogeneous batch consumer using its existing size, wait and concurrency declaration.</summary>
-    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry records one process duration for each batch.</remarks>
+    /// <remarks>Batch handlers coordinate their own per-message work. Tracing and native settlement callbacks are supported; single-message middleware is not. Telemetry records one process duration for each batch. A PostgreSQL ADO.NET transaction and inbox can surround each handler call when it is the only middleware.</remarks>
     public ConsumePipeline BuildBatch(HandlerDescriptor descriptor, IConsumerDefinition consumer,
         System.Diagnostics.ActivitySource? activitySource = null)
     {
@@ -58,9 +58,11 @@ public sealed class ConsumePipelineBuilder
             throw new InvalidOperationException("Use Tracing for the shared Relayer source, or supply an ActivitySource, but not both.");
         }
 
-        if (_dispatch.Count != 0 || _tombstones.Count != 0 || _middleware.Count != 0)
+        var transaction = _middleware is [IConsumeBatchTransaction boundary] ? boundary : null;
+
+        if (_dispatch.Count != 0 || _tombstones.Count != 0 || (_middleware.Count != 0 && transaction is null))
         {
-            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware. Remove the consumer and global middleware, including database inboxes, or use IHandler<TMessage>.");
+            throw new InvalidOperationException("Compose batch handlers separately from single-message handlers and middleware. Remove the consumer and global middleware, or use IHandler<TMessage>. The one exception is the PostgreSql(...) transaction and inbox for ADO.NET and Dapper, when it is the only middleware.");
         }
 
         if (descriptor.MessageType.IsAssignableTo(typeof(ITombstone)))
@@ -120,7 +122,7 @@ public sealed class ConsumePipelineBuilder
             validateSettlementRequest: _validateSettlementRequest)
         {
             BatchExecution = new BatchExecution(_scopes, batch, identity, consumer, _failure, _classifier, _failures, activitySource, _tracing,
-                additional.Count == 0 ? null : additional.ToFrozenSet(), _batchItemSettled)
+                additional.Count == 0 ? null : additional.ToFrozenSet(), _batchItemSettled, transaction)
         };
     }
 

@@ -111,7 +111,7 @@ Startup rejects combinations that batches do not support:
 
 - a `MaxOutstandingElementCount` other than the batch size times `Concurrency`
 - `CircuitBreaker`, which measures and holds single messages
-- consumer and global middleware, including the database inbox and transaction boundaries
+- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

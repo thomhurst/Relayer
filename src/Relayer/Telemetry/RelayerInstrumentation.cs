@@ -172,7 +172,12 @@ public sealed class RelayerInstrumentation : IDisposable
     /// <summary>Counts a suppressed duplicate for a stable, application-declared consumer identity.</summary>
     public void RecordInboxDuplicate(string consumer)
     {
-        Duplicates.Add(1, new KeyValuePair<string, object?>("relayer.consumer", consumer));
+        RecordInboxDuplicates(consumer, 1);
+    }
+
+    internal void RecordInboxDuplicates(string consumer, long count)
+    {
+        Duplicates.Add(count, new KeyValuePair<string, object?>("relayer.consumer", consumer));
     }
 
     /// <summary>Records this instance's durable outbox row-count delta, across all stores and transports.</summary>

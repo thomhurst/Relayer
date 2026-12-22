@@ -20,7 +20,8 @@ public static class PostgreSqlConsumerExtensions
     /// PostgreSqlOutbox.CurrentTransaction.Connection for business commands. Handlers must not complete the transaction.
     /// The data source remains application-owned. Keep consumer identities stable across replicas and restarts.
     /// For EF Core, use Relayer.Outbox.PostgreSql.EntityFrameworkCore. This boundary does not support automatic
-    /// retries or batch consumers.
+    /// retries. On a batch consumer, one transaction surrounds each handler call, and the boundary must be the only middleware.
+    /// When one message of a batch fails, the whole batch rolls back and every message in it follows the failure policy.
     /// </remarks>
     public static ConsumePipelineBuilder PostgreSql(this ConsumePipelineBuilder builder, NpgsqlDataSource dataSource,
         string consumer, bool inbox = false, IsolationLevel isolationLevel = IsolationLevel.Unspecified)
@@ -68,9 +69,10 @@ public static class PostgreSqlConsumerExtensions
 }
 
 internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string consumer, bool inbox,
-    IsolationLevel isolationLevel, RelayerInstrumentation instrumentation) : IConsumeTransactionMiddleware, IConsumeInbox
+    IsolationLevel isolationLevel, RelayerInstrumentation instrumentation) : IConsumeTransactionMiddleware, IConsumeInbox, IConsumeBatchTransaction
 {
     private readonly SlotPool<DbCommand>? _commands = inbox ? new() : null;
+    private readonly SlotPool<PostgreSqlInboxBatch>? _batches = inbox ? new() : null;
     private PostgreSqlInbox? _lastInbox;
 
     public bool Inbox => inbox;
@@ -101,11 +103,7 @@ internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string con
 
         await next(context).ConfigureAwait(false);
 
-        if (!ReferenceEquals(outbox.CurrentTransaction, transaction))
-        {
-            throw new InvalidOperationException("The handler disposed the PostgreSQL consumer transaction. Let Relayer own its lifecycle.");
-        }
-
+        EnsureOwned(outbox, transaction);
         cancellation.ThrowIfCancellationRequested();
 
         if (context.Features.Get<ISettlementFeature>()?.RequestedDisposition is { Kind: not DispositionKind.Complete })
@@ -115,6 +113,69 @@ internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string con
 
         RequestCompletion(context);
         await transaction.CommitConsumerAsync(cancellation).ConfigureAwait(false);
+    }
+
+    [RuntimeAsyncMethodGeneration(false)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    async ValueTask IConsumeBatchTransaction.InvokeBatchAsync(ConsumeBatchAttempt attempt)
+    {
+        var records = inbox ? _batches!.TryRent() ?? new(consumer) : null;
+
+        try
+        {
+            if (records is not null && !records.Read(attempt))
+            {
+                return;
+            }
+
+            var cancellation = attempt.CancellationToken;
+            var outbox = attempt.Services.GetRequiredService<PostgreSqlOutbox>();
+            await using var transaction = (PostgreSqlOutboxTransaction)await outbox.BeginTransactionAsync(dataSource, isolationLevel, cancellation).ConfigureAwait(false);
+            transaction.ConsumerOwned = true;
+            var repeats = 0;
+
+            if (records is not null)
+            {
+                await GetInbox(outbox).InsertBatchAsync(records, transaction.Unwrap(transaction.Connection), cancellation).ConfigureAwait(false);
+                (var handled, repeats) = records.ExcludeDuplicates(attempt);
+
+                if (handled != 0)
+                {
+                    // These complete even if this transaction rolls back, so a retry does not count them again.
+                    instrumentation.RecordInboxDuplicates(consumer, handled);
+                }
+            }
+
+            if (!await attempt.DispatchAsync().ConfigureAwait(false))
+            {
+                return; // Native disposal rolls back before failure handling.
+            }
+
+            EnsureOwned(outbox, transaction);
+            cancellation.ThrowIfCancellationRequested();
+            await transaction.CommitConsumerAsync(cancellation).ConfigureAwait(false);
+
+            if (repeats != 0)
+            {
+                instrumentation.RecordInboxDuplicates(consumer, repeats);
+            }
+        }
+        finally
+        {
+            if (records is not null)
+            {
+                records.Clear();
+                _batches!.TryReturn(records);
+            }
+        }
+    }
+
+    private static void EnsureOwned(PostgreSqlOutbox outbox, PostgreSqlOutboxTransaction transaction)
+    {
+        if (!ReferenceEquals(outbox.CurrentTransaction, transaction))
+        {
+            throw new InvalidOperationException("The handler disposed the PostgreSQL consumer transaction. Let Relayer own its lifecycle.");
+        }
     }
 
     // A delivery scope can select another tenant's schema or reloaded names. Keep only the last one, so retention
@@ -132,7 +193,7 @@ internal sealed class PostgreSqlConsumer(NpgsqlDataSource dataSource, string con
         return current;
     }
 
-    private static Guid ParseMessageId(string messageId)
+    internal static Guid ParseMessageId(string messageId)
     {
         if (!Guid.TryParse(messageId, out var id) || id == Guid.Empty || id.Version != 7)
         {

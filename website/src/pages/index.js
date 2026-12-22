@@ -324,7 +324,7 @@ const status = [
   ['MySQL store, transactions and recovery', 'Implemented ADO.NET/Dapper, atomic inbox, unordered/ordered sends, poison handling, retention and dead-row redrive; EF Core outbox and inbox implemented', true],
 
   ['EF Core transaction enlistment for PostgreSQL, SQL Server and MySQL', 'Implemented enqueue path', true],
-  ['PostgreSQL ADO.NET and Dapper transactions', 'Implemented enqueue path and atomic consumer inbox', true],
+  ['PostgreSQL ADO.NET and Dapper transactions', 'Implemented enqueue path and atomic consumer inbox, for single messages and batches', true],
   ['Unordered PostgreSQL direct dispatch after EF commit', 'Implemented direct path', true],
   ['EF Core consumer inbox for PostgreSQL, SQL Server and MySQL', 'Implemented deduplication, isolation levels and bounded conflict replay', true],
   ['Saga state transitions on the EF Core inbox/outbox', 'Preview: Implemented', true],

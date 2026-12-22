@@ -162,8 +162,9 @@ await receive.ProcessBatchAsync(deliveries[..count], dispositions[..count], canc
 ```
 
 `BuildBatch` uses one fresh async scope per batch attempt. It rejects mixing
-single-message middleware or dispatch into that composition. `Telemetry` records the
-[batch metrics](../guides/telemetry.md#batch-metrics) there.
+single-message middleware or dispatch into that composition. The
+[PostgreSQL ADO.NET boundary](../reference/postgres-outbox.md#batch-handlers) is allowed as the only middleware.
+`Telemetry` records the [batch metrics](../guides/telemetry.md#batch-metrics) there.
 `Tracing` supplies the shared source and native endpoint metadata. The optional
 `Settle` callback runs for each context after all durable work and scope disposal,
 inside the batch process span. It reads the resolved native disposition and skips

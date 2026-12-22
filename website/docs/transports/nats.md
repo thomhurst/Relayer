@@ -113,7 +113,7 @@ Startup rejects combinations that batches do not support:
 - a size above the durable consumer's `MaxBatch` or `MaxAckPending`, or a wait above its `MaxExpires`. With a wait of `TimeSpan.Zero`, the idle request must fit: set `Expires` in `Settings` to at most `MaxExpires` when that limit is below 30 seconds.
 - a durable consumer with the pinned-client priority policy
 - `CircuitBreaker`, which measures and holds single messages
-- consumer and global middleware, including the database inbox and transaction boundaries
+- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer

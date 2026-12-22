@@ -188,7 +188,7 @@ A retried item runs after the rest of its batch. If later records with the same 
 Batch handlers work with [exactly-once processing](#kafka-to-kafka-exactly-once): sends and dead-letter copies commit with the batch's offsets. Startup rejects combinations that batches do not support:
 
 - `CircuitBreaker`, which measures and holds single messages
-- consumer and global middleware, including the database inbox and transaction boundaries
+- consumer and global middleware, including database inboxes and transactions. The one exception is the [PostgreSQL ADO.NET and Dapper boundary](../reference/postgres-outbox.md#batch-handlers)
 - tenant propagation
 - raw message mappings
 - other handlers on the same consumer
