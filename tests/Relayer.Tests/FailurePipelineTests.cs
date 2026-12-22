@@ -1423,6 +1423,71 @@ public class FailurePipelineTests
     }
 
     [Test]
+    [Arguments("null")]
+    [Arguments("""{"Attempts":null}""")]
+    public async Task History_without_attempts_is_replaced_when_dead_lettering(string incomingHistory)
+    {
+        var history = await DeadLetterWithHistoryAsync(incomingHistory);
+
+        await Assert.That(history.OriginalMessageId).IsEqualTo("original");
+        await Assert.That(history.Consumer).IsEqualTo("consumer");
+        await Assert.That(history.Truncated).IsTrue();
+        await Assert.That(history.Attempts.Count).IsEqualTo(1);
+        await Assert.That(history.Attempts[0].Message).IsEqualTo("failed attempt");
+    }
+
+    [Test]
+    [Arguments("""[null,{"Attempt":3,"Message":"earlier"}]""")]
+    [Arguments("""[{"Attempt":3,"Message":"earlier"},null]""")]
+    public async Task Null_history_attempts_are_removed_when_dead_lettering(string attempts)
+    {
+        var history = await DeadLetterWithHistoryAsync($$"""{"OriginalMessageId":"first","Attempts":{{attempts}}}""");
+
+        await Assert.That(history.OriginalMessageId).IsEqualTo("first");
+        await Assert.That(history.Truncated).IsTrue();
+        await Assert.That(history.Attempts.Count).IsEqualTo(2);
+        await Assert.That(history.Attempts[0].Attempt).IsEqualTo(3);
+        await Assert.That(history.Attempts[0].Message).IsEqualTo("earlier");
+        await Assert.That(history.Attempts[1].Message).IsEqualTo("failed attempt");
+    }
+
+    [Test]
+    public async Task Null_history_texts_become_empty_when_dead_lettering()
+    {
+        var history = await DeadLetterWithHistoryAsync("""
+            {"OriginalMessageId":null,"Consumer":null,"Host":null,"Attempts":[
+                {"Attempt":3,"Consumer":null,"Host":null,"ExceptionType":null,"Message":null,"StackTrace":null}]}
+            """);
+
+        await Assert.That(history.OriginalMessageId).IsNull();
+        await Assert.That(history.Consumer).IsEqualTo("");
+        await Assert.That(history.Host).IsEqualTo("");
+        await Assert.That(history.Truncated).IsFalse();
+        await Assert.That(history.Attempts.Count).IsEqualTo(2);
+
+        var earlier = history.Attempts[0];
+        await Assert.That(earlier.Attempt).IsEqualTo(3);
+        await Assert.That(earlier.Consumer).IsEqualTo("");
+        await Assert.That(earlier.Host).IsEqualTo("");
+        await Assert.That(earlier.ExceptionType).IsEqualTo("");
+        await Assert.That(earlier.Message).IsEqualTo("");
+        await Assert.That(earlier.StackTrace).IsNull();
+        await Assert.That(history.Attempts[1].Message).IsEqualTo("failed attempt");
+    }
+
+    private static async Task<FailureHistory> DeadLetterWithHistoryAsync(string incomingHistory)
+    {
+        using var provider = Provider(new Transport());
+        provider.GetRequiredService<Control>().Invoke = Throw;
+        var incoming = new Incoming();
+        incoming.Headers[FailureHeaders.History] = incomingHistory;
+        var result = await Pipeline(provider, FailureOptions.None).ProcessAsync(incoming);
+        await Assert.That(result.Kind).IsEqualTo(DispositionKind.DeadLetter);
+        var json = result.DeadLetter.Headers.ToArray().Single(header => header.Key == FailureHeaders.History).Value.ToString();
+        return JsonSerializer.Deserialize(json, FailureJsonContext.Default.FailureHistory)!;
+    }
+
+    [Test]
     public async Task Concurrent_sends_in_one_attempt_keep_distinct_payloads_and_options()
     {
         var transport = new Transport();
